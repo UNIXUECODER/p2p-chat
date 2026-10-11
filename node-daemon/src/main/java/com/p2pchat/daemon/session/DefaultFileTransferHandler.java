@@ -7,6 +7,7 @@ import com.p2pchat.filetransfer.FileKey;
 import com.p2pchat.filetransfer.wire.FileChunkPayload;
 import com.p2pchat.filetransfer.wire.FileChunkRequestPayload;
 import com.p2pchat.filetransfer.wire.FileOfferPayload;
+import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.FileTransfer;
@@ -43,9 +44,8 @@ import java.util.concurrent.ConcurrentHashMap;
  *   DaemonEventListener#onFileOfferReceived}; chunks aren't requested until {@link
  *   #acceptFileTransfer} is actually called.</li>
  *   <li><b>Conversation IDs match chat's.</b> The demo used an ad-hoc {@code "direct-" +
- *   senderPeerId} placeholder — from before {@code SessionManager}'s own {@code
- *   deriveDirectConversationId} (the canonical, sorted-pair scheme chat messages actually use)
- *   existed. Reusing it here means a file transfer and a chat message between the same two peers
+ *   senderPeerId} placeholder — from before {@code ConversationIds.direct} (the canonical,
+ *   sorted-pair scheme chat messages actually use) existed. Reusing it here means a file transfer and a chat message between the same two peers
  *   land in the same conversation, not two different ones.</li>
  *   <li><b>Sends go through {@code OutboundMessageService}, not raw {@code sendEnvelope}.</b> The
  *   demos predate {@code ConnectionStrategy}/{@code OutboundMessageService} (M6b) entirely, so
@@ -198,7 +198,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
                 offer.totalChunks(), offer.chunkSize(), FileKey.fromBytes(offer.fileKey()));
         incomingTransfers.put(offer.transferId(), transfer);
 
-        String conversationId = deriveDirectConversationId(ownPeerId.value(), sender.value());
+        String conversationId = ConversationIds.direct(ownPeerId, sender);
         storage.saveFileMetadata(new FileTransfer(
                 offer.transferId(), conversationId, offer.fileName(), offer.fileSize(), offer.fileHash(),
                 offer.chunkSize(), offer.totalChunks(), TransferState.OFFERED, null, System.currentTimeMillis()));
@@ -441,25 +441,6 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
             // Historical record remains in storage (file_transfers table).
             incomingTransfers.remove(transferId);
         }
-    }
-
-    // Deliberately a duplicate of SessionManager's own private deriveDirectConversationId, not a
-    // shared reference to it -- tried sharing first (package-private access, since both classes
-    // live in the same package), and reverted after discovering what it actually cost: any
-    // reference to SessionManager forces this whole class to only ever compile alongside it, and
-    // SessionManager.java needs libsignal-client/jvm-libp2p just to compile (SignalProtocolAddress,
-    // PreKeyBundle, etc., used throughout it) -- neither of which this class otherwise needs at
-    // all. That dependency would have quietly cost this milestone real, executed verification of
-    // its single most substantial piece (accept-gate, resume-via-missingChunks, hash
-    // verification) for the sake of not duplicating four lines of pure, static string logic that
-    // is exceptionally unlikely to ever need to change independently in the two places it lives.
-    // Found by actually attempting the standalone compile, not decided by reasoning about it in
-    // the abstract -- see SessionManager's own comment on its reverted visibility change for the
-    // other half of this story.
-    private static String deriveDirectConversationId(String peerIdA, String peerIdB) {
-        return peerIdA.compareTo(peerIdB) <= 0
-                ? "direct-" + peerIdA + "-" + peerIdB
-                : "direct-" + peerIdB + "-" + peerIdA;
     }
 
     /** What this node needs to answer a chunk request for a transfer it initiated via {@code sendFile}. */

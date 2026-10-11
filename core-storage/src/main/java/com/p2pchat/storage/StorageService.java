@@ -149,12 +149,30 @@ public interface StorageService {
      * M5d: updates the {@code delivery_state} of one existing message, identified by
      * {@code messageId}. Two real callers: an inbound {@code DeliveryReceiptPayload}
      * (state → {@code DELIVERED}, for a message this node originally sent), and a local
-     * "mark read" action on a message this device received (state → {@code READ}). A no-op
-     * (does not throw) if {@code messageId} doesn't exist — a receipt racing ahead of, or
-     * arriving after, a local dedup/cleanup path shouldn't be able to crash the caller for
-     * something this secondary to the main flow.
+     * "mark read" action on a message this device received (state → {@code READ}).
+     *
+     * <p><b>F-4: monotonic.</b> The state only ever moves to a strictly higher {@link
+     * DeliveryState#rank()}; a lower or equal one is ignored, enforced in SQL. So a late
+     * {@code SENT} (the send-completion callback races the receipt handler on another thread)
+     * can never overwrite {@code DELIVERED}, and a late {@code DELIVERED} can never overwrite
+     * {@code READ}. A retry that must legitimately start over needs its own explicit reset path
+     * (F-8b), not this method.
+     *
+     * <p>A no-op (does not throw) if {@code messageId} doesn't exist — a receipt racing ahead of,
+     * or arriving after, a local dedup/cleanup path shouldn't be able to crash the caller.
+     *
+     * @return {@code true} only if a row actually changed — callers use this to decide whether
+     *         there is a state change worth announcing, so a UI is never told "DELIVERED" about a
+     *         message that is already {@code READ}.
      */
-    void updateDeliveryState(String messageId, DeliveryState newState);
+    boolean updateDeliveryState(String messageId, DeliveryState newState);
+
+    /**
+     * F-4: a single message by id, or {@code null} if none exists — never throws for a missing id.
+     * Exists so a receipt handler can check that a message really is one this node sent, in the
+     * conversation the receipt's authenticated sender belongs to, before acting on the receipt.
+     */
+    Message getMessage(String messageId);
 
     /**
      * M5d: marks every message in {@code conversationId} <b>authored by {@code senderPeerId}</b>
@@ -172,8 +190,12 @@ public interface StorageService {
      * string order agree with causal order exactly (see that class's own Javadoc and
      * {@code HlcTimestampTest.stringOrderingMatchesCompareTo}) — not a coincidence this method
      * relies on without justification.
+     *
+     * @return the ids of the messages whose state this call actually changed to {@code READ}
+     *         (those already {@code READ} are not repeated), so the caller can announce exactly
+     *         those changes. Empty if nothing changed. Select and update share one transaction.
      */
-    void markMessagesReadUpTo(String conversationId, PeerId senderPeerId, String readUpToHlcTimestamp);
+    List<String> markMessagesReadUpTo(String conversationId, PeerId senderPeerId, String readUpToHlcTimestamp);
 
     /**
      * M6g-1: every conversation, most-recently-active first. "Active" means the {@code

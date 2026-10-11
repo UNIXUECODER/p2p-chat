@@ -221,6 +221,88 @@ class SqliteStorageServiceTest {
         assertThat(stateOf(messages, "m-bob")).isEqualTo(DeliveryState.DELIVERED); // Bob's own — untouched
     }
 
+    // ---- F-4 (pre-m6h-hardening-plan.md): delivery state only moves forward ----
+
+    private void seedMessage(String id, String hlc, PeerId sender, DeliveryState state) {
+        storageService.saveConversation(new Conversation("c1", ConversationType.DIRECT, "Bob", 1000));
+        storageService.saveMessage(new Message(id, "c1", sender, new DeviceId("0"),
+                hlc, "text/plain", "x".getBytes(), state, 1));
+    }
+
+    private DeliveryState storedState(String messageId) {
+        return stateOf(storageService.queryMessages("c1", new Pagination(null, 50)), messageId);
+    }
+
+    @Test
+    void getMessageReturnsTheStoredMessageOrNull() {
+        seedMessage("m1", "1000-1", new PeerId("alice"), DeliveryState.SENT);
+
+        Message found = storageService.getMessage("m1");
+        assertThat(found).isNotNull();
+        assertThat(found.conversationId()).isEqualTo("c1");
+        assertThat(found.senderPeerId()).isEqualTo(new PeerId("alice"));
+        assertThat(storageService.getMessage("no-such-message")).isNull();
+    }
+
+    @Test
+    void updateDeliveryStateNeverDowngradesAndReportsWhetherARowChanged() {
+        seedMessage("m1", "1000-1", new PeerId("alice"), DeliveryState.SENDING);
+
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.SENT)).isTrue();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.DELIVERED)).isTrue();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.READ)).isTrue();
+
+        // The exact race F-4 names: a late SENT / DELIVERED / FAILED must not overwrite READ.
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.DELIVERED)).isFalse();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.SENT)).isFalse();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.FAILED)).isFalse();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.READ)).isFalse(); // same state: no change
+        assertThat(storedState("m1")).isEqualTo(DeliveryState.READ);
+    }
+
+    @Test
+    void aLateSentCompletionCannotOverwriteDelivered() {
+        // The send-completion callback and the receipt handler run on different threads, so a
+        // fast DELIVERED receipt can land before the "SENT" write. Order must not matter.
+        seedMessage("m1", "1000-1", new PeerId("alice"), DeliveryState.SENDING);
+
+        storageService.updateDeliveryState("m1", DeliveryState.DELIVERED);
+        storageService.updateDeliveryState("m1", DeliveryState.SENT);
+
+        assertThat(storedState("m1")).isEqualTo(DeliveryState.DELIVERED);
+    }
+
+    @Test
+    void failedMayStillAdvanceToSentButSentCannotFallBackToFailed() {
+        seedMessage("m1", "1000-1", new PeerId("alice"), DeliveryState.SENDING);
+
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.FAILED)).isTrue();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.SENT)).isTrue();
+        assertThat(storageService.updateDeliveryState("m1", DeliveryState.FAILED)).isFalse();
+        assertThat(storedState("m1")).isEqualTo(DeliveryState.SENT);
+    }
+
+    @Test
+    void updateDeliveryStateOnUnknownMessageReportsFalse() {
+        assertThat(storageService.updateDeliveryState("no-such-message", DeliveryState.READ)).isFalse();
+    }
+
+    @Test
+    void markMessagesReadUpToReturnsOnlyTheIdsItActuallyChanged() {
+        PeerId alice = new PeerId("alice");
+        seedMessage("m1", "0000000000000001000-0000000000-alice", alice, DeliveryState.DELIVERED);
+        seedMessage("m2", "0000000000000002000-0000000000-alice", alice, DeliveryState.READ); // already READ
+        seedMessage("m3", "0000000000000003000-0000000000-alice", alice, DeliveryState.SENT);  // after watermark
+
+        List<String> changed = storageService.markMessagesReadUpTo(
+                "c1", alice, "0000000000000002000-0000000000-alice");
+
+        assertThat(changed).containsExactly("m1");
+        assertThat(storageService.markMessagesReadUpTo(
+                "c1", alice, "0000000000000002000-0000000000-alice")).isEmpty(); // idempotent
+        assertThat(storedState("m3")).isEqualTo(DeliveryState.SENT);
+    }
+
     private static DeliveryState stateOf(List<Message> messages, String messageId) {
         return messages.stream()
                 .filter(m -> m.messageId().equals(messageId))

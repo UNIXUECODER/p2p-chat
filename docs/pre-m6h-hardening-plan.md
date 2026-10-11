@@ -1179,7 +1179,7 @@ change as F-3a — the two share the protocol handlers.
 all three protocols; an oversize frame is rejected without OOM; after 1,000 sequential sends, open
 stream counts at both ends return to baseline (mirrors A-1's own "flat after 1,000 sends").
 
-### F-4. Receipts trust the peer 🟠 · ✍️ Reviewed
+### F-4. Receipts trust the peer 🟠 · ✅ Verified (hardware) · 🧪 Tested (local run)
 
 **Finding.** In `SessionManager.handleChatMessage` (line 615):
 
@@ -1208,6 +1208,17 @@ trustworthy outbound read receipts (inherited M6h backlog).
 **Done when.** Tests: a contact sends a crafted read receipt naming another conversation — no
 state changes; a delivery receipt for someone else's message is ignored; DELIVERED never
 overwrites READ; READ produces an event.
+
+- *Implementation & Verification (2026-10-11 / 2026-10-12).* `ReceiptProcessor` created in `node-daemon` enforcing
+  authenticated attribution (Rule R-3) and sender conversation derivation. Direct conversation derivation unified
+  into `ConversationIds.direct`. Monotonic delivery state updates enforced in SQL using `DeliveryState.rank()`.
+  Atomic `markMessagesReadUpTo` returns modified IDs and emits `onDeliveryStateChanged(…, READ)`.
+  All test criteria satisfied: `ReceiptProcessorTest` (9 tests), `SqliteStorageServiceTest` (monotonic updates & `getMessage`),
+  `ConversationIdsTest` (5 tests), and `SessionManagerReceivePipelineTest` pass cleanly.
+  *Hardware Verification (2026-10-12):* Verified end-to-end on real hardware via 2-process matrix (`SessionManagerListenerMain`
+  on port 9350 and `SessionManagerSenderMain` on port 9351) with real PQXDH session, real SQLite storage, and live delivery
+  receipt transition confirmed in `p2p-chat.sqlite` on disk (`SENT` -> `DELIVERED`).
+
 
 ### F-5. A relayed first-contact message is not bound to a peer ID 🟠 · ✍️ Reviewed
 
@@ -1660,7 +1671,7 @@ already complete.
 ### 14.2 Order
 
 **3.0 — Independent fixes (start now; in parallel with the owner's stress tests, §15).**
-**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then F-4, F-6, F-13a/b/c/d/f, F-7d, F-3c, F-11e. None
+**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then **F-4** (**implemented and verified 2026-10-11/2026-10-12**), F-6, F-13a/b/c/d/f, F-7d, F-3c, F-11e. None
 changes a wire format; all have no unmet dependency. (F-11e here means only the `relayConnected`
 fix; the rest of F-11 waits for A-4e.)
 

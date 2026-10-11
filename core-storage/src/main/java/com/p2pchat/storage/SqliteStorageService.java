@@ -225,30 +225,89 @@ public final class SqliteStorageService implements StorageService {
         }
     }
 
-    @Override
-    public void updateDeliveryState(String messageId, DeliveryState newState) {
-        String sql = "UPDATE messages SET delivery_state = ? WHERE message_id = ?";
-        runUpdate(sql, statement -> {
-            statement.setString(1, newState.name());
-            statement.setString(2, messageId);
-        });
+    /**
+     * SQL expression mapping {@code delivery_state} to {@link DeliveryState#rank()}, built from
+     * the enum itself so the Java ranks and the SQL ranks can never disagree. A NULL or unknown
+     * stored value ranks {@code -1}, i.e. below everything, so it can always be advanced.
+     */
+    private static final String RANK_SQL = buildRankSql();
+
+    private static String buildRankSql() {
+        StringBuilder sql = new StringBuilder("CASE delivery_state");
+        for (DeliveryState state : DeliveryState.values()) {
+            sql.append(" WHEN '").append(state.name()).append("' THEN ").append(state.rank());
+        }
+        return sql.append(" ELSE -1 END").toString();
     }
 
     @Override
-    public void markMessagesReadUpTo(String conversationId, PeerId senderPeerId, String readUpToHlcTimestamp) {
+    public boolean updateDeliveryState(String messageId, DeliveryState newState) {
+        String sql = "UPDATE messages SET delivery_state = ? WHERE message_id = ? AND " + RANK_SQL + " < ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, newState.name());
+            statement.setString(2, messageId);
+            statement.setInt(3, newState.rank());
+            return statement.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
+    public Message getMessage(String messageId) {
+        String sql = "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
+                "content_type, plaintext_cache, delivery_state, created_at FROM messages WHERE message_id = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, messageId);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() ? mapMessage(resultSet) : null;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to load message " + messageId, e);
+        }
+    }
+
+    @Override
+    public List<String> markMessagesReadUpTo(String conversationId, PeerId senderPeerId, String readUpToHlcTimestamp) {
         // sender_peer_id = ? restricts this to THIS node's own outgoing messages in the
         // conversation — see this method's own Javadoc on StorageService for why that's not
-        // optional. delivery_state != 'READ' isn't required for correctness (re-marking READ as
-        // READ is harmless) but avoids rewriting rows that don't need it.
-        String sql = "UPDATE messages SET delivery_state = ? " +
-                "WHERE conversation_id = ? AND sender_peer_id = ? AND hlc_timestamp <= ? AND delivery_state != ?";
-        runUpdate(sql, statement -> {
-            statement.setString(1, DeliveryState.READ.name());
-            statement.setString(2, conversationId);
-            statement.setString(3, senderPeerId.value());
-            statement.setString(4, readUpToHlcTimestamp);
-            statement.setString(5, DeliveryState.READ.name());
+        // optional. READ is the highest rank, so "not already READ" is exactly "rank < READ".
+        // Select-then-update inside one transaction so the returned ids are exactly the rows
+        // this call changed, even with another thread writing concurrently.
+        String where = "WHERE conversation_id = ? AND sender_peer_id = ? AND hlc_timestamp <= ? AND delivery_state IS NOT ?";
+        return database.inTransaction(() -> {
+            List<String> changed = new ArrayList<>();
+            try (SqliteDatabase.Lease lease = database.lease();
+                 PreparedStatement select = lease.connection().prepareStatement(
+                         "SELECT message_id FROM messages " + where + " ORDER BY hlc_timestamp ASC")) {
+                bindReadWatermark(select, conversationId, senderPeerId, readUpToHlcTimestamp);
+                try (ResultSet resultSet = select.executeQuery()) {
+                    while (resultSet.next()) {
+                        changed.add(resultSet.getString(1));
+                    }
+                }
+                if (!changed.isEmpty()) {
+                    try (PreparedStatement update = lease.connection().prepareStatement(
+                            "UPDATE messages SET delivery_state = '" + DeliveryState.READ.name() + "' " + where)) {
+                        bindReadWatermark(update, conversationId, senderPeerId, readUpToHlcTimestamp);
+                        update.executeUpdate();
+                    }
+                }
+            } catch (SQLException e) {
+                throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
+            }
+            return changed;
         });
+    }
+
+    private static void bindReadWatermark(PreparedStatement statement, String conversationId,
+                                          PeerId senderPeerId, String readUpToHlcTimestamp) throws SQLException {
+        statement.setString(1, conversationId);
+        statement.setString(2, senderPeerId.value());
+        statement.setString(3, readUpToHlcTimestamp);
+        statement.setString(4, DeliveryState.READ.name());
     }
 
     @Override

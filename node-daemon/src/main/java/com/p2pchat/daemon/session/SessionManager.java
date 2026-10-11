@@ -25,6 +25,7 @@ import com.p2pchat.messaging.wire.HandshakeMessageCodec;
 import com.p2pchat.messaging.wire.HandshakeResponsePayload;
 import com.p2pchat.messaging.wire.HandshakeWireMessage;
 import com.p2pchat.messaging.wire.ReadReceiptPayload;
+import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.DeviceId;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectionStrategy;
@@ -200,6 +201,8 @@ public final class SessionManager implements AutoCloseable {
     private volatile String ownAddress;
     private volatile HybridLogicalClock clock;
     private volatile SecureSessionService sessions;
+    // F-4: decides whether a received delivery/read receipt is believable before storage is touched.
+    private volatile ReceiptProcessor receiptProcessor;
 
     // A-1 update: also set in start(), not the constructor -- ConnectionStrategy needs to know
     // (at construction) whether a RelaySession backs it, and building one at all means dialing
@@ -273,6 +276,7 @@ public final class SessionManager implements AutoCloseable {
         String ownPeerIdValue = extractPeerId(ownAddress);
         this.ownPeerId = PeerId.of(ownPeerIdValue);
         this.clock = new HybridLogicalClock(ownPeerIdValue);
+        this.receiptProcessor = newReceiptProcessor();
         this.sessions = new LibsignalSecureSessionService(signalStore, new SignalProtocolAddress(ownPeerIdValue, 1));
 
         if (relayMultiaddr != null && !relayMultiaddr.isBlank()) {
@@ -615,12 +619,12 @@ public final class SessionManager implements AutoCloseable {
     private void handleChatMessage(PeerId sender, ChatWireMessage message) {
         switch (message) {
             case ChatMessagePayload chat -> handleChatMessagePayload(sender, chat);
-            case DeliveryReceiptPayload receipt -> {
-                storage.updateDeliveryState(receipt.messageId(), DeliveryState.DELIVERED);
-                emit(() -> listener.onDeliveryStateChanged(receipt.messageId(), DeliveryState.DELIVERED));
-            }
-            case ReadReceiptPayload read -> storage.markMessagesReadUpTo(
-                    read.conversationId(), ownPeerId, read.readUpToHlcTimestamp().toString());
+            // F-4: receipts are claims by the peer, not facts -- ReceiptProcessor checks them
+            // against the authenticated sender and local state before anything is written, keeps
+            // delivery state monotonic, and reports only real changes (including READ, which
+            // previously produced no event at all).
+            case DeliveryReceiptPayload receipt -> receiptProcessor.onDeliveryReceipt(sender, receipt);
+            case ReadReceiptPayload read -> receiptProcessor.onReadReceipt(sender, read);
         }
     }
 
@@ -645,7 +649,7 @@ public final class SessionManager implements AutoCloseable {
         }
 
         SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
-        String conversationId = deriveDirectConversationId(ownPeerId.value(), sender.value());
+        String conversationId = ConversationIds.direct(ownPeerId, sender);
 
         // M5d dedup, consolidated here rather than duplicated per demo Main: architecture-spec
         // §15's "duplicate message delivery... -> dedup on message_id at the storage layer
@@ -731,6 +735,7 @@ public final class SessionManager implements AutoCloseable {
         this.ownAddress = ownAddress;
         this.clock = clock;
         this.sessions = sessions;
+        this.receiptProcessor = newReceiptProcessor();
         this.connectionStrategy = new ConnectionStrategy(network, 5_000);
         this.outbound = new OutboundMessageService(connectionStrategy, Duration.ofSeconds(15));
     }
@@ -748,18 +753,9 @@ public final class SessionManager implements AutoCloseable {
         return multiaddr.substring(index + "/p2p/".length());
     }
 
-    // M6g-3 update, then reverted: initially made package-private so DefaultFileTransferHandler
-    // (same package) could reuse this exact derivation. Reverted back to private after actually
-    // attempting to verify DefaultFileTransferHandler in isolation (see that class's own
-    // "duplicated, not shared" note on its own copy of this logic for the full reasoning) --
-    // sharing it would have meant DefaultFileTransferHandler.java could never compile without
-    // this whole file (which needs libsignal-client/jvm-libp2p) also compiling, quietly
-    // destroying the real, executed verification this milestone's chunk state machine could
-    // otherwise get. A concrete cost discovered by trying, not weighed accurately in advance.
-    private static String deriveDirectConversationId(String peerIdA, String peerIdB) {
-        return peerIdA.compareTo(peerIdB) <= 0
-                ? "direct-" + peerIdA + "-" + peerIdB
-                : "direct-" + peerIdB + "-" + peerIdA;
+    private ReceiptProcessor newReceiptProcessor() {
+        return new ReceiptProcessor(storage, ownPeerId,
+                (messageId, state) -> emit(() -> listener.onDeliveryStateChanged(messageId, state)));
     }
 
     /**

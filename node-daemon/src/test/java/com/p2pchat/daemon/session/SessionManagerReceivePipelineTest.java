@@ -15,6 +15,7 @@ import com.p2pchat.messaging.wire.HandshakeMessageCodec;
 import com.p2pchat.messaging.wire.HandshakeResponsePayload;
 import com.p2pchat.messaging.wire.HandshakeWireMessage;
 import com.p2pchat.messaging.wire.ReadReceiptPayload;
+import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectivityStatus;
 import com.p2pchat.storage.SqliteDatabase;
@@ -64,6 +65,9 @@ class SessionManagerReceivePipelineTest {
     private final PeerId ownPeerId = PeerId.of("12D3KooWOwnNode");
     private final PeerId senderPeerId = PeerId.of("12D3KooWSender");
     private final String senderAddress = "/ip4/127.0.0.1/tcp/9100/p2p/12D3KooWSender";
+    // F-4: receipts are now checked against the conversation derived from the authenticated
+    // sender, so receipt fixtures must use the real derived id rather than a made-up one.
+    private final String directConversationId = ConversationIds.direct(ownPeerId, senderPeerId);
 
     @BeforeEach
     void setUp(@TempDir Path tempDir) {
@@ -147,7 +151,7 @@ class SessionManagerReceivePipelineTest {
     void aDeliveryReceiptUpdatesTheOriginalMessagesDeliveryState() throws Exception {
         // A message THIS node sent earlier, now being acknowledged by its recipient.
         insertRawSentMessage("a1a1a1a1-0000-4000-8000-000000000003", "SENDING");
-        DeliveryReceiptPayload receipt = new DeliveryReceiptPayload("direct-a-b",
+        DeliveryReceiptPayload receipt = new DeliveryReceiptPayload(directConversationId,
                 "a1a1a1a1-0000-4000-8000-000000000003");
 
         sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(receipt));
@@ -159,12 +163,41 @@ class SessionManagerReceivePipelineTest {
     void aReadReceiptMarksThisNodesOwnMessagesReadUpToTheGivenTimestamp() throws Exception {
         insertRawSentMessageWithTimestamp("a1a1a1a1-0000-4000-8000-000000000004",
                 new HlcTimestamp(500L, 0, ownPeerId.value()).toString());
-        ReadReceiptPayload readReceipt = new ReadReceiptPayload("direct-a-b",
+        ReadReceiptPayload readReceipt = new ReadReceiptPayload(directConversationId,
                 new HlcTimestamp(1000L, 0, senderPeerId.value()));
 
         sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(readReceipt));
 
         assertThat(deliveryStateOf("a1a1a1a1-0000-4000-8000-000000000004")).isEqualTo("READ");
+    }
+
+    // ---- F-4: SessionManager routes receipts through ReceiptProcessor (full rule coverage lives in
+    // ReceiptProcessorTest; these two prove the wiring end to end through handleDecryptedPlaintext).
+
+    @Test
+    void aDeliveryReceiptFromAPeerOutsideTheConversationIsIgnored() throws Exception {
+        insertRawSentMessage("a1a1a1a1-0000-4000-8000-000000000011", "SENDING");
+        PeerId someoneElse = PeerId.of("12D3KooWSomeoneElse");
+        DeliveryReceiptPayload forged = new DeliveryReceiptPayload(directConversationId,
+                "a1a1a1a1-0000-4000-8000-000000000011");
+
+        sessionManager.handleDecryptedPlaintext(someoneElse, ChatMessageCodec.encode(forged));
+
+        assertThat(deliveryStateOf("a1a1a1a1-0000-4000-8000-000000000011")).isEqualTo("SENDING");
+    }
+
+    @Test
+    void aReadReceiptNamingAConversationThePeerIsNotInChangesNothing() throws Exception {
+        insertRawSentMessageWithTimestamp("a1a1a1a1-0000-4000-8000-000000000012",
+                new HlcTimestamp(500L, 0, ownPeerId.value()).toString());
+        PeerId someoneElse = PeerId.of("12D3KooWSomeoneElse");
+        // someoneElse authenticates as themselves but names MY conversation with senderPeerId.
+        ReadReceiptPayload forged = new ReadReceiptPayload(directConversationId,
+                new HlcTimestamp(9999L, 0, ownPeerId.value()));
+
+        sessionManager.handleDecryptedPlaintext(someoneElse, ChatMessageCodec.encode(forged));
+
+        assertThat(deliveryStateOf("a1a1a1a1-0000-4000-8000-000000000012")).isEqualTo("SENDING");
     }
 
     // ---- M6g-3: DaemonEventListener wiring. A separate, locally-constructed SessionManager per
@@ -263,7 +296,7 @@ class SessionManagerReceivePipelineTest {
                 new HybridLogicalClock(ownPeerId.value()), fakeSessions);
         try {
             insertRawSentMessage("a1a1a1a1-0000-4000-8000-000000000008", "SENDING");
-            DeliveryReceiptPayload receipt = new DeliveryReceiptPayload("direct-a-b",
+            DeliveryReceiptPayload receipt = new DeliveryReceiptPayload(directConversationId,
                     "a1a1a1a1-0000-4000-8000-000000000008");
 
             sm.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(receipt));
@@ -483,11 +516,11 @@ class SessionManagerReceivePipelineTest {
 
     private void insertRawSentMessageWithTimestamp(String messageId, String hlcTimestamp) throws Exception {
         try (Statement statement = database.connection().createStatement()) {
-            statement.execute("INSERT INTO conversations (conversation_id, type, created_at) " +
-                    "VALUES ('direct-a-b', 'DIRECT', 0)");
+            statement.execute("INSERT OR IGNORE INTO conversations (conversation_id, type, created_at) " +
+                    "VALUES ('" + directConversationId + "', 'DIRECT', 0)");
             statement.execute("INSERT INTO messages (message_id, conversation_id, sender_peer_id, " +
                     "hlc_timestamp, content_type, delivery_state, created_at) VALUES ('" + messageId +
-                    "', 'direct-a-b', '" + ownPeerId.value() + "', '" + hlcTimestamp + "', 'text/plain', 'SENDING', 0)");
+                    "', '" + directConversationId + "', '" + ownPeerId.value() + "', '" + hlcTimestamp + "', 'text/plain', 'SENDING', 0)");
         }
     }
 
