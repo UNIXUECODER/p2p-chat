@@ -1557,7 +1557,9 @@ small (2–4 threads), since few WebSocket clients exist.
 **Done when.** A latency test: a `files.send` of a ≥ 1 GiB file does not delay an unrelated
 `network.status` on another connection beyond a stated bound (measured, asserted).
 
-### F-13. Smaller defects 🟡 · ✍️ Reviewed
+### F-13. Smaller defects 🟡 · ✍️ Reviewed (F-13a/b: ✅ Verified (hardware) · 🧪 Tested)
+
+**Status (2026-10-11 / 2026-10-12): F-13a and F-13b implemented; 🧪 tested; ✅ verified (hardware).** F-13a: `validateOffer` now accepts `totalChunks == 0` (negative still rejected); the existing `totalChunks == chunkCount(fileSize, chunkSize)` check keeps 0 legal only for empty files, and `completeTransfer` creates/truncates the destination and verifies the empty hash. Verified on real hardware via 2-process live transfer (`SessionManagerListenerMain` and `SessionManagerSenderMain`), confirming destination creation (0 bytes), empty SHA-256 hash verification, and SQLite state `COMPLETED`. F-13b: `createIdentity` validates before writing (null, > 64 code points, control and line/paragraph separators rejected; emoji/ZWJ accepted), `loadIdentity` parses from the last newline, and creation writes temp files then atomically moves them with `identity.pub` last. `JsonRpcRouter` reports a rejected name as `-32602`. F-13c, d, f, g remain open.
 
 **F-13a — Zero-byte files cannot be sent.** `FileChunker.chunkCount(0, …)` returns 0 (line 32) but
 `validateOffer` (`DefaultFileTransferHandler` line 224) rejects `totalChunks <= 0`; the sender gets a
@@ -1671,7 +1673,7 @@ already complete.
 ### 14.2 Order
 
 **3.0 — Independent fixes (start now; in parallel with the owner's stress tests, §15).**
-**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then **F-4** (**implemented and verified 2026-10-11/2026-10-12**), F-6, F-13a/b/c/d/f, F-7d, F-3c, F-11e. None
+**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then **F-4** (**implemented and verified 2026-10-11/2026-10-12**), **F-13a/b** (**implemented and verified 2026-10-11/2026-10-12**), F-6, F-13c/d/f, F-7d, F-3c, F-11e. None
 changes a wire format; all have no unmet dependency. (F-11e here means only the `relayConnected`
 fix; the rest of F-11 waits for A-4e.)
 

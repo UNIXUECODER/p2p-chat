@@ -335,6 +335,73 @@ class DefaultFileTransferHandlerTest {
         }
     }
 
+    // ---- F-13a (pre-m6h-hardening-plan.md): a zero-byte file is a valid file ----
+
+    @Test
+    void aZeroByteFileTransfersEndToEndAndVerifiesTheEmptyHash(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("empty.bin", 0);
+        Path saveFile = h.receiverDir.resolve("received-empty.bin");
+        List<Harness.CapturedEvent> events = new CopyOnWriteArrayList<>();
+        h.receiverListener = h.captureInto(events);
+
+        String transferId = h.offer(sourceFile);
+
+        // Before the fix the receiver silently dropped this offer: validateOffer rejected
+        // totalChunks <= 0, while the sender had already reported success.
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.OFFERED);
+        assertThat(events).anyMatch(e -> e.type().equals("offer"));
+
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        assertThat(Files.exists(saveFile)).isTrue();
+        assertThat(Files.size(saveFile)).isZero();
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(events).anyMatch(e -> e.type().equals("progress") && e.state() == TransferState.COMPLETED);
+    }
+
+    @Test
+    void acceptingAZeroByteFileReplacesAnExistingDestinationRatherThanFailingOnItsHash(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("empty.bin", 0);
+        Path saveFile = h.receiverDir.resolve("already-here.bin");
+        Files.write(saveFile, "old content the user chose to overwrite".getBytes());
+
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        // Same contract as a non-empty transfer: accepting means the received content becomes the
+        // destination's content. Otherwise the old bytes would be hashed and the transfer FAILED.
+        assertThat(Files.size(saveFile)).isZero();
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+    }
+
+    @Test
+    void aZeroByteFileOfferWithNonZeroTotalChunksIsStillRejected(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        String transferId = UUID.randomUUID().toString();
+        FileOfferPayload inconsistent = new FileOfferPayload(transferId,
+                "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value(), "empty.bin", 0,
+                FileChunker.sha256Hex(new byte[0]), 1024, 5, FileKey.generate().bytes());
+
+        h.receiverHandler.onFileOffer(h.senderId, inconsistent);
+
+        assertThat(h.receiverStorage.getTransferState(transferId)).isNull();
+    }
+
+    @Test
+    void aNonEmptyFileClaimingZeroChunksIsStillRejected(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        String transferId = UUID.randomUUID().toString();
+        FileOfferPayload inconsistent = new FileOfferPayload(transferId,
+                "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value(), "x.bin", 1,
+                "0".repeat(64), 1024, 0, FileKey.generate().bytes());
+
+        h.receiverHandler.onFileOffer(h.senderId, inconsistent);
+
+        assertThat(h.receiverStorage.getTransferState(transferId)).isNull();
+    }
+
     @Test
     void offerWithNegativeFileSizeIsRejected(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);

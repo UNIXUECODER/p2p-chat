@@ -277,7 +277,15 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                     JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST,
                             "an identity already exists for this daemon; identity.create refuses to overwrite it")));
         }
-        Identity identity = identityService.createIdentity(displayName);
+        Identity identity;
+        try {
+            identity = identityService.createIdentity(displayName);
+        } catch (IllegalArgumentException e) {
+            // F-13b: a rejected display name (null, too long, control/line-break characters) is
+            // the client's mistake, not a daemon failure -- report it as such rather than as an
+            // internal error. createIdentity validates before writing, so nothing was created.
+            throw new JsonRpcParamException(e.getMessage());
+        }
         SignalIdentityVault.loadOrCreate(dataDir);
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
                 request.id(), RpcJsonMapper.identityJson(identity, sessionManager.localPeerId())));

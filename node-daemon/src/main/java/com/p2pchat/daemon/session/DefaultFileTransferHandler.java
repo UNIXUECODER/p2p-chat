@@ -226,8 +226,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
             return "chunkSize " + offer.chunkSize() + " outside allowed range ["
                     + FileChunker.MIN_CHUNK_SIZE_BYTES + ", " + FileChunker.MAX_CHUNK_SIZE_BYTES + "]";
         }
-        if (offer.totalChunks() <= 0) {
-            return "totalChunks " + offer.totalChunks() + " must be positive";
+        // F-13a: zero is allowed here on purpose -- a zero-byte file has zero chunks. Whether a
+        // given zero is legitimate is decided by the consistency check below, which only accepts
+        // totalChunks == 0 when fileSize == 0 (and rejects 0 for any non-empty file).
+        if (offer.totalChunks() < 0) {
+            return "totalChunks " + offer.totalChunks() + " is negative";
         }
         if (offer.fileSize() < 0) {
             return "fileSize " + offer.fileSize() + " is negative";
@@ -416,7 +419,13 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
             synchronized (transfer) {
                 destination = transfer.outputFile;
             }
-            if (destination != null && !Files.exists(destination)) {
+            if (destination != null && transfer.totalChunks == 0) {
+                // F-13a: a zero-byte file never receives a chunk, so nothing ever wrote the
+                // destination. Create it empty, or truncate it if the user chose an existing
+                // file -- the same "accepted content replaces the destination" contract a
+                // non-empty transfer has. The hash check below then verifies the empty hash.
+                Files.write(destination, new byte[0]);
+            } else if (destination != null && !Files.exists(destination)) {
                 // Every chunk is already marked received in storage, but nothing has actually
                 // been written to disk yet -- true only when accept-time found zero missing
                 // chunks with no prior write ever having happened (a pathological "already fully

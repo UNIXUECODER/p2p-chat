@@ -192,6 +192,19 @@ class JsonRpcRouterTest {
         assertThat(identityService.createCalled).isFalse();
     }
 
+    @Test
+    void identityCreateWithARejectedDisplayNameIsInvalidParamsNotAnInternalError() {
+        // F-13b: the real JavaIdentityService rejects control characters / overlong names with an
+        // IllegalArgumentException; the router must surface that as the client's mistake.
+        identityService.createThrows = new IllegalArgumentException("displayName must not contain control or line-break characters");
+
+        String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"identity.create\",\"params\":{\"displayName\":\"bad\"}}");
+
+        assertThat(response).contains("\"code\":-32602");
+        assertThat(response).contains("control or line-break");
+        assertThat(response).doesNotContain("-32603");
+    }
+
     // ==================================================================== contacts.*
 
     @Test
@@ -441,10 +454,14 @@ class JsonRpcRouterTest {
         Identity identity;
         boolean throwNotFound = false;
         boolean createCalled = false;
+        RuntimeException createThrows = null;
 
         @Override
         public Identity createIdentity(String displayName) {
             createCalled = true;
+            if (createThrows != null) {
+                throw createThrows;
+            }
             identity = new Identity("app-hex-id", displayName, new byte[]{1}, 999L);
             return identity;
         }
