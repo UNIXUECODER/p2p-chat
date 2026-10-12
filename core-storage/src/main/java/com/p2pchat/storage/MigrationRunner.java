@@ -116,14 +116,11 @@ public final class MigrationRunner {
         try {
             connection.setAutoCommit(false);
             try (Statement statement = connection.createStatement()) {
-                // Every migration script this project writes is pure DDL with no semicolons
-                // inside string literals or comments, so a plain split on ";" is sufficient —
-                // this is not a general-purpose SQL statement splitter.
-                for (String individualStatement : sql.split(";")) {
-                    String trimmed = individualStatement.trim();
-                    if (!trimmed.isEmpty()) {
-                        statement.execute(trimmed);
-                    }
+                // F-13c: SqlScriptSplitter respects comments, string literals, quoted identifiers and
+                // trigger bodies. This used to be sql.split(";"), which worked only because no
+                // shipped script happened to contain a semicolon anywhere but a terminator.
+                for (String individualStatement : SqlScriptSplitter.split(sql)) {
+                    statement.execute(individualStatement);
                 }
             }
             try (PreparedStatement insert = connection.prepareStatement(

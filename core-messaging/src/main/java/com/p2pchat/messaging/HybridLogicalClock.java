@@ -126,23 +126,37 @@ public final class HybridLogicalClock {
     }
 
     /**
-     * A remote timestamp's physical component is too far ahead of this node's own physical clock
-     * to be trusted. Carries enough detail to log the rejection clearly, per the policy this
-     * exists to implement (see {@link HybridLogicalClock#checkDrift}).
+     * A remote timestamp's physical component is too far from this node's own physical clock to
+     * be trusted -- either too far ahead ({@link Direction#FUTURE}) or, since F-13d, too far
+     * behind ({@link Direction#PAST}). Carries enough detail to log the rejection clearly, per the
+     * policy this exists to implement (see {@link HybridLogicalClock#checkDrift}).
      */
     public static final class RemoteTimestampRejectedException extends RuntimeException {
+
+        /** Which side of local physical time the rejected timestamp fell on. */
+        public enum Direction { FUTURE, PAST }
+
+        private final Direction direction;
         private final long remotePhysical;
         private final long localPhysical;
         private final long driftMillis;
         private final long maxDriftMillis;
 
-        RemoteTimestampRejectedException(long remotePhysical, long localPhysical, long driftMillis, long maxDriftMillis) {
-            super("remote timestamp " + driftMillis + "ms ahead of local physical time (max allowed "
-                    + maxDriftMillis + "ms) \u2014 remotePhysical=" + remotePhysical + ", localPhysical=" + localPhysical);
+        RemoteTimestampRejectedException(Direction direction, long remotePhysical, long localPhysical,
+                                         long driftMillis, long maxDriftMillis) {
+            super("remote timestamp " + driftMillis + "ms "
+                    + (direction == Direction.FUTURE ? "ahead of" : "behind")
+                    + " local physical time (max allowed " + maxDriftMillis + "ms) \u2014 remotePhysical="
+                    + remotePhysical + ", localPhysical=" + localPhysical);
+            this.direction = direction;
             this.remotePhysical = remotePhysical;
             this.localPhysical = localPhysical;
             this.driftMillis = driftMillis;
             this.maxDriftMillis = maxDriftMillis;
+        }
+
+        public Direction direction() {
+            return direction;
         }
 
         public long remotePhysical() {
@@ -153,10 +167,12 @@ public final class HybridLogicalClock {
             return localPhysical;
         }
 
+        /** How far the remote timestamp was from local time, in the direction given by {@link #direction()} (always positive). */
         public long driftMillis() {
             return driftMillis;
         }
 
+        /** The bound that was exceeded: the maximum future drift or the maximum age, per {@link #direction()}. */
         public long maxDriftMillis() {
             return maxDriftMillis;
         }
@@ -174,33 +190,58 @@ public final class HybridLogicalClock {
     public static final Duration DEFAULT_MAX_FUTURE_DRIFT = Duration.ofMinutes(5);
 
     /**
-     * Checks whether {@code remote}'s physical component is within {@code maxFutureDrift} of this
-     * node's own current physical time, throwing {@link RemoteTimestampRejectedException} if not.
-     * Purely a check — does not read or modify this clock's state, and calling it never advances
-     * anything. Intended use: call this immediately before {@link #update} for any timestamp that
-     * arrived from a remote peer (never for a purely local value, which by definition can't have
-     * this problem); on rejection, the caller should not call {@code update} with that value, and
-     * should not process whatever event carried it, exactly as the pre-M6 cleanup pass's own
-     * checklist item for this describes ("reject or quarantine... log the event clearly").
-     *
-     * <p>Deliberately only checks the future direction. A remote timestamp far in the PAST is not
-     * a trust problem the way one far in the future is — {@code update}'s own {@code max()}-based
-     * algorithm already handles a stale/slow peer correctly (this node's own physical time simply
-     * dominates), and rejecting old-but-honest messages would be actively wrong.
+     * F-13d: default maximum age of an accepted remote timestamp. Thirty days is deliberately far
+     * above the longest an honest message can legitimately sit in transit -- the relay spool keeps
+     * a message for 7 days and the outbox's maximum age is 7 days -- so honest delayed delivery is
+     * never rejected, while a contact can no longer backdate a message to an arbitrary position in
+     * history (including, at the extreme, the epoch). Like {@link #DEFAULT_MAX_FUTURE_DRIFT}, a
+     * policy default rather than a derived constant.
      */
-    public void checkDrift(HlcTimestamp remote, Duration maxFutureDrift) {
+    public static final Duration DEFAULT_MAX_PAST_AGE = Duration.ofDays(30);
+
+    /**
+     * Checks whether {@code remote}'s physical component is within {@code maxFutureDrift} ahead
+     * of, and no older than {@code maxPastAge} behind, this node's own current physical time,
+     * throwing {@link RemoteTimestampRejectedException} if not. Purely a check -- does not read or
+     * modify this clock's state, and calling it never advances anything. Intended use: call this
+     * immediately before {@link #update} for any timestamp that arrived from a remote peer (never
+     * for a purely local value, which by definition can't have this problem); on rejection, the
+     * caller should not call {@code update} with that value, and should not process whatever
+     * event carried it ("reject or quarantine... log the event clearly").
+     *
+     * <p><b>Both directions are bounded.</b> A far-future timestamp could inflate this node's
+     * clock. A far-past one cannot harm the clock ({@code update}'s {@code max()} handles it), but
+     * it can still be used to place a message at an arbitrary position in conversation history,
+     * which is why F-13d added the lower bound. Earlier versions of this method bounded only the
+     * future, reasoning that rejecting old-but-honest messages would be wrong; that remains true
+     * for an honest message of ordinary age, which is exactly what the 30-day default protects.
+     * Both bounds are inclusive: a timestamp exactly at either limit is accepted.
+     */
+    public void checkDrift(HlcTimestamp remote, Duration maxFutureDrift, Duration maxPastAge) {
         Objects.requireNonNull(remote, "remote");
         Objects.requireNonNull(maxFutureDrift, "maxFutureDrift");
+        Objects.requireNonNull(maxPastAge, "maxPastAge");
         long pt = physicalClock.millis();
-        long driftMillis = remote.physical() - pt;
-        long maxDriftMillis = maxFutureDrift.toMillis();
-        if (driftMillis > maxDriftMillis) {
-            throw new RemoteTimestampRejectedException(remote.physical(), pt, driftMillis, maxDriftMillis);
+        long offsetMillis = remote.physical() - pt;
+        long maxFutureMillis = maxFutureDrift.toMillis();
+        long maxPastMillis = maxPastAge.toMillis();
+        if (offsetMillis > maxFutureMillis) {
+            throw new RemoteTimestampRejectedException(
+                    RemoteTimestampRejectedException.Direction.FUTURE, remote.physical(), pt, offsetMillis, maxFutureMillis);
+        }
+        if (-offsetMillis > maxPastMillis) {
+            throw new RemoteTimestampRejectedException(
+                    RemoteTimestampRejectedException.Direction.PAST, remote.physical(), pt, -offsetMillis, maxPastMillis);
         }
     }
 
-    /** {@link #checkDrift(HlcTimestamp, Duration)} using {@link #DEFAULT_MAX_FUTURE_DRIFT}. */
+    /** {@link #checkDrift(HlcTimestamp, Duration, Duration)} using {@link #DEFAULT_MAX_PAST_AGE}. */
+    public void checkDrift(HlcTimestamp remote, Duration maxFutureDrift) {
+        checkDrift(remote, maxFutureDrift, DEFAULT_MAX_PAST_AGE);
+    }
+
+    /** {@link #checkDrift(HlcTimestamp, Duration, Duration)} using both defaults. */
     public void checkDrift(HlcTimestamp remote) {
-        checkDrift(remote, DEFAULT_MAX_FUTURE_DRIFT);
+        checkDrift(remote, DEFAULT_MAX_FUTURE_DRIFT, DEFAULT_MAX_PAST_AGE);
     }
 }

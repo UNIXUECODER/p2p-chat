@@ -94,7 +94,7 @@ class SessionManagerReceivePipelineTest {
     void aNewChatMessageIsPersistedAndAcknowledged() throws Exception {
         ChatMessagePayload chat = new ChatMessagePayload(
                 "a1a1a1a1-0000-4000-8000-000000000001", senderAddress,
-                new HlcTimestamp(1000L, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-a-b", "text/plain",
                 "hello".getBytes(StandardCharsets.UTF_8), null);
 
         sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
@@ -111,7 +111,7 @@ class SessionManagerReceivePipelineTest {
     void aDuplicateMessageIsNotPersistedTwiceButIsStillAcknowledged() throws Exception {
         ChatMessagePayload chat = new ChatMessagePayload(
                 "a1a1a1a1-0000-4000-8000-000000000002", senderAddress,
-                new HlcTimestamp(1000L, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-a-b", "text/plain",
                 "hello again".getBytes(StandardCharsets.UTF_8), null);
         byte[] wire = ChatMessageCodec.encode(chat);
 
@@ -122,6 +122,37 @@ class SessionManagerReceivePipelineTest {
         // Acknowledged both times -- the sender has no way to know their first ack was lost.
         awaitSentCount(2);
         assertThat(fakeNetwork.sentTo()).hasSize(2);
+    }
+
+    @Test
+    void aBackdatedMessageOlderThanTheMaximumAgeIsRejectedNotPersistedNorAcknowledged() throws Exception {
+        // F-13d: the past direction used to be unbounded, so a contact could place a message at any
+        // position in history -- including the epoch. Same treatment as the future case: not
+        // persisted, not acknowledged.
+        long tooOld = System.currentTimeMillis() - HybridLogicalClock.DEFAULT_MAX_PAST_AGE.toMillis() - 60_000;
+        ChatMessagePayload chat = new ChatMessagePayload(
+                "a1a1a1a1-0000-4000-8000-000000000006", senderAddress,
+                new HlcTimestamp(tooOld, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                "from long ago".getBytes(StandardCharsets.UTF_8), null);
+
+        sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
+
+        assertThat(storage.hasMessage(chat.messageId())).isFalse();
+        Thread.sleep(200);
+        assertThat(fakeNetwork.sentTo()).isEmpty();
+    }
+
+    @Test
+    void anHonestlyDelayedMessageWithinTheMaximumAgeIsStillAccepted() throws Exception {
+        long sevenDaysAgo = System.currentTimeMillis() - java.time.Duration.ofDays(7).toMillis(); // the spool's TTL
+        ChatMessagePayload chat = new ChatMessagePayload(
+                "a1a1a1a1-0000-4000-8000-000000000007", senderAddress,
+                new HlcTimestamp(sevenDaysAgo, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                "delayed but honest".getBytes(StandardCharsets.UTF_8), null);
+
+        sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
+
+        assertThat(storage.hasMessage(chat.messageId())).isTrue();
     }
 
     @Test
@@ -236,7 +267,7 @@ class SessionManagerReceivePipelineTest {
         try {
             ChatMessagePayload chat = new ChatMessagePayload(
                     "a1a1a1a1-0000-4000-8000-000000000006", senderAddress,
-                    new HlcTimestamp(1000L, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                    new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-a-b", "text/plain",
                     "event test".getBytes(StandardCharsets.UTF_8), null);
 
             sm.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
@@ -266,7 +297,7 @@ class SessionManagerReceivePipelineTest {
         try {
             ChatMessagePayload chat = new ChatMessagePayload(
                     "a1a1a1a1-0000-4000-8000-000000000007", senderAddress,
-                    new HlcTimestamp(1000L, 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                    new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-a-b", "text/plain",
                     "sent twice".getBytes(StandardCharsets.UTF_8), null);
             byte[] wire = ChatMessageCodec.encode(chat);
 

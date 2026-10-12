@@ -326,15 +326,82 @@ class HybridLogicalClockTest {
                 });
     }
 
+    // --- F-13d (pre-m6h-hardening-plan.md): checkDrift used to bound only the FUTURE, on the
+    // reasoning that rejecting old-but-honest messages "would be actively wrong". That is still
+    // true of an honest message that is a few days old -- which is why the default bound is 30
+    // days, comfortably above the relay spool's 7-day TTL and the outbox's 7-day maximum age -- but
+    // an UNBOUNDED past let any contact backdate a message to an arbitrary position in history.
+
+    private static final long DAY_MS = 24L * 60 * 60 * 1000;
+
     @Test
-    void checkDriftNeverRejectsARemoteTimestampInThePast() {
-        // Only the future direction is a trust problem — update()'s own max()-based algorithm
-        // already handles a stale/slow peer correctly. See checkDrift's own Javadoc.
-        MutableTestClock clock = new MutableTestClock(10_000_000L);
+    void theDefaultMaximumAgeIsThirtyDaysComfortablyAboveTheSevenDaySpoolTtl() {
+        assertThat(HybridLogicalClock.DEFAULT_MAX_PAST_AGE).isEqualTo(Duration.ofDays(30));
+        assertThat(HybridLogicalClock.DEFAULT_MAX_PAST_AGE).isGreaterThan(Duration.ofDays(7));
+    }
+
+    @Test
+    void checkDriftStillAcceptsAnHonestMessageThatSatForTheFullSpoolTtl() {
+        MutableTestClock clock = new MutableTestClock(100 * DAY_MS);
         HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
-        HlcTimestamp remote = new HlcTimestamp(0L, 0, "node-b"); // as far in the past as a timestamp can be
+        HlcTimestamp remote = new HlcTimestamp(100 * DAY_MS - 7 * DAY_MS, 0, "node-b"); // 7 days old
 
         hlc.checkDrift(remote); // must not throw
+    }
+
+    @Test
+    void checkDriftAcceptsATimestampExactlyAtTheMaximumAge() {
+        MutableTestClock clock = new MutableTestClock(100 * DAY_MS);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+        HlcTimestamp remote = new HlcTimestamp(100 * DAY_MS - 30 * DAY_MS, 0, "node-b");
+
+        hlc.checkDrift(remote); // exactly at the boundary: must not throw, like the future bound
+    }
+
+    @Test
+    void checkDriftRejectsATimestampOneMillisecondOlderThanTheMaximumAge() {
+        MutableTestClock clock = new MutableTestClock(100 * DAY_MS);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+        HlcTimestamp backdated = new HlcTimestamp(100 * DAY_MS - 30 * DAY_MS - 1, 0, "node-b");
+
+        assertThatThrownBy(() -> hlc.checkDrift(backdated))
+                .isInstanceOfSatisfying(HybridLogicalClock.RemoteTimestampRejectedException.class, rejected -> {
+                    assertThat(rejected.direction()).isEqualTo(HybridLogicalClock.RemoteTimestampRejectedException.Direction.PAST);
+                    assertThat(rejected.driftMillis()).isEqualTo(30 * DAY_MS + 1);
+                    assertThat(rejected.maxDriftMillis()).isEqualTo(30 * DAY_MS);
+                    assertThat(rejected.getMessage()).contains("behind");
+                });
+    }
+
+    @Test
+    void checkDriftRejectsATimestampAtTheEpochTheClassicBackdatingAttack() {
+        MutableTestClock clock = new MutableTestClock(100 * DAY_MS);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+
+        assertThatThrownBy(() -> hlc.checkDrift(new HlcTimestamp(0L, 0, "node-b")))
+                .isInstanceOf(HybridLogicalClock.RemoteTimestampRejectedException.class);
+    }
+
+    @Test
+    void theMaximumAgeIsConfigurable() {
+        MutableTestClock clock = new MutableTestClock(100 * DAY_MS);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+        HlcTimestamp threeDaysOld = new HlcTimestamp(100 * DAY_MS - 3 * DAY_MS, 0, "node-b");
+
+        hlc.checkDrift(threeDaysOld, HybridLogicalClock.DEFAULT_MAX_FUTURE_DRIFT, Duration.ofDays(4)); // fine
+        assertThatThrownBy(() -> hlc.checkDrift(threeDaysOld, HybridLogicalClock.DEFAULT_MAX_FUTURE_DRIFT, Duration.ofDays(2)))
+                .isInstanceOf(HybridLogicalClock.RemoteTimestampRejectedException.class);
+    }
+
+    @Test
+    void aFutureRejectionStillReportsTheFutureDirection() {
+        MutableTestClock clock = new MutableTestClock(1_000_000L);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+
+        assertThatThrownBy(() -> hlc.checkDrift(new HlcTimestamp(1_100_000L, 0, "node-b"), Duration.ofSeconds(60)))
+                .isInstanceOfSatisfying(HybridLogicalClock.RemoteTimestampRejectedException.class,
+                        rejected -> assertThat(rejected.direction())
+                                .isEqualTo(HybridLogicalClock.RemoteTimestampRejectedException.Direction.FUTURE));
     }
 
     @Test

@@ -76,7 +76,7 @@ class SessionManagerRelayInboundTest {
     void relayDeliveredChatMessageIsAttributedToTheFramesOriginalSender() throws Exception {
         ChatMessagePayload chat = new ChatMessagePayload(
                 "b2b2b2b2-0000-4000-8000-000000000001", senderAddress,
-                new HlcTimestamp(1000L, 0, senderPeerId.value()), "direct-relay-a-b", "text/plain",
+                new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-relay-a-b", "text/plain",
                 "hello via relay".getBytes(StandardCharsets.UTF_8), null);
         byte[] wire = EncryptedFrameCodec.encode(new EncryptedFrame(false, ChatMessageCodec.encode(chat)));
 

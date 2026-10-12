@@ -68,6 +68,52 @@ class MigrationRunnerTest {
     }
 
     @Test
+    void aMigrationWithSemicolonsInCommentsStringsAndATriggerAppliesCorrectly(@TempDir Path tempDir) throws Exception {
+        // F-13c: the fixture contains a ";" in a line comment, a block comment, a string default,
+        // an escaped-quote literal and a multi-statement trigger body. The old String.split(";")
+        // runner cut every one of those in half.
+        MigrationRunner runner = new MigrationRunner("/db/test-migration/", List.of("V001__tricky_semicolons.sql"));
+
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("t.sqlite"))) {
+            runner.migrate(connection);
+
+            try (Statement statement = connection.createStatement();
+                 ResultSet items = statement.executeQuery("SELECT name FROM items")) {
+                assertThat(items.next()).isTrue();
+                assertThat(items.getString("name")).isEqualTo("it's a semi;colon");
+            }
+            // The trigger really was created whole: inserting into items wrote an audit row.
+            try (Statement statement = connection.createStatement();
+                 ResultSet audit = statement.executeQuery("SELECT note FROM audit")) {
+                assertThat(audit.next()).isTrue();
+                assertThat(audit.getString("note")).isEqualTo("inserted; it's a semi;colon");
+            }
+        }
+    }
+
+    @Test
+    void everyDefaultMigrationAppliesToAFreshDatabaseAndTheSplitterAgreesWithTheLegacySplit(@TempDir Path tempDir) throws Exception {
+        // Guards the real scripts: they must still apply, and none of them may produce a different
+        // statement list under the new splitter than they did under the old naive split -- i.e. the
+        // change cannot alter what any shipped migration does.
+        for (String script : List.of("V001__init.sql", "V002__signal_store.sql",
+                "V003__kyber_base_key_replay.sql", "V004__peer_routes.sql")) {
+            String sql = new String(MigrationRunner.class.getResourceAsStream("/db/migration/" + script).readAllBytes(),
+                    java.nio.charset.StandardCharsets.UTF_8);
+            List<String> legacy = java.util.Arrays.stream(sql.split(";")).map(String::trim).filter(x -> !x.isEmpty()).toList();
+            assertThat(SqlScriptSplitter.split(sql)).as(script).isEqualTo(legacy);
+        }
+        try (Connection connection = DriverManager.getConnection("jdbc:sqlite:" + tempDir.resolve("fresh.sqlite"))) {
+            new MigrationRunner().migrate(connection);
+            try (Statement statement = connection.createStatement();
+                 ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
+                resultSet.next();
+                assertThat(resultSet.getInt("v")).isEqualTo(4);
+            }
+        }
+    }
+
+    @Test
     void separateMigrationSetsDoNotInterfere(@TempDir Path tempDir) throws Exception {
         // core-storage's own migrations and a completely unrelated custom set, run against two
         // separate database files, must not share state or schema in any way -- the whole point

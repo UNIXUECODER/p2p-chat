@@ -293,6 +293,14 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
             System.out.println("[file] chunk request for unknown transfer " + request.transferId() + " - ignoring");
             return;
         }
+        // F-13f: only the peer this transfer was offered to may ask for its chunks. A transferId
+        // is a random UUID known only to the two parties, so this is defence in depth -- but it
+        // costs one comparison and means a transferId alone never lets a third party interact.
+        if (!transfer.targetPeerId.equals(sender)) {
+            System.out.println("[file] chunk request for transfer " + request.transferId() + " from " + sender
+                    + ", which is not the peer it was offered to - ignoring");
+            return;
+        }
         transfer.lastActivityEpochMs = System.currentTimeMillis();
         System.out.println("[file] chunk request received: " + request.missingChunkIndices().length + " chunk(s) requested");
 
@@ -349,6 +357,12 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         IncomingTransfer transfer = incomingTransfers.get(chunk.transferId());
         if (transfer == null) {
             System.out.println("[file] chunk for unknown transfer " + chunk.transferId() + " - ignoring");
+            return;
+        }
+        // F-13f: only the peer that made the offer may send its chunks (see onFileChunkRequest).
+        if (!transfer.senderPeerId.equals(sender)) {
+            System.out.println("[file] chunk for transfer " + chunk.transferId() + " from " + sender
+                    + ", which is not the peer that offered it - ignoring");
             return;
         }
 

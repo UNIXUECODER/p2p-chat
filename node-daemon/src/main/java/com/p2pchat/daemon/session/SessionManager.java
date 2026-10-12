@@ -644,7 +644,7 @@ public final class SessionManager implements AutoCloseable {
             clock.checkDrift(chat.hlcTimestamp());
         } catch (HybridLogicalClock.RemoteTimestampRejectedException e) {
             System.err.println("[session-manager] REJECTED message " + chat.messageId() + " from " + sender
-                    + " -- clock drift too large: " + e.getMessage());
+                    + " -- implausible timestamp (" + e.direction() + "): " + e.getMessage());
             return;
         }
 

@@ -402,6 +402,54 @@ class DefaultFileTransferHandlerTest {
         assertThat(h.receiverStorage.getTransferState(transferId)).isNull();
     }
 
+    // ---- F-13f (pre-m6h-hardening-plan.md): chunk traffic must come from the transfer's own peer.
+    // Authenticated encryption already makes a forged chunk fail, so this is defence in depth:
+    // one `if` and a log line each, so a transferId alone never lets a third party interact.
+
+    @Test
+    void aChunkRequestFromAPeerOtherThanTheTransfersReceiverIsIgnored(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("guarded.bin", 100);
+        AtomicInteger chunksSent = new AtomicInteger(0);
+        h.senderChunkFilter = chunk -> {
+            chunksSent.incrementAndGet();
+            return true;
+        };
+        String transferId = h.offer(sourceFile);
+        PeerId stranger = new PeerId("12D3KooWStranger3333333333333333333333333333333333");
+
+        h.senderHandler.onFileChunkRequest(stranger, new FileChunkRequestPayload(transferId, new int[] {0}));
+        assertThat(chunksSent.get()).as("a stranger who knows the transferId must get nothing").isZero();
+
+        // Positive control: the same request from the real receiver is served.
+        h.senderHandler.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, new int[] {0}));
+        assertThat(chunksSent.get()).isEqualTo(1);
+    }
+
+    @Test
+    void aChunkFromAPeerOtherThanTheOffersSenderIsIgnored(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("guarded2.bin", 100);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        List<FileChunkPayload> captured = new CopyOnWriteArrayList<>();
+        h.senderChunkFilter = chunk -> {
+            captured.add(chunk); // hold it back instead of delivering, so the test controls who "sends" it
+            return false;
+        };
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+        assertThat(captured).hasSize(1);
+        PeerId stranger = new PeerId("12D3KooWStranger3333333333333333333333333333333333");
+
+        h.receiverHandler.onFileChunk(stranger, captured.get(0));
+        assertThat(h.receiverStorage.missingChunks(transferId, 1)).as("still missing: ignored").containsExactly(0);
+
+        // Positive control: the very same chunk from the real sender is accepted and completes the file.
+        h.receiverHandler.onFileChunk(h.senderId, captured.get(0));
+        assertThat(h.receiverStorage.missingChunks(transferId, 1)).isEmpty();
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+    }
+
     @Test
     void offerWithNegativeFileSizeIsRejected(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);
