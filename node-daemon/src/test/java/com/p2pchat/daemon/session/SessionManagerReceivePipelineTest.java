@@ -124,6 +124,73 @@ class SessionManagerReceivePipelineTest {
         assertThat(fakeNetwork.sentTo()).hasSize(2);
     }
 
+    // ---- F-6: peer-supplied addresses go through the DialPolicy before anything is dialed. (The policy's
+    // own rules are in DialPolicyTest; these prove the two SessionManager call sites use it. A refused
+    // address means "no direct attempt": with no relay session in this fixture, that is zero sends.)
+
+    private DialPolicy lanOnlyPolicy() throws Exception {
+        DialPolicy.Subnet lan = new DialPolicy.Subnet(java.net.InetAddress.getByName("192.168.1.20"), 24);
+        return DialPolicy.strict(() -> java.util.List.of(lan), false);
+    }
+
+    private ChatMessagePayload chatClaimingAddress(String messageId, String claimedAddress) {
+        return new ChatMessagePayload(messageId, claimedAddress,
+                new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()), "direct-a-b", "text/plain",
+                "hi".getBytes(StandardCharsets.UTF_8), null);
+    }
+
+    @Test
+    void aDeliveryReceiptIsNeverDialedToAPeerSuppliedLoopbackAddress() throws Exception {
+        sessionManager.setDialPolicyForTesting(lanOnlyPolicy());
+        ChatMessagePayload chat = chatClaimingAddress("a1a1a1a1-0000-4000-8000-000000000021",
+                "/ip4/127.0.0.1/tcp/22/p2p/" + senderPeerId.value());
+
+        sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
+
+        assertThat(storage.hasMessage(chat.messageId())).as("the message itself is still accepted").isTrue();
+        Thread.sleep(200);
+        assertThat(fakeNetwork.sentTo()).as("zero outbound dials").isEmpty();
+    }
+
+    @Test
+    void aDeliveryReceiptIsStillDialedToALegitimateLanAddress() throws Exception {
+        sessionManager.setDialPolicyForTesting(lanOnlyPolicy());
+        String lan = "/ip4/192.168.1.50/tcp/9000/p2p/" + senderPeerId.value();
+        ChatMessagePayload chat = chatClaimingAddress("a1a1a1a1-0000-4000-8000-000000000022", lan);
+
+        sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
+
+        awaitSentCount(1);
+        assertThat(fakeNetwork.sentTo()).containsExactly(lan);
+    }
+
+    @Test
+    void aHandshakeReplyIsNeverDialedToAnAddressNamingADifferentPeer() throws Exception {
+        sessionManager.setDialPolicyForTesting(lanOnlyPolicy());
+        HandshakeInitPayload init = new HandshakeInitPayload(
+                "/ip4/192.168.1.50/tcp/9000/p2p/12D3KooWSomeoneElse", Set.of("file-transfer"));
+
+        sessionManager.handleDecryptedPlaintext(senderPeerId, HandshakeMessageCodec.encode(init));
+
+        // Recording the peer's capabilities does not depend on being able to reply (see peerSupports).
+        assertThat(sessionManager.peerSupports(senderPeerId, "file-transfer")).isTrue();
+        Thread.sleep(200);
+        assertThat(fakeNetwork.sentTo()).as("zero outbound dials").isEmpty();
+    }
+
+    @Test
+    void aHandshakeReplyIsNeverDialedToAnUnattachedPrivateSubnetOrDnsName() throws Exception {
+        sessionManager.setDialPolicyForTesting(lanOnlyPolicy());
+        for (String hostile : java.util.List.of(
+                "/ip4/10.20.30.40/tcp/9000/p2p/" + senderPeerId.value(),
+                "/dns4/localhost/tcp/22/p2p/" + senderPeerId.value())) {
+            sessionManager.handleDecryptedPlaintext(senderPeerId,
+                    HandshakeMessageCodec.encode(new HandshakeInitPayload(hostile, Set.of("file-transfer"))));
+        }
+        Thread.sleep(200);
+        assertThat(fakeNetwork.sentTo()).isEmpty();
+    }
+
     @Test
     void aBackdatedMessageOlderThanTheMaximumAgeIsRejectedNotPersistedNorAcknowledged() throws Exception {
         // F-13d: the past direction used to be unbounded, so a contact could place a message at any

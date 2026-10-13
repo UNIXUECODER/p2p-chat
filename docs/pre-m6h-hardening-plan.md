@@ -1266,7 +1266,9 @@ verifies; the real peer can connect after a rejected forgery; a chat message tha
 its handshake is quarantined and released once the binding verifies; a quarantined message from a
 forger is discarded at the timeout and never persisted.
 
-### F-6. Peer-supplied `senderAddress` is dialed blindly 🟡 · ✍️ Reviewed
+### F-6. Peer-supplied `senderAddress` is dialed blindly 🟡 · ✅ Verified (hardware) · 🧪 Tested (531 tests, 0 failures, 6 skipped)
+
+**Status (2026-10-12): `DialPolicy` implemented and applied at all three audited sites; ✅ Verified (hardware) via 2-process live run with file transfer; 🧪 Tested (531 tests, 0 failures, 6 skipped across 69 test suites).** Accepted addresses: plain `/ip4|ip6/<literal>/tcp/<port>/p2p/<id>`, canonical form only, `/p2p/` equal to the authenticated sender, not loopback / unspecified / link-local / multicast / reserved, not an IPv6 form embedding IPv4 through `::/96` or NAT64 (IPv4-mapped forms are normalised and judged as IPv4), and private ranges (RFC 1918, ULA, CGNAT 100.64/10) only on a subnet an interface of this node is attached to. DNS is refused rather than resolved (a filtered name proves nothing about its target) and non-canonical IPv4 spellings (`127.1`, `0x7f.0.0.1`, `010.0.0.1`) are refused so the policy and the dialer cannot read one string two ways. A refused address becomes `null`, which `ConnectionStrategy` already treats as "no direct attempt, use the relay session" -- the message or transfer is never errored. Strict by default in both `SessionManager` and `DefaultFileTransferHandler`; tests built on `SessionManager.initializeForTesting` use an explicit `DialPolicy.permitAll()`. Development escape hatch: `-Dp2pchat.allowLoopbackDials=true` (logged, loopback only) for two daemons on one machine with no LAN, because the advertised address then falls back to `127.0.0.1`. **Not done, still open under F-6:** the per-peer dial rate limit; preferring verified `peer_routes` addresses over message-embedded ones. **Related, not done:** addresses stored from invite codes and discovery records (`ContactService`) are peer-influenced too and are dialed later; that belongs to F-10b, which can reuse `DialPolicy` unchanged. Limitation worth knowing: where no relay session is configured, a refused receipt or handshake reply simply is not sent.
 
 **Finding.** The daemon dials an address taken from inside a peer's message in three places:
 `handleHandshakeMessage` (the handshake reply to `init.senderAddress()`, line 605),
@@ -1677,7 +1679,7 @@ already complete.
 ### 14.2 Order
 
 **3.0 — Independent fixes (start now; in parallel with the owner's stress tests, §15).**
-**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then **F-4** (**implemented and verified 2026-10-11/2026-10-12**, hardware ✅), **F-13a/b** (**implemented and verified 2026-10-11/2026-10-12**, hardware ✅), **F-13c/d/f** (**implemented and verified 2026-10-12**), F-6, F-7d, F-3c, F-11e. None
+**F-1** first (reproduced, no need to wait; **implemented and verified 2026-10-03/2026-10-11** with all 12 storage tests passing), then **F-4** (**implemented and verified 2026-10-11/2026-10-12**, hardware ✅), **F-13a/b** (**implemented and verified 2026-10-11/2026-10-12**, hardware ✅), **F-13c/d/f** (**done 2026-10-12**, hardware ✅, 505/505), **F-6** (**implemented and verified 2026-10-12**, hardware ✅, 531/531; rate limit and `peer_routes` preference still open), F-7d, F-3c, F-11e. None
 changes a wire format; all have no unmet dependency. (F-11e here means only the `relayConnected`
 fix; the rest of F-11 waits for A-4e.)
 

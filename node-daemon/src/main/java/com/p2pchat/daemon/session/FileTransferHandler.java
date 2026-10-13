@@ -73,6 +73,15 @@ public interface FileTransferHandler {
     }
 
     /**
+     * F-6: the policy deciding which peer-supplied addresses this handler may dial. A default
+     * no-op like the methods around it, so a test's anonymous implementation compiles unchanged;
+     * {@code DefaultFileTransferHandler} is strict until told otherwise, so forgetting to call this
+     * can only make it safer, never more permissive.
+     */
+    default void setDialPolicy(DialPolicy dialPolicy) {
+    }
+
+    /**
      * Called by {@link SessionManager#sendFile} right after a file offer is sent, so that a
      * {@link FileChunkRequestPayload} arriving later for {@code transferId} can be answered — a
      * real implementation needs {@code sourceFile}/{@code fileKey}/{@code chunkSize} to read and

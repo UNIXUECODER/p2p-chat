@@ -19,6 +19,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
@@ -104,6 +105,8 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
     // Set once via attach() -- see that method's own Javadoc for why these can't be constructor
     // parameters the same way SessionManager's own ownPeerId/sessions can't be.
     private volatile EncryptAndSend encryptAndSend;
+    // F-6: strict by default, so a handler nobody configured can never dial a hostile address.
+    private volatile DialPolicy dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), false);
     private volatile PeerId ownPeerId;
     private volatile String ownAddress;
 
@@ -129,6 +132,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         this.eventListener = eventListener;
         this.outgoingTransferTtl = outgoingTransferTtl != null ? outgoingTransferTtl : DEFAULT_OUTGOING_TRANSFER_TTL;
         this.maxAcceptedFileSizeBytes = maxAcceptedFileSizeBytes;
+    }
+
+    @Override
+    public void setDialPolicy(DialPolicy dialPolicy) {
+        this.dialPolicy = Objects.requireNonNull(dialPolicy, "dialPolicy");
     }
 
     @Override
@@ -283,7 +291,12 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         storage.updateTransferState(transferId, TransferState.IN_PROGRESS);
         int[] missingArray = missing.stream().mapToInt(Integer::intValue).toArray();
         FileChunkRequestPayload request = new FileChunkRequestPayload(transferId, missingArray);
-        encryptAndSend.encryptAndSend(transfer.senderPeerId, transfer.senderAddress, null, request);
+        // F-6: transfer.senderAddress is whatever the offering peer wrote into its offer, so it is
+        // a claim, not a fact. A refused address becomes null, which the send path treats as "no
+        // direct attempt, use the relay" -- the transfer is not failed, it just never dials a
+        // hostile address.
+        String dialAddress = dialPolicy.filter(transfer.senderPeerId, transfer.senderAddress, "file chunk request");
+        encryptAndSend.encryptAndSend(transfer.senderPeerId, dialAddress, null, request);
     }
 
     @Override

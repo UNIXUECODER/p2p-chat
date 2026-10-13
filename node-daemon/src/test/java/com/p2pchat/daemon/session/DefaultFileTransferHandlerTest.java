@@ -450,6 +450,65 @@ class DefaultFileTransferHandlerTest {
         assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
     }
 
+    // ---- F-6 (pre-m6h-hardening-plan.md): the chunk request is sent to an address the OFFERING
+    // peer wrote into its offer. It must pass the dial policy; a refused address falls back to the
+    // relay (direct = null) rather than failing the transfer.
+
+    private static DialPolicy lanOnlyPolicy() throws Exception {
+        DialPolicy.Subnet lan = new DialPolicy.Subnet(java.net.InetAddress.getByName("192.168.1.20"), 24);
+        return DialPolicy.strict(() -> List.of(lan), false);
+    }
+
+    @Test
+    void aChunkRequestIsNeverDialedToAPeerSuppliedLoopbackAddressAndFallsBackToRelay(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setDialPolicy(lanOnlyPolicy());
+        Path sourceFile = h.writeRandomFile("f.bin", 100);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+
+        // A hostile offer: "send your chunk request to my loopback port 22" -- here, the receiver's own.
+        String transferId = h.offerClaimingSenderAddress(sourceFile, "/ip4/127.0.0.1/tcp/22/p2p/" + h.senderId.value());
+        h.receiverDirectAddresses.clear();
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        // The request was still sent -- the transfer is not failed -- but with NO direct address.
+        assertThat(h.receiverDirectAddresses).hasSize(1);
+        assertThat(h.receiverDirectAddresses.get(0)).as("no outbound dial: relay only").isNull();
+        // ...and the transfer still completed over that fallback path.
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+    }
+
+    @Test
+    void aChunkRequestIsNotDialedToAnAddressNamingADifferentPeerOrAnUnattachedPrivateSubnet(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setDialPolicy(lanOnlyPolicy());
+        Path sourceFile = h.writeRandomFile("f.bin", 100);
+
+        for (String hostile : List.of(
+                "/ip4/192.168.1.50/tcp/9000/p2p/12D3KooWSomeoneElse",     // right subnet, wrong identity
+                "/ip4/10.20.30.40/tcp/9000/p2p/" + h.senderId.value(),    // private, not an attached subnet
+                "/dns4/localhost/tcp/22/p2p/" + h.senderId.value())) {    // DNS is refused outright
+            String transferId = h.offerClaimingSenderAddress(sourceFile, hostile);
+            h.receiverDirectAddresses.clear();
+            h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve(UUID.randomUUID() + ".bin"));
+            assertThat(h.receiverDirectAddresses).as(hostile).containsExactly((String) null);
+        }
+    }
+
+    @Test
+    void aChunkRequestIsStillDialedDirectlyToALegitimateLanAddress(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setDialPolicy(lanOnlyPolicy());
+        Path sourceFile = h.writeRandomFile("f.bin", 100);
+        String lanAddress = "/ip4/192.168.1.50/tcp/9000/p2p/" + h.senderId.value();
+
+        String transferId = h.offerClaimingSenderAddress(sourceFile, lanAddress);
+        h.receiverDirectAddresses.clear();
+        h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve("received.bin"));
+
+        assertThat(h.receiverDirectAddresses).containsExactly(lanAddress); // positive control: LAN chat keeps working
+    }
+
     @Test
     void offerWithNegativeFileSizeIsRejected(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);
@@ -635,11 +694,17 @@ class DefaultFileTransferHandlerTest {
                     DefaultFileTransferHandler.DEFAULT_OUTGOING_TRANSFER_TTL, maxAcceptedFileSizeBytes);
             senderHandler.attach(this::routeFromSender, senderId, "/ip4/10.0.0.1/tcp/9000/p2p/" + senderId.value());
             receiverHandler.attach(this::routeFromReceiver, receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + receiverId.value());
+            // F-6: the production default is strict. These tests are about the transfer protocol, not
+            // address policy, and their fake addresses (10.0.0.x) are not on this machine's subnets,
+            // so they say so explicitly. Address policy has its own tests.
+            senderHandler.setDialPolicy(DialPolicy.permitAll());
+            receiverHandler.setDialPolicy(DialPolicy.permitAll());
         }
 
         void rebuildReceiverHandlerSimulatingRestart() {
             receiverHandler = new DefaultFileTransferHandler(receiverStorage, receiverListenerDelegate);
             receiverHandler.attach(this::routeFromReceiver, receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + receiverId.value());
+            receiverHandler.setDialPolicy(DialPolicy.permitAll());
         }
 
         Path writeRandomFile(String name, int size) throws Exception {
@@ -651,6 +716,11 @@ class DefaultFileTransferHandlerTest {
         }
 
         String offer(Path sourceFile) throws Exception {
+            return offerClaimingSenderAddress(sourceFile, "/ip4/10.0.0.1/tcp/9000/p2p/" + senderId.value());
+        }
+
+        /** An offer whose self-reported {@code senderAddress} is whatever the (possibly hostile) sender chooses to write. */
+        String offerClaimingSenderAddress(Path sourceFile, String claimedSenderAddress) throws Exception {
             long fileSize = Files.size(sourceFile);
             int totalChunks = FileChunker.chunkCount(fileSize, chunkSize);
             String fileHash = nextOfferFileHashOverride != null ? nextOfferFileHashOverride : FileChunker.sha256HexOfFile(sourceFile);
@@ -661,7 +731,7 @@ class DefaultFileTransferHandlerTest {
             senderHandler.registerOutgoingTransfer(transferId, sourceFile, fileKey, chunkSize,
                     receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + receiverId.value(), null);
 
-            FileOfferPayload offer = new FileOfferPayload(transferId, "/ip4/10.0.0.1/tcp/9000/p2p/" + senderId.value(),
+            FileOfferPayload offer = new FileOfferPayload(transferId, claimedSenderAddress,
                     sourceFile.getFileName().toString(), fileSize, fileHash, chunkSize, totalChunks, fileKey.bytes());
             receiverHandler.onFileOffer(senderId, offer);
             return transferId;
@@ -688,7 +758,11 @@ class DefaultFileTransferHandlerTest {
             return CompletableFuture.completedFuture(ConnectivityStatus.DIRECT);
         }
 
+        /** The direct address each receiver-side send was given (null = no direct attempt, i.e. relay only). */
+        final List<String> receiverDirectAddresses = new CopyOnWriteArrayList<>();
+
         CompletableFuture<ConnectivityStatus> routeFromReceiver(PeerId target, String direct, String relay, FileTransferMessage message) {
+            receiverDirectAddresses.add(direct);
             if (message instanceof FileChunkRequestPayload req) {
                 onSenderChunkRequestObserved.accept(req);
                 senderHandler.onFileChunkRequest(receiverId, req);

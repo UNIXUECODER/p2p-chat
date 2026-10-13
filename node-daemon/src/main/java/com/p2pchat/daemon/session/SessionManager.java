@@ -203,6 +203,9 @@ public final class SessionManager implements AutoCloseable {
     private volatile SecureSessionService sessions;
     // F-4: decides whether a received delivery/read receipt is believable before storage is touched.
     private volatile ReceiptProcessor receiptProcessor;
+    // F-6: which peer-supplied addresses (handshake reply, delivery receipt, file chunk request)
+    // this node may dial. Strict unless start() or a test hook says otherwise.
+    private volatile DialPolicy dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), false);
 
     // A-1 update: also set in start(), not the constructor -- ConnectionStrategy needs to know
     // (at construction) whether a RelaySession backs it, and building one at all means dialing
@@ -317,6 +320,17 @@ public final class SessionManager implements AutoCloseable {
         // directly. This lambda is the one place those two concrete, libsignal/jvm-libp2p-typed
         // collaborators actually meet the file-transfer handler's narrower, decoupled seam.
         fileTransferHandler.attach(this::encryptAndSendFileTransferMessage, ownPeerId, ownAddress);
+
+        // F-6: strict. -Dp2pchat.allowLoopbackDials=true is a development escape hatch for two
+        // daemons on one machine with no LAN (the advertised address then falls back to
+        // 127.0.0.1); it allows loopback only -- every other refused class stays refused.
+        boolean allowLoopback = Boolean.getBoolean("p2pchat.allowLoopbackDials");
+        if (allowLoopback) {
+            System.err.println("[session-manager] WARNING: p2pchat.allowLoopbackDials is set -- peer-supplied "
+                    + "loopback addresses will be dialed. Development only.");
+        }
+        this.dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), allowLoopback);
+        fileTransferHandler.setDialPolicy(dialPolicy);
     }
 
     public PeerId localPeerId() {
@@ -606,7 +620,9 @@ public final class SessionManager implements AutoCloseable {
                 peerCapabilities.put(sender.value(), init.supportedCapabilities());
                 System.out.println("[session-manager] peer " + sender + " declared capabilities: " + init.supportedCapabilities());
                 SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
-                sendHandshakeHello(remote, sender.value(), init.senderAddress(), null,
+                // F-6: init.senderAddress() is the peer's own claim about where to reach it.
+                sendHandshakeHello(remote, sender.value(),
+                        dialPolicy.filter(sender, init.senderAddress(), "handshake reply"), null,
                         new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES));
             }
             case HandshakeResponsePayload response -> {
@@ -692,7 +708,9 @@ public final class SessionManager implements AutoCloseable {
         try {
             byte[] receiptWire = ChatMessageCodec.encode(new DeliveryReceiptPayload(conversationId, chat.messageId()));
             EncryptedFrame receiptFrame = sessions.encrypt(remote, receiptWire);
-            outbound.send(chat.senderAddress(), null, sender.value(), EncryptedFrameCodec.encode(receiptFrame));
+            // F-6: chat.senderAddress() is the peer's own claim; a refused one means relay only.
+            String receiptAddress = dialPolicy.filter(sender, chat.senderAddress(), "delivery receipt");
+            outbound.send(receiptAddress, null, sender.value(), EncryptedFrameCodec.encode(receiptFrame));
         } catch (Exception e) {
             System.err.println("[session-manager] failed to send delivery receipt to " + sender + ": " + e);
         }
@@ -738,6 +756,16 @@ public final class SessionManager implements AutoCloseable {
         this.receiptProcessor = newReceiptProcessor();
         this.connectionStrategy = new ConnectionStrategy(network, 5_000);
         this.outbound = new OutboundMessageService(connectionStrategy, Duration.ofSeconds(15));
+        // F-6: the many tests built on this hook use made-up loopback/10.x addresses and are about
+        // something else, so they get an explicit permit-all. A test that IS about address policy
+        // calls setDialPolicyForTesting. The production path (start) never reaches this method.
+        setDialPolicyForTesting(DialPolicy.permitAll());
+    }
+
+    /** F-6 test hook: swaps the dial policy (here and in the file-transfer handler). */
+    void setDialPolicyForTesting(DialPolicy dialPolicy) {
+        this.dialPolicy = dialPolicy;
+        fileTransferHandler.setDialPolicy(dialPolicy);
     }
 
     // Same logic as ChatListenerMain's own private helpers (M5c) -- not extracted to a shared
