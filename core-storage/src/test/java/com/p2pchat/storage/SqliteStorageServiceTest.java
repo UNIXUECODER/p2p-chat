@@ -303,6 +303,31 @@ class SqliteStorageServiceTest {
         assertThat(storedState("m3")).isEqualTo(DeliveryState.SENT);
     }
 
+    // ---- F-7d: offers left over from a previous run
+
+    private void seedTransfer(String id, TransferState state, long createdAt) {
+        storageService.saveFileMetadata(new FileTransfer(id, "c1", "f.bin", 100, "0".repeat(64), 1024, 1, state, null, createdAt));
+    }
+
+    @Test
+    void cancelStaleOfferedTransfersCancelsOnlyOfferedRowsOlderThanTheCutoff() {
+        seedTransfer("old-offered", TransferState.OFFERED, 1_000);
+        seedTransfer("new-offered", TransferState.OFFERED, 9_000);
+        seedTransfer("old-accepted", TransferState.ACCEPTED, 1_000);       // a resumable transfer: must be left alone
+        seedTransfer("old-in-progress", TransferState.IN_PROGRESS, 1_000);
+        seedTransfer("old-completed", TransferState.COMPLETED, 1_000);
+
+        int cancelled = storageService.cancelStaleOfferedTransfers(5_000);
+
+        assertThat(cancelled).isEqualTo(1);
+        assertThat(storageService.getTransferState("old-offered")).isEqualTo(TransferState.CANCELLED);
+        assertThat(storageService.getTransferState("new-offered")).isEqualTo(TransferState.OFFERED);
+        assertThat(storageService.getTransferState("old-accepted")).isEqualTo(TransferState.ACCEPTED);
+        assertThat(storageService.getTransferState("old-in-progress")).isEqualTo(TransferState.IN_PROGRESS);
+        assertThat(storageService.getTransferState("old-completed")).isEqualTo(TransferState.COMPLETED);
+        assertThat(storageService.cancelStaleOfferedTransfers(5_000)).as("idempotent").isZero();
+    }
+
     private static DeliveryState stateOf(List<Message> messages, String messageId) {
         return messages.stream()
                 .filter(m -> m.messageId().equals(messageId))

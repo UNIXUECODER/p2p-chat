@@ -509,6 +509,183 @@ class DefaultFileTransferHandlerTest {
         assertThat(h.receiverDirectAddresses).containsExactly(lanAddress); // positive control: LAN chat keeps working
     }
 
+    // ---- F-7d (pre-m6h-hardening-plan.md): pending offers are bounded and expire. onFileOffer persists a
+    // row and a map entry per offer BEFORE the user accepts, so without a cap anyone able to message
+    // this node could grow both without limit.
+
+    private static FileOfferPayload offerFrom(PeerId peer, String transferId) {
+        return new FileOfferPayload(transferId, "/ip4/10.0.0.9/tcp/9000/p2p/" + peer.value(), "f.bin", 100,
+                "0".repeat(64), 1024, 1, FileKey.generate().bytes());
+    }
+
+    private static String id(int n) {
+        return String.format("b2b2b2b2-0000-4000-8000-%012d", n);
+    }
+
+    private static DefaultFileTransferHandler.PendingOfferLimits limits(long ttlMillis, int perSender, int total) {
+        return new DefaultFileTransferHandler.PendingOfferLimits(Duration.ofMillis(ttlMillis), perSender, total);
+    }
+
+    @Test
+    void aSingleSenderIsCutOffAtThePerSenderPendingOfferCap(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(86_400_000, 3, 100));
+        List<Harness.CapturedEvent> events = new CopyOnWriteArrayList<>();
+        h.receiverListener = h.captureInto(events);
+
+        for (int i = 1; i <= 5; i++) {
+            h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(i)));
+        }
+
+        assertThat(h.receiverStorage.getTransferState(id(3))).isEqualTo(TransferState.OFFERED);
+        assertThat(h.receiverStorage.getTransferState(id(4))).as("beyond the cap: no row").isNull();
+        assertThat(h.receiverStorage.getTransferState(id(5))).isNull();
+        assertThat(events.stream().filter(e -> e.type().equals("offer")).count()).as("no event for dropped offers").isEqualTo(3);
+    }
+
+    @Test
+    void theGlobalCapStopsManySendersEachWellUnderTheirOwnQuota(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(86_400_000, 5, 4));
+
+        for (int i = 1; i <= 6; i++) {
+            PeerId stranger = new PeerId("12D3KooWStranger" + i);
+            h.receiverHandler.onFileOffer(stranger, offerFrom(stranger, id(i)));
+        }
+
+        assertThat(h.receiverStorage.getTransferState(id(4))).isEqualTo(TransferState.OFFERED);
+        assertThat(h.receiverStorage.getTransferState(id(5))).isNull();
+        assertThat(h.receiverStorage.getTransferState(id(6))).isNull();
+    }
+
+    @Test
+    void anAcceptedOfferNoLongerCountsAsPending(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(86_400_000, 1, 100));
+
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(2)));
+        assertThat(h.receiverStorage.getTransferState(id(2))).as("cap of 1 reached").isNull();
+
+        h.receiverHandler.acceptFileTransfer(id(1), h.receiverDir.resolve("a.bin"));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(3)));
+
+        assertThat(h.receiverStorage.getTransferState(id(3))).as("room again once #1 was accepted").isEqualTo(TransferState.OFFERED);
+    }
+
+    @Test
+    void aRepeatedOfferForTheSamePendingTransferIsARefreshNotASecondCountedOffer(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(86_400_000, 2, 100));
+
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1))); // sender retry
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(2)));
+
+        assertThat(h.receiverStorage.getTransferState(id(2))).as("the retry used no extra slot").isEqualTo(TransferState.OFFERED);
+    }
+
+    @Test
+    void unacceptedOffersExpireLeaveNoEntryAreMarkedCancelledAndAnnounced(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(30, 10, 100));
+        List<Harness.CapturedEvent> events = new CopyOnWriteArrayList<>();
+        h.receiverListener = h.captureInto(events);
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+
+        Thread.sleep(80);
+        int expired = h.receiverHandler.expirePendingOffers();
+
+        assertThat(expired).isEqualTo(1);
+        assertThat(h.receiverStorage.getTransferState(id(1))).isEqualTo(TransferState.CANCELLED);
+        assertThat(events).anyMatch(e -> e.type().equals("progress") && e.state() == TransferState.CANCELLED);
+        // "No map entry": accepting it now is the same as accepting an unknown offer -- nothing is sent.
+        h.receiverDirectAddresses.clear();
+        h.receiverHandler.acceptFileTransfer(id(1), h.receiverDir.resolve("late.bin"));
+        assertThat(h.receiverDirectAddresses).isEmpty();
+        assertThat(h.receiverHandler.expirePendingOffers()).as("idempotent").isZero();
+    }
+
+    @Test
+    void acceptingAnOfferThatHasPassedItsTtlIsIgnoredEvenIfNoSweepHasRun(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(30, 10, 100));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+
+        Thread.sleep(80);
+        h.receiverDirectAddresses.clear();
+        h.receiverHandler.acceptFileTransfer(id(1), h.receiverDir.resolve("late.bin"));
+
+        // The sender evicts its own outgoing transfer at the same TTL, so accepting past it could only strand the transfer.
+        assertThat(h.receiverDirectAddresses).isEmpty();
+        assertThat(h.receiverStorage.getTransferState(id(1))).isEqualTo(TransferState.CANCELLED);
+    }
+
+    @Test
+    void anArrivingOfferSweepsExpiredOnesFirstSoTheyDoNotHoldACapSlot(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(30, 1, 100));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+
+        Thread.sleep(80);
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(2)));
+
+        assertThat(h.receiverStorage.getTransferState(id(1))).isEqualTo(TransferState.CANCELLED);
+        assertThat(h.receiverStorage.getTransferState(id(2))).isEqualTo(TransferState.OFFERED);
+    }
+
+    @Test
+    void anAcceptedTransferIsNeverExpired(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.setPendingOfferLimits(limits(30, 10, 100));
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+        h.receiverHandler.acceptFileTransfer(id(1), h.receiverDir.resolve("a.bin"));
+
+        Thread.sleep(80);
+
+        assertThat(h.receiverHandler.expirePendingOffers()).isZero();
+        assertThat(h.receiverStorage.getTransferState(id(1))).isNotEqualTo(TransferState.CANCELLED);
+    }
+
+    @Test
+    void aReOfferOfAPendingTransferIdFromADifferentPeerCannotTakeItOver(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.receiverHandler.onFileOffer(h.senderId, offerFrom(h.senderId, id(1)));
+        PeerId mallory = new PeerId("12D3KooWMallory");
+
+        h.receiverHandler.onFileOffer(mallory, offerFrom(mallory, id(1)));   // same transferId, different peer
+        h.receiverTargets.clear();
+        h.receiverHandler.acceptFileTransfer(id(1), h.receiverDir.resolve("a.bin"));
+
+        // The chunk request still goes to the peer that really made the offer, not to Mallory.
+        assertThat(h.receiverTargets).containsExactly(h.senderId);
+    }
+
+    @Test
+    void theDefaultPendingOfferLimitsAreTwentyPerSenderTwoHundredTotalAndTheOutgoingTtl() {
+        assertThat(DefaultFileTransferHandler.PendingOfferLimits.DEFAULT.maxPerSender()).isEqualTo(20);
+        assertThat(DefaultFileTransferHandler.PendingOfferLimits.DEFAULT.maxTotal()).isEqualTo(200);
+        assertThat(DefaultFileTransferHandler.PendingOfferLimits.DEFAULT.ttl())
+                .isEqualTo(DefaultFileTransferHandler.DEFAULT_OUTGOING_TRANSFER_TTL);
+    }
+
+    // ---- F-3c: the chunk-size ceiling
+
+    @Test
+    void anOfferAtTheMaximumChunkSizeIsAcceptedAndOneByteOverIsRejected(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        FileOfferPayload atMax = new FileOfferPayload(id(1), "/ip4/10.0.0.9/tcp/9000/p2p/" + h.senderId.value(), "f.bin",
+                100, "0".repeat(64), FileChunker.MAX_CHUNK_SIZE_BYTES, 1, FileKey.generate().bytes());
+        FileOfferPayload overMax = new FileOfferPayload(id(2), "/ip4/10.0.0.9/tcp/9000/p2p/" + h.senderId.value(), "f.bin",
+                100, "0".repeat(64), FileChunker.MAX_CHUNK_SIZE_BYTES + 1, 1, FileKey.generate().bytes());
+
+        h.receiverHandler.onFileOffer(h.senderId, atMax);
+        h.receiverHandler.onFileOffer(h.senderId, overMax);
+
+        assertThat(h.receiverStorage.getTransferState(id(1))).isEqualTo(TransferState.OFFERED);
+        assertThat(h.receiverStorage.getTransferState(id(2))).isNull();
+    }
+
     @Test
     void offerWithNegativeFileSizeIsRejected(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);
@@ -760,9 +937,12 @@ class DefaultFileTransferHandlerTest {
 
         /** The direct address each receiver-side send was given (null = no direct attempt, i.e. relay only). */
         final List<String> receiverDirectAddresses = new CopyOnWriteArrayList<>();
+        /** The peer each receiver-side send was addressed to (parallel to {@link #receiverDirectAddresses}). */
+        final List<PeerId> receiverTargets = new CopyOnWriteArrayList<>();
 
         CompletableFuture<ConnectivityStatus> routeFromReceiver(PeerId target, String direct, String relay, FileTransferMessage message) {
             receiverDirectAddresses.add(direct);
+            receiverTargets.add(target);
             if (message instanceof FileChunkRequestPayload req) {
                 onSenderChunkRequestObserved.accept(req);
                 senderHandler.onFileChunkRequest(receiverId, req);

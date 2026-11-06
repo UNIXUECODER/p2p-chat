@@ -168,6 +168,16 @@ public interface StorageService {
     boolean updateDeliveryState(String messageId, DeliveryState newState);
 
     /**
+     * F-7d: cancels every transfer still in {@code OFFERED} whose {@code created_at} is before
+     * {@code createdBeforeEpochMs}, and returns how many it changed. {@code ACCEPTED},
+     * {@code IN_PROGRESS}, {@code PAUSED} and finished transfers are never touched -- those are the
+     * resumable ones. Used at startup: an offer is held in memory until the user accepts it, so one
+     * left {@code OFFERED} in the database by a previous run can no longer be accepted (the sender
+     * must re-offer) and would otherwise stay "pending" forever.
+     */
+    int cancelStaleOfferedTransfers(long createdBeforeEpochMs);
+
+    /**
      * F-4: a single message by id, or {@code null} if none exists — never throws for a missing id.
      * Exists so a receipt handler can check that a message really is one this node sent, in the
      * conversation the receipt's authenticated sender belongs to, before acting on the receipt.

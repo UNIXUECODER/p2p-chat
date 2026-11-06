@@ -105,6 +105,31 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
     // Set once via attach() -- see that method's own Javadoc for why these can't be constructor
     // parameters the same way SessionManager's own ownPeerId/sessions can't be.
     private volatile EncryptAndSend encryptAndSend;
+    /**
+     * F-7d: bounds on offers the user has not yet accepted. {@code onFileOffer} used to persist a row
+     * and a map entry per offer before anyone accepted, so anyone able to message this node could
+     * grow both without limit. Offers beyond either cap are dropped (logged, no row, no event);
+     * unaccepted offers older than {@code ttl} are cancelled. The 24-hour default matches the
+     * sender's own outgoing-transfer TTL: after that the sender no longer has the transfer, so
+     * accepting could only strand it. Becomes configuration with A-4a.
+     */
+    public record PendingOfferLimits(Duration ttl, int maxPerSender, int maxTotal) {
+        public static final PendingOfferLimits DEFAULT = new PendingOfferLimits(DEFAULT_OUTGOING_TRANSFER_TTL, 20, 200);
+
+        public PendingOfferLimits {
+            Objects.requireNonNull(ttl, "ttl");
+            if (ttl.isZero() || ttl.isNegative() || maxPerSender < 1 || maxTotal < 1) {
+                throw new IllegalArgumentException("ttl, maxPerSender and maxTotal must all be positive");
+            }
+        }
+    }
+
+    private volatile PendingOfferLimits pendingOfferLimits = PendingOfferLimits.DEFAULT;
+
+    public void setPendingOfferLimits(PendingOfferLimits limits) {
+        this.pendingOfferLimits = Objects.requireNonNull(limits, "limits");
+    }
+
     // F-6: strict by default, so a handler nobody configured can never dial a hostile address.
     private volatile DialPolicy dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), false);
     private volatile PeerId ownPeerId;
@@ -144,6 +169,18 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         this.encryptAndSend = encryptAndSend;
         this.ownPeerId = ownPeerId;
         this.ownAddress = ownAddress;
+        // F-7d: an offer is only ever held in memory, so one still OFFERED in the database from a
+        // previous run can never be accepted now. Cancel those past the TTL rather than leave them
+        // "pending" forever. A storage failure here must not stop the daemon starting.
+        try {
+            int cancelled = storage.cancelStaleOfferedTransfers(
+                    System.currentTimeMillis() - pendingOfferLimits.ttl().toMillis());
+            if (cancelled > 0) {
+                System.out.println("[file] cancelled " + cancelled + " stale unaccepted offer(s) from a previous run");
+            }
+        } catch (RuntimeException e) {
+            System.err.println("[file] could not clean up stale offers at startup: " + e.getMessage());
+        }
     }
 
     @Override
@@ -189,6 +226,41 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
             // hypothetical one.
             System.out.println("[file] duplicate offer for already-accepted transfer " + offer.transferId() + " - ignoring");
             return;
+        }
+
+        // F-7d: expired offers must not hold a cap slot, so sweep first.
+        expirePendingOffers();
+        IncomingTransfer pending = incomingTransfers.get(offer.transferId());
+        if (pending != null && !pending.senderPeerId.equals(sender)) {
+            // R-3: a pending offer belongs to the peer that made it. Another peer re-offering the same
+            // transferId must not be able to replace its sender, key and address.
+            System.out.println("[file] offer " + offer.transferId() + " from " + sender
+                    + " collides with a pending offer from " + pending.senderPeerId + " - ignoring");
+            return;
+        }
+        if (pending == null) { // a repeat of a pending offer from its own sender is a refresh, not a new slot
+            PendingOfferLimits limits = pendingOfferLimits;
+            int pendingFromSender = 0;
+            int pendingTotal = 0;
+            for (IncomingTransfer t : incomingTransfers.values()) {
+                if (t.outputFile == null) {
+                    pendingTotal++;
+                    if (t.senderPeerId.equals(sender)) {
+                        pendingFromSender++;
+                    }
+                }
+            }
+            if (pendingFromSender >= limits.maxPerSender()) {
+                System.out.println("[file] dropping offer " + offer.transferId() + " from " + sender + ": "
+                        + pendingFromSender + " unaccepted offers already pending from this peer (cap "
+                        + limits.maxPerSender() + ")");
+                return;
+            }
+            if (pendingTotal >= limits.maxTotal()) {
+                System.out.println("[file] dropping offer " + offer.transferId() + " from " + sender + ": "
+                        + pendingTotal + " unaccepted offers already pending in total (cap " + limits.maxTotal() + ")");
+                return;
+            }
         }
 
         TransferState persistedState = storage.getTransferState(offer.transferId());
@@ -266,8 +338,39 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
      * {@code file_chunk_state} itself survived), only the genuinely still-missing chunks get
      * requested.
      */
+    /**
+     * F-7d: cancels every unaccepted offer older than the configured TTL -- removes its map entry,
+     * marks it {@code CANCELLED} and announces that -- and returns how many it cancelled. Accepted
+     * and in-progress transfers are never touched. Runs on every incoming offer and every accept;
+     * public so the daemon's scheduler (DaemonMain) can also call it periodically.
+     */
+    public int expirePendingOffers() {
+        long cutoff = System.currentTimeMillis() - pendingOfferLimits.ttl().toMillis();
+        int expired = 0;
+        for (var entry : incomingTransfers.entrySet()) {
+            IncomingTransfer transfer = entry.getValue();
+            if (transfer.outputFile != null || transfer.offeredAtEpochMs >= cutoff) {
+                continue;
+            }
+            // Re-check under the same lock acceptFileTransfer uses, so an accept racing the expiry
+            // either wins (and the transfer is left alone) or loses (and is told it expired) -- never both.
+            synchronized (transfer) {
+                if (transfer.outputFile != null || !incomingTransfers.remove(entry.getKey(), transfer)) {
+                    continue;
+                }
+            }
+            storage.updateTransferState(entry.getKey(), TransferState.CANCELLED);
+            eventListener.onFileTransferProgress(entry.getKey(), 0, transfer.totalChunks, TransferState.CANCELLED);
+            System.out.println("[file] offer " + entry.getKey() + " from " + transfer.senderPeerId
+                    + " expired unaccepted - cancelled");
+            expired++;
+        }
+        return expired;
+    }
+
     @Override
     public void acceptFileTransfer(String transferId, Path savePath) {
+        expirePendingOffers(); // F-7d: an offer past its TTL is gone, exactly as if it were unknown
         IncomingTransfer transfer = incomingTransfers.get(transferId);
         if (transfer == null) {
             System.out.println("[file] acceptFileTransfer for unknown/expired offer " + transferId + " - ignoring");
@@ -276,6 +379,10 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         synchronized (transfer) {
             if (transfer.outputFile != null) {
                 System.out.println("[file] acceptFileTransfer called for already-accepted transfer " + transferId + " - ignoring");
+                return;
+            }
+            if (incomingTransfers.get(transferId) != transfer) {
+                System.out.println("[file] acceptFileTransfer for offer " + transferId + " that expired meanwhile - ignoring");
                 return;
             }
             transfer.outputFile = savePath;
@@ -514,6 +621,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         final int totalChunks;
         final int chunkSize;
         final FileKey fileKey;
+        final long offeredAtEpochMs = System.currentTimeMillis();
         volatile Path outputFile; // null until acceptFileTransfer is called
 
         IncomingTransfer(PeerId senderPeerId, String senderAddress, String fileName, String fileHash,

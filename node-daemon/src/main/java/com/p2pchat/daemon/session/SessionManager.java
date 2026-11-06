@@ -762,6 +762,23 @@ public final class SessionManager implements AutoCloseable {
         setDialPolicyForTesting(DialPolicy.permitAll());
     }
 
+    /**
+     * F-11e: whether the persistent relay session currently has a live connection to the relay.
+     * {@code false} if no relay was configured (the 2-argument {@code start}) or the session is
+     * between reconnect attempts. Read straight from {@link RelaySession#isConnected()} -- this is
+     * the real state, not a guess -- so {@code network.status} no longer reports a hard-coded
+     * {@code false}.
+     */
+    public boolean isRelayConnected() {
+        RelaySession session = relaySession;
+        return session != null && session.isConnected();
+    }
+
+    /** F-11e test hook: installs a relay session without going through {@code start}. */
+    void setRelaySessionForTesting(RelaySession relaySession) {
+        this.relaySession = relaySession;
+    }
+
     /** F-6 test hook: swaps the dial policy (here and in the file-transfer handler). */
     void setDialPolicyForTesting(DialPolicy dialPolicy) {
         this.dialPolicy = dialPolicy;

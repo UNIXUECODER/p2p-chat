@@ -15,6 +15,14 @@ import com.p2pchat.messaging.wire.HandshakeMessageCodec;
 import com.p2pchat.messaging.wire.HandshakeResponsePayload;
 import com.p2pchat.messaging.wire.HandshakeWireMessage;
 import com.p2pchat.messaging.wire.ReadReceiptPayload;
+import com.p2pchat.network.PeerNetworkService;
+import com.p2pchat.network.RelayController;
+import com.p2pchat.network.RelayEventHandler;
+import com.p2pchat.network.RelayFrame;
+import com.p2pchat.network.RelaySession;
+import com.p2pchat.network.DiscoveryController;
+import com.p2pchat.network.DiscoveryRequestHandler;
+import com.p2pchat.network.OnEnvelopeMessage;
 import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectivityStatus;
@@ -189,6 +197,44 @@ class SessionManagerReceivePipelineTest {
         }
         Thread.sleep(200);
         assertThat(fakeNetwork.sentTo()).isEmpty();
+    }
+
+    // ---- F-11e: network.status reports the relay session's real state
+
+    @Test
+    void isRelayConnectedReflectsTheRelaySessionsRealState() {
+        assertThat(sessionManager.isRelayConnected()).as("no relay configured").isFalse();
+
+        RelaySession session = new RelaySession(new ConnectableRelayNetwork(),
+                "/ip4/203.0.113.1/tcp/4001/p2p/12D3KooWRelayUnderTest", null, null);
+        sessionManager.setRelaySessionForTesting(session);
+        try {
+            assertThat(sessionManager.isRelayConnected()).as("configured but not connected yet").isFalse();
+            session.connect();
+            assertThat(sessionManager.isRelayConnected()).as("connected").isTrue();
+        } finally {
+            session.close();
+        }
+        assertThat(sessionManager.isRelayConnected()).as("closed again").isFalse();
+    }
+
+    /** Just enough of a network for a RelaySession to reach "connected": only connectToRelay does anything. */
+    private static final class ConnectableRelayNetwork implements PeerNetworkService {
+        @Override public RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent) {
+            return new RelayController() {
+                @Override public void send(RelayFrame frame) { }
+                @Override public void close() { }
+            };
+        }
+        @Override public void start(int p, byte[] s, OnEnvelopeMessage h) { throw new UnsupportedOperationException(); }
+        @Override public void start(int p, byte[] s, OnEnvelopeMessage h, RelayEventHandler r) { throw new UnsupportedOperationException(); }
+        @Override public void start(int p, byte[] s, OnEnvelopeMessage h, RelayEventHandler r, DiscoveryRequestHandler d) { throw new UnsupportedOperationException(); }
+        @Override public void stop() { }
+        @Override public String[] listenAddresses() { return new String[0]; }
+        @Override public long pingPeer(String multiaddr) { throw new UnsupportedOperationException(); }
+        @Override public void sendEnvelope(String multiaddr, byte[] data) { throw new UnsupportedOperationException(); }
+        @Override public void sendEnvelope(String multiaddr, byte[] data, long timeoutMillis) { throw new UnsupportedOperationException(); }
+        @Override public DiscoveryController connectToDiscovery(String discoveryMultiaddr) { throw new UnsupportedOperationException(); }
     }
 
     @Test

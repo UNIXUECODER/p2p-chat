@@ -531,11 +531,11 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 connectedPeerCount++;
             }
         }
-        // relayConnected is hardcoded false -- SessionManager.start() does not wire a
-        // RelayEventHandler yet (see that class's own Javadoc), so there is no relay-connection
-        // state to report truthfully until M6h. Matches docs/M6g-gap-analysis-and-plan.md §2.4
-        // exactly: "false until M6h."
-        return RpcJsonMapper.networkStatusJson(localPeerId, displayName, network.listenAddresses(), false, connectedPeerCount);
+        // F-11e: the real state of the relay session, not a constant. (This used to be hard-coded
+        // false on the grounds that no relay was wired yet; SessionManager now owns a persistent
+        // RelaySession, so a UI can finally tell "connected to my relay" from "no relay".)
+        return RpcJsonMapper.networkStatusJson(localPeerId, displayName, network.listenAddresses(),
+                sessionManager.isRelayConnected(), connectedPeerCount);
     }
 
     private void broadcastEvent(String eventName, JsonValue params) {

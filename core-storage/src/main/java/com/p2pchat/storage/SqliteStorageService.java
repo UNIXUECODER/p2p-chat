@@ -255,6 +255,20 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public int cancelStaleOfferedTransfers(long createdBeforeEpochMs) {
+        String sql = "UPDATE file_transfers SET state = ? WHERE state = ? AND created_at < ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, TransferState.CANCELLED.name());
+            statement.setString(2, TransferState.OFFERED.name());
+            statement.setLong(3, createdBeforeEpochMs);
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public Message getMessage(String messageId) {
         String sql = "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
                 "content_type, plaintext_cache, delivery_state, created_at FROM messages WHERE message_id = ?";

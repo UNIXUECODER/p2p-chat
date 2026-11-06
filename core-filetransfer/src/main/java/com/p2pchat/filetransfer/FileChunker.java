@@ -23,7 +23,15 @@ public final class FileChunker {
     // large and a single chunk's plaintext buffer (allocated whole, per readChunk/onFileChunk)
     // stops being a bounded, predictable allocation.
     public static final int MIN_CHUNK_SIZE_BYTES = 1024; // 1 KiB
-    public static final int MAX_CHUNK_SIZE_BYTES = 8 * 1024 * 1024; // 8 MiB
+    /**
+     * F-3c: 1 MiB, down from 8 MiB. jvm-libp2p's mplex slices every write above 1 MiB, so an 8 MiB
+     * chunk could never be delivered as the single message the protocol handlers assume. NOTE: a
+     * chunk at this ceiling still carries GCM, Signal and codec overhead on top, so until the
+     * transport has length-prefixed framing (F-3a) a chunk close to the maximum can still be
+     * fragmented; the default ({@link #DEFAULT_CHUNK_SIZE_BYTES}, 256 KiB) is comfortably under
+     * the limit and is unaffected.
+     */
+    public static final int MAX_CHUNK_SIZE_BYTES = 1024 * 1024; // 1 MiB
 
     private FileChunker() {
     }
