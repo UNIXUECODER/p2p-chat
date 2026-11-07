@@ -21,6 +21,7 @@ final class FakeRelayNetwork implements PeerNetworkService {
     private final AtomicInteger connectAttempts = new AtomicInteger(0);
     private volatile int remainingFailures = 0;
     private volatile boolean dropAllPings = false;
+    private volatile java.util.concurrent.CountDownLatch connectGate;
     private volatile FakeRelayController current;
     private volatile RelayEventHandler currentHandler;
 
@@ -32,6 +33,11 @@ final class FakeRelayNetwork implements PeerNetworkService {
     /** Once set, {@link FakeRelayController} stops auto-replying PONG to PING — simulates an unresponsive relay. */
     void dropAllPings() {
         dropAllPings = true;
+    }
+
+    /** Makes every connect attempt block until {@code gate} opens, simulating a black-holed relay. */
+    void blockConnectsUntil(java.util.concurrent.CountDownLatch gate) {
+        connectGate = gate;
     }
 
     int connectAttempts() {
@@ -66,6 +72,10 @@ final class FakeRelayNetwork implements PeerNetworkService {
     @Override
     public RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent) throws Exception {
         connectAttempts.incrementAndGet();
+        java.util.concurrent.CountDownLatch gate = connectGate;
+        if (gate != null) {
+            gate.await();
+        }
         if (remainingFailures > 0) {
             remainingFailures--;
             throw new Exception("simulated relay-connect failure");

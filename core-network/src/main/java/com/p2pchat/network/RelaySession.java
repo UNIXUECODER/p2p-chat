@@ -160,6 +160,29 @@ public final class RelaySession implements AutoCloseable {
      * triggers this session's own disconnect handling immediately, rather than waiting for the
      * next keepalive cycle to notice.
      */
+    /**
+     * A-4c: like {@link #connect()}, but the first dial attempt runs on this session's scheduler
+     * thread instead of the caller's, so this returns immediately even if the relay is down or
+     * silently dropping packets. Retries, backoff and keepalives are unchanged. Use this from
+     * daemon startup, where "start with no arguments" must not hang on a dead relay; {@link
+     * #connect()} stays synchronous because its callers (and tests) rely on that.
+     *
+     * <p>Idempotent and mutually exclusive with {@link #connect()}: whichever is called first wins.
+     * Watch {@link #isConnected()} or the connectivity callback for the outcome.
+     */
+    public void connectAsync() {
+        if (!connectCalled.compareAndSet(false, true)) {
+            return;
+        }
+        try {
+            scheduler.scheduleWithFixedDelay(this::keepaliveTick,
+                    keepaliveInterval.toMillis(), keepaliveInterval.toMillis(), TimeUnit.MILLISECONDS);
+            scheduler.execute(this::attemptConnect);
+        } catch (RejectedExecutionException closedAlready) {
+            // close() won the race; nothing to connect.
+        }
+    }
+
     public boolean send(String targetPeerId, byte[] payload) {
         RelayController current = controllerRef.get();
         if (current == null) {

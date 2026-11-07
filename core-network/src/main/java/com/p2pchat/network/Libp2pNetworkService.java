@@ -100,12 +100,31 @@ public class Libp2pNetworkService implements PeerNetworkService {
         if (peerId == null) {
             throw new IllegalArgumentException("Expected remote peer ID in the dial Multiaddr: " + relayMultiaddrString);
         }
-        Connection conn = host.getNetwork().connect(peerId, address).get();
+        // A-4c: one overall deadline for the dial AND the stream setup. Neither future has a
+        // timeout of its own, and this runs on RelaySession's single scheduler thread, so an
+        // unbounded wait here would also stall every later reconnect attempt and keepalive.
+        long deadlineNanos = System.nanoTime() + RELAY_CONNECT_TIMEOUT.toNanos();
+        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, "dial");
         RelayBinding binding = new RelayBinding(onEvent);
         StreamPromise<RelayController> promise = conn.muxerSession().createStream(
                 Collections.singletonList(binding.toInitiator(binding.getProtocolDescriptor().getAnnounceProtocols()))
         );
-        return promise.getController().get();
+        return awaitWithin(promise.getController(), deadlineNanos, "stream setup");
+    }
+
+    /** Upper bound on dial + relay-stream setup in {@link #connectToRelay}. */
+    static final java.time.Duration RELAY_CONNECT_TIMEOUT = java.time.Duration.ofSeconds(10);
+
+    private static <T> T awaitWithin(java.util.concurrent.CompletableFuture<T> future, long deadlineNanos, String what)
+            throws Exception {
+        long remainingNanos = Math.max(1L, deadlineNanos - System.nanoTime());
+        try {
+            return future.get(remainingNanos, TimeUnit.NANOSECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            future.cancel(true);
+            throw new java.util.concurrent.TimeoutException(
+                    "relay " + what + " did not complete within " + RELAY_CONNECT_TIMEOUT);
+        }
     }
 
     @Override

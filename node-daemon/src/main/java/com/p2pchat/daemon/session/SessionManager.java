@@ -308,7 +308,8 @@ public final class SessionManager implements AutoCloseable {
             };
             this.relaySession = new RelaySession(network, relayMultiaddr, relayDownstreamHandler,
                     () -> emit(listener::onNetworkStatusChanged));
-            this.relaySession.connect();
+            // A-4c: first dial happens off this thread, so a dead relay cannot hang startup.
+            this.relaySession.connectAsync();
             this.connectionStrategy = new ConnectionStrategy(network, 5_000, relaySession);
         } else {
             this.connectionStrategy = new ConnectionStrategy(network, 5_000);
