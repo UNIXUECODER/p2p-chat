@@ -158,7 +158,24 @@ public class Libp2pNetworkService implements PeerNetworkService {
                 return null;
             }
         };
-        return new DiscoveryBinding(unusedOnInitiatorSide).dial(host, address).getController().get();
+        // Open the stream directly on the connection, exactly as connectToRelay does, instead of
+        // DiscoveryBinding.dial(host, address): dial() goes through the host's protocol registry,
+        // and only the 5-arg start() (the relay server's) registers DiscoveryBinding. A daemon
+        // started via SessionManager (3-arg start) therefore failed every discovery call with
+        // NoSuchLocalProtocolException. Found by the first live DaemonMain run. This also bounds
+        // the dial and stream setup, which dial().get() did not.
+        io.libp2p.core.PeerId peerId = address.getPeerId();
+        if (peerId == null) {
+            throw new IllegalArgumentException(
+                    "Expected remote peer ID in the dial Multiaddr: " + discoveryMultiaddrString);
+        }
+        long deadlineNanos = System.nanoTime() + RELAY_CONNECT_TIMEOUT.toNanos();
+        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, "dial");
+        DiscoveryBinding binding = new DiscoveryBinding(unusedOnInitiatorSide);
+        StreamPromise<DiscoveryController> promise = conn.muxerSession().createStream(
+                Collections.singletonList(binding.toInitiator(binding.getProtocolDescriptor().getAnnounceProtocols()))
+        );
+        return awaitWithin(promise.getController(), deadlineNanos, "stream setup");
     }
 
     @Override
