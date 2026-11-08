@@ -440,3 +440,30 @@ tasks.register<JavaExec>("runLookupSignedRecord") {
     }
     systemProperty("p2pchat.dataDir", (project.findProperty("datadir") as String?) ?: ".p2p-chat-data")
 }
+
+// Walking skeleton (pre-m6h-hardening-plan.md A-4): the real daemon entry point and a small
+// command-line RPC client for it. Unlike the milestone demos above, DaemonMain takes no positional
+// arguments; everything comes from the config file (see docs/daemon-quickstart.md).
+tasks.register<JavaExec>("runDaemon") {
+    group = "p2p-chat"
+    description = "Runs the real daemon (DaemonMain). Optional: -Pdaemonargs=\"--data-dir <dir> " +
+            "--listen-port 9300 --rpc-port 9400 --relay <multiaddr>\" (space-separated; no spaces " +
+            "inside a value). -PallowLoopback=true lets two daemons on ONE machine with no LAN dial " +
+            "each other (development only)."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("com.p2pchat.daemon.DaemonMain")
+    (project.findProperty("daemonargs") as String?)?.let { args = it.trim().split(Regex("\\s+")) }
+    if (project.findProperty("allowLoopback") == "true") {
+        systemProperty("p2pchat.allowLoopbackDials", "true")
+    }
+}
+
+tasks.register<JavaExec>("rpc") {
+    group = "p2p-chat"
+    description = "Talks to a running daemon. Use: ./gradlew -q :node-daemon:rpc -Prpcargs=\"<options> <command>\" " +
+            "e.g. -Prpcargs=\"--data-dir C:/p2p/a status\" or -Prpcargs=\"--port 9401 send <peerId> hello there\". " +
+            "Commands: status identity invite contacts convs add send history sendfile accept listen raw."
+    classpath = sourceSets["main"].runtimeClasspath
+    mainClass.set("com.p2pchat.daemon.DaemonRpcCli")
+    (project.findProperty("rpcargs") as String?)?.let { args = it.trim().split(Regex("\\s+")) }
+}

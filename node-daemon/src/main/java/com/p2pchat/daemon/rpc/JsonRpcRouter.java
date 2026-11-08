@@ -2,6 +2,8 @@ package com.p2pchat.daemon.rpc;
 
 import com.p2pchat.daemon.contact.ContactAddResult;
 import com.p2pchat.daemon.contact.ContactService;
+import com.p2pchat.daemon.contact.InviteCode;
+import com.p2pchat.daemon.contact.InviteCodeCodec;
 import com.p2pchat.daemon.json.JsonArray;
 import com.p2pchat.daemon.json.JsonCodec;
 import com.p2pchat.daemon.json.JsonObject;
@@ -116,6 +118,14 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     private volatile EventBroadcaster eventBroadcaster;
 
+    /**
+     * Where an invite code produced by {@code identity.inviteCode} tells the recipient to look this
+     * node up (the {@code d} field); {@code null} omits the field. Set once by the composition root
+     * after construction, for the same ordering reason as {@link #attachEventBroadcaster}; the
+     * constructor is unchanged so existing callers and tests are unaffected.
+     */
+    private volatile String inviteDiscoveryAddress;
+
     public JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
                           PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
                           ContactService contactService) {
@@ -129,6 +139,10 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     }
 
     /** See class Javadoc — must be called once a real broadcaster exists, before any push event needs to go out. */
+    public void setInviteDiscoveryAddress(String discoveryMultiaddr) {
+        this.inviteDiscoveryAddress = discoveryMultiaddr;
+    }
+
     public void attachEventBroadcaster(EventBroadcaster eventBroadcaster) {
         this.eventBroadcaster = eventBroadcaster;
     }
@@ -223,6 +237,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             return switch (request.method()) {
                 case "identity.create" -> handleIdentityCreate(request);
                 case "identity.get" -> handleIdentityGet(request);
+                case "identity.inviteCode" -> handleIdentityInviteCode(request);
                 case "contacts.add" -> handleContactsAdd(request);
                 case "contacts.list" -> handleContactsList(request);
                 case "conversations.list" -> handleConversationsList(request);
@@ -305,6 +320,25 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         }
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
                 request.id(), RpcJsonMapper.identityJson(identity, sessionManager.localPeerId())));
+    }
+
+    /**
+     * {@code identity.inviteCode}: this daemon's own shareable invite code (peer id, discovery
+     * address if configured, display name). Additive method (ADR-0001 category 1). Without it a
+     * client had no way to learn the code another daemon needs for {@code contacts.add}.
+     */
+    private CompletableFuture<JsonRpcResponse> handleIdentityInviteCode(JsonRpcRequest request) {
+        String displayName;
+        try {
+            displayName = identityService.loadIdentity().displayName();
+        } catch (IdentityNotFoundException e) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
+                    JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "no identity exists for this daemon yet")));
+        }
+        String code = InviteCodeCodec.encode(
+                new InviteCode(sessionManager.localPeerId(), inviteDiscoveryAddress, displayName));
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(), JsonObject.builder().put("inviteCode", code).build()));
     }
 
     private CompletableFuture<JsonRpcResponse> handleContactsAdd(JsonRpcRequest request) throws JsonRpcParamException {
