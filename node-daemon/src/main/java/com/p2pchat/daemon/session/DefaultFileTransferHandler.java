@@ -9,6 +9,7 @@ import com.p2pchat.filetransfer.wire.FileChunkRequestPayload;
 import com.p2pchat.filetransfer.wire.FileOfferPayload;
 import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.PeerId;
+import com.p2pchat.network.ConnectivityStatus;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.TransferState;
@@ -23,6 +24,8 @@ import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /**
  * M6g-3: consolidates {@code FileSenderMain}/{@code FileReceiverMain}'s (M4c/M4d) proven chunk
@@ -445,6 +448,16 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
         // cannot corrupt the output file -- but it's the lower-risk choice given this exact
         // concurrent-send path has never been exercised against a real peer (unlike the
         // originally-proven demo logic, which only ever sent one chunk at a time by construction).
+        int requestedValidCount = 0;
+        for (int chunkIndex : request.missingChunkIndices()) {
+            if (chunkIndex >= 0 && chunkIndex < transfer.totalChunks) {
+                requestedValidCount++;
+            }
+        }
+        int baseDone = Math.max(0, transfer.totalChunks - requestedValidCount);
+        AtomicInteger sentCount = new AtomicInteger(0);
+        AtomicBoolean anyUnreachable = new AtomicBoolean(false);
+
         CompletableFuture<?> chain = CompletableFuture.completedFuture(null);
         for (int chunkIndex : request.missingChunkIndices()) {
             if (chunkIndex < 0 || chunkIndex >= transfer.totalChunks) {
@@ -459,17 +472,40 @@ public final class DefaultFileTransferHandler implements FileTransferHandler {
                         request.transferId(), chunkIndex, encrypted.nonce(), encrypted.ciphertext());
                 System.out.println("[file] sending chunk " + chunkIndex);
                 return encryptAndSend.encryptAndSend(
-                        transfer.targetPeerId, transfer.targetDirectMultiaddr, transfer.targetRelayMultiaddr, chunkPayload);
+                        transfer.targetPeerId, transfer.targetDirectMultiaddr, transfer.targetRelayMultiaddr, chunkPayload)
+                        .thenAccept(status -> {
+                            if (status == ConnectivityStatus.UNREACHABLE) {
+                                anyUnreachable.set(true);
+                                return;
+                            }
+                            int current = Math.min(transfer.totalChunks, baseDone + sentCount.incrementAndGet());
+                            eventListener.onFileTransferProgress(
+                                    request.transferId(), current, transfer.totalChunks, TransferState.IN_PROGRESS);
+                        });
             });
         }
         // Also found alongside C-3: `chain` was never given an exceptionally() handler anywhere,
         // so a failure partway through (a bad read, a send failure) completed that stage
         // exceptionally and silently -- no log line, nothing. Not a security fix by itself, but
         // directly adjacent to code this fix already touches, and cheap to close at the same time.
-        chain.exceptionally(ex -> {
-            System.out.println("[file] chunk-send chain for transfer " + request.transferId() + " failed: " + ex);
-            return null;
-        });
+        if (requestedValidCount > 0) {
+            chain.thenRun(() -> {
+                if (anyUnreachable.get()) {
+                    int current = Math.min(transfer.totalChunks, baseDone + sentCount.get());
+                    eventListener.onFileTransferProgress(
+                            request.transferId(), current, transfer.totalChunks, TransferState.FAILED);
+                } else {
+                    eventListener.onFileTransferProgress(
+                            request.transferId(), transfer.totalChunks, transfer.totalChunks, TransferState.COMPLETED);
+                }
+            }).exceptionally(ex -> {
+                System.out.println("[file] chunk-send chain for transfer " + request.transferId() + " failed: " + ex);
+                int current = Math.min(transfer.totalChunks, baseDone + sentCount.get());
+                eventListener.onFileTransferProgress(
+                        request.transferId(), current, transfer.totalChunks, TransferState.FAILED);
+                return null;
+            });
+        }
     }
 
     @Override

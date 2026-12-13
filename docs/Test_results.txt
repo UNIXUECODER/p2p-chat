@@ -1,0 +1,60 @@
+Does Window B open without Unable to move the cache: Access is
+      denied / Gpu Cache Creation failed errors?
+YES
+
+Does the top-right status pill on both windows turn green with
+      Relay connected (0 peers)?
+YES
+
+Does My Invite display your Peer ID, Invite Code, and Listen
+      Addresses?
+YES
+
+Does the contact appear in Window A’s sidebar right away (labeled
+      New contact), and does clicking it open the chat composer cleanly?
+IT SAYS ANONYMOUS, AND IS CONNECTED SUCCESSFULLY
+
+Does Window B show the incoming message and add the conversation
+      to its sidebar immediately without refreshing?
+yes, the message appears IMMEDIATELY, ALONG WITH DELIVERED AND THE CURRENT CLOCK TIME
+
+Does Window A’s sent bubble show DELIVERED (and not stay stuck on
+      SENT or fail silently)?
+IT shows SENT for a split second, before being turned to DELIVERED almost instantaneously
+
+Does Relay connected (1 peers) update once the session exists?
+It is showing 1 peers on window B, but not on Window A.
+
+Does Window A automatically pick up Daemon A’s new rpc-token on
+      Retry / relaunch?
+I do not know what you mean by automatic, however, yes, it's still connected automatically to peer B, and the messages are still preserved
+
+Do all prior messages reload in chronological order, and can you
+      immediately keep chatting (confirming Signal Double Ratchet state
+      survived restart)?
+Yes, this is perfect.
+
+Does Window B show the inline Incoming: <name> (<size>) offer
+      card automatically?
+Yes, as soon as I attach a file, Peer B's window shows accept and download.
+
+
+Does the native Windows Save dialog open, animate the progress
+      bar (IN_PROGRESS chunks), finish as COMPLETED, and produce an
+      identical file on disk?
+Yes, download bar shows perfectly, with the number of chunks and is downloaded by the usual windows browsing feature to select the download location.
+However, I don't a "COMPLETED" tag anywhere, just get a dismiss button, which dismisses the bar. However, note that the offering window of Peer A still shows Offered bar with the file name even after everything is done.
+
+Does the invalid invite stay inside the modal with a clear error
+      message instead of crashing or closing?
+here, after pressing retry on the Amber banner, there is simply no acknowledgement for the 
+garbage code, it just doesn't do anything at all. The string validation mechanisms work well, refusing to accept invalid format invite codes, but the garbage code is completely unacknowledged whatsoever.
+
+Does Window B drop cleanly to the Daemon offline amber banner and
+      recover completely when you click Retry?
+Yes, the Daemon WebSocket offline error is clearly displayed and once restarted, it cleanly connects back, and displays the chat with the Peer A.
+
+
+One more thing, both windows now do show 1 peer connected properly.
+
+

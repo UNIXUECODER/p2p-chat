@@ -818,6 +818,48 @@ class DefaultFileTransferHandlerTest {
         assertThat(chunksSent.get()).isEqualTo(1);
     }
 
+    @Test
+    void senderEmitsProgressAndCompletedEventsAcrossChunks(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("sender-progress.bin", 2500); // 3 chunks
+        Path saveFile = h.receiverDir.resolve("received.bin");
+
+        List<Harness.CapturedEvent> senderEvents = new CopyOnWriteArrayList<>();
+        h.senderListener = h.captureInto(senderEvents);
+
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        assertThat(senderEvents).extracting(Harness.CapturedEvent::state)
+                .containsExactly(
+                        TransferState.IN_PROGRESS,
+                        TransferState.IN_PROGRESS,
+                        TransferState.IN_PROGRESS,
+                        TransferState.COMPLETED);
+    }
+
+    @Test
+    void senderEmitsFailedWhenChunkSendIsUnreachable(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("unreachable.bin", 500);
+        FileKey key = FileKey.generate();
+        String transferId = UUID.randomUUID().toString();
+
+        List<Harness.CapturedEvent> senderEvents = new CopyOnWriteArrayList<>();
+        DefaultFileTransferHandler failingSender = new DefaultFileTransferHandler(
+                h.senderStorage, h.captureInto(senderEvents));
+        failingSender.attach((target, direct, relay, msg) ->
+                CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE),
+                h.senderId, "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value());
+        failingSender.registerOutgoingTransfer(transferId, sourceFile, key, 1024,
+                h.receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + h.receiverId.value(), null);
+
+        failingSender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, new int[]{0}));
+
+        assertThat(senderEvents).extracting(Harness.CapturedEvent::state)
+                .containsExactly(TransferState.FAILED);
+    }
+
 
     /** Wires two independent DefaultFileTransferHandler instances together via a fake transport. */
     private class Harness {
@@ -830,6 +872,7 @@ class DefaultFileTransferHandlerTest {
         final StorageService receiverStorage;
         DefaultFileTransferHandler senderHandler;
         DefaultFileTransferHandler receiverHandler;
+        DaemonEventListener senderListener = DaemonEventListener.NONE;
         DaemonEventListener receiverListener = DaemonEventListener.NONE;
         Consumer<FileChunkRequestPayload> onSenderChunkRequestObserved = req -> {
         };
@@ -841,6 +884,13 @@ class DefaultFileTransferHandlerTest {
         // rebuildBoth() again after changing it) since it's only read when the receiver handler
         // is constructed.
         long maxAcceptedFileSizeBytes = DefaultFileTransferHandler.DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES;
+
+        private final DaemonEventListener senderListenerDelegate = new DaemonEventListener() {
+            @Override
+            public void onFileTransferProgress(String transferId, int chunksReceived, int totalChunks, TransferState state) {
+                senderListener.onFileTransferProgress(transferId, chunksReceived, totalChunks, state);
+            }
+        };
 
         private final DaemonEventListener receiverListenerDelegate = new DaemonEventListener() {
             @Override
@@ -866,7 +916,7 @@ class DefaultFileTransferHandlerTest {
         }
 
         void rebuildBoth() {
-            senderHandler = new DefaultFileTransferHandler(senderStorage, DaemonEventListener.NONE);
+            senderHandler = new DefaultFileTransferHandler(senderStorage, senderListenerDelegate);
             receiverHandler = new DefaultFileTransferHandler(receiverStorage, receiverListenerDelegate,
                     DefaultFileTransferHandler.DEFAULT_OUTGOING_TRANSFER_TTL, maxAcceptedFileSizeBytes);
             senderHandler.attach(this::routeFromSender, senderId, "/ip4/10.0.0.1/tcp/9000/p2p/" + senderId.value());

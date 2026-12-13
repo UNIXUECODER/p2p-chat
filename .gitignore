@@ -14,3 +14,8 @@ build/
 *.iml
 test-transfer-file.txt
 m4c-test-file.txt
+client-desktop/node_modules/
+client-desktop/dist/
+client-desktop/dist-electron/
+client-desktop/release/
+*.tsbuildinfo
