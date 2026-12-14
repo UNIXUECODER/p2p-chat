@@ -484,4 +484,49 @@ class SqliteStorageServiceTest {
         assertThat(storageService.getTransferState("t1")).isEqualTo(TransferState.OFFERED);
         assertThat(storageService.missingChunks("t1", 2)).containsExactly(0, 1);
     }
+
+    @Test
+    void upsertPeerRouteMergesDiscoverySequenceMonotonicallyAndPreservesBundleFetchedAt() {
+        PeerId bob = new PeerId("peer-bob");
+        byte[] initialBundle = {10, 20, 30};
+
+        PeerRoute first = storageService.upsertPeerRoute(new PeerRoute(
+                bob, "/ip4/10.0.0.1/tcp/9000", null, "Bob", initialBundle, 1000L, 5L, 950L));
+        assertThat(first.discoverySequence()).isEqualTo(5L);
+        assertThat(first.bundleFetchedAt()).isEqualTo(950L);
+
+        // Route update without a new bundle or positive sequence preserves both sequence and bundle age.
+        PeerRoute second = storageService.upsertPeerRoute(new PeerRoute(
+                bob, "/ip4/10.0.0.2/tcp/9000", null, null, null, 2000L));
+        assertThat(second.discoverySequence()).isEqualTo(5L);
+        assertThat(second.bundleFetchedAt()).isEqualTo(950L);
+        assertThat(second.preKeyBundle()).isEqualTo(initialBundle);
+
+        // Lower positive sequence does not regress the stored sequence.
+        PeerRoute lowerSeq = storageService.upsertPeerRoute(new PeerRoute(
+                bob, null, null, null, null, 2500L, 3L, 0L));
+        assertThat(lowerSeq.discoverySequence()).isEqualTo(5L);
+
+        // Higher sequence and fresh bundle advance both fields.
+        byte[] newerBundle = {40, 50};
+        PeerRoute refreshed = storageService.upsertPeerRoute(new PeerRoute(
+                bob, null, null, null, newerBundle, 3000L, 8L, 3000L));
+        assertThat(refreshed.discoverySequence()).isEqualTo(8L);
+        assertThat(refreshed.bundleFetchedAt()).isEqualTo(3000L);
+        assertThat(refreshed.preKeyBundle()).isEqualTo(newerBundle);
+    }
+
+    @Test
+    void daemonStateAndMonotonicSequencePersistAcrossInstances() {
+        assertThat(storageService.getDaemonState("missing")).isNull();
+        storageService.setDaemonState("custom.key", "custom-val");
+        assertThat(storageService.getDaemonState("custom.key")).isEqualTo("custom-val");
+
+        assertThat(storageService.nextDaemonSequence("discovery.sequence")).isEqualTo(1L);
+        assertThat(storageService.nextDaemonSequence("discovery.sequence")).isEqualTo(2L);
+
+        SqliteStorageService reopened = new SqliteStorageService(database);
+        assertThat(reopened.getDaemonState("custom.key")).isEqualTo("custom-val");
+        assertThat(reopened.nextDaemonSequence("discovery.sequence")).isEqualTo(3L);
+    }
 }

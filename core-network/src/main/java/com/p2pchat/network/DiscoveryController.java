@@ -13,4 +13,7 @@ public interface DiscoveryController {
     void publish(byte[] payload);
 
     CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId);
+
+    /** Closes the underlying stream and any controller timers (F-3b). Safe to call repeatedly. */
+    void close();
 }

@@ -51,7 +51,7 @@ public final class DiscoveryRecordCodec {
     private DiscoveryRecordCodec() {
     }
 
-    private static final byte FORMAT_MARKER = 0x02;
+    private static final byte FORMAT_MARKER = 0x03;
 
     // Generous ceilings against a malicious or corrupt publisher forcing large allocations
     // while decoding untrusted bytes — same discipline as DiscoveryFrameCodec/PreKeyBundleCodec's
@@ -161,6 +161,12 @@ public final class DiscoveryRecordCodec {
             }
 
             long expiresAt = in.readLong();
+            long sequence = in.readLong();
+            long issuedAt = in.readLong();
+            if (sequence < 0 || issuedAt < 0) {
+                throw new DiscoveryRecordException(DiscoveryRecordException.Reason.MALFORMED,
+                        "Negative freshness metadata: sequence=" + sequence + ", issuedAt=" + issuedAt);
+            }
 
             byte[] publicKey = readBytes(in, Ed25519RecordKeys.RAW_PUBLIC_KEY_LENGTH);
             if (publicKey.length != Ed25519RecordKeys.RAW_PUBLIC_KEY_LENGTH) {
@@ -173,7 +179,8 @@ public final class DiscoveryRecordCodec {
                         "Signature must be exactly " + Ed25519RecordKeys.SIGNATURE_LENGTH + " bytes");
             }
 
-            DiscoveryRecord record = new DiscoveryRecord(addresses, preKeyBundle, relayMultiaddr, expiresAt);
+            DiscoveryRecord record = new DiscoveryRecord(
+                    addresses, preKeyBundle, relayMultiaddr, expiresAt, sequence, issuedAt);
             return new SignedDiscoveryRecord(record, publicKey, signature);
         } catch (DiscoveryRecordException e) {
             throw e;
@@ -213,6 +220,8 @@ public final class DiscoveryRecordCodec {
         }
 
         out.writeLong(record.expiresAt());
+        out.writeLong(record.sequence());
+        out.writeLong(record.issuedAt());
         return buffer.toByteArray();
     }
 

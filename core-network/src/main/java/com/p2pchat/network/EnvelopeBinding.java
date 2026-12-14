@@ -8,7 +8,7 @@ import io.libp2p.core.multistream.StrictProtocolBinding;
  * just with our own protocol ID and handler.
  */
 public class EnvelopeBinding extends StrictProtocolBinding<EnvelopeController> {
-    public static final String PROTOCOL_ID = "/p2p-chat/envelope/0.1.0";
+    public static final String PROTOCOL_ID = "/p2p-chat/envelope/0.2.0";
 
     public EnvelopeBinding(OnEnvelopeMessage onMessage) {
         super(PROTOCOL_ID, new EnvelopeProtocol(onMessage));

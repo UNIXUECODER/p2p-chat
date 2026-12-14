@@ -11,6 +11,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
+import java.util.Random;
 
 /**
  * PreKeyBundle is a native-handle-backed object (JNI) exposing only individual
@@ -56,6 +57,17 @@ public final class PreKeyBundleCodec {
         } catch (IOException e) {
             throw new RuntimeException("Failed to encode PreKeyBundle", e);
         }
+    }
+
+    /**
+     * Decodes either a pooled {@link PreKeyBundlePool} (picking one OPK via {@code random}) or a
+     * legacy single-bundle payload.
+     */
+    public static PreKeyBundle decode(byte[] data, Random random) throws InvalidKeyException {
+        if (PreKeyBundlePoolCodec.looksLikePool(data)) {
+            return PreKeyBundlePoolCodec.decode(data).selectBundle(random);
+        }
+        return decode(data);
     }
 
     public static PreKeyBundle decode(byte[] data) throws InvalidKeyException {

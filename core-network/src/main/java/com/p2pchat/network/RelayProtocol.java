@@ -5,7 +5,6 @@ import io.libp2p.core.Stream;
 import io.libp2p.protocol.ProtocolHandler;
 import io.libp2p.protocol.ProtocolMessageHandler;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
 
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -32,6 +31,11 @@ public class RelayProtocol extends ProtocolHandler<RelayController> {
     public RelayProtocol(RelayEventHandler eventHandler) {
         super(Long.MAX_VALUE, Long.MAX_VALUE);
         this.eventHandler = eventHandler;
+    }
+
+    @Override
+    protected void initProtocolStream(Stream stream) {
+        StreamFraming.install(stream);
     }
 
     @Override
@@ -99,6 +103,7 @@ public class RelayProtocol extends ProtocolHandler<RelayController> {
 
         @Override
         public void onReadClosed(Stream stream) {
+            close();
             fireDisconnected();
         }
 
@@ -110,12 +115,13 @@ public class RelayProtocol extends ProtocolHandler<RelayController> {
 
         @Override
         public void onException(Throwable cause) {
-            cause.printStackTrace();
+            StreamFraming.resetOnException(stream, "relay", cause);
+            fireDisconnected();
         }
 
         @Override
         public void send(RelayFrame frame) {
-            stream.writeAndFlush(Unpooled.wrappedBuffer(RelayFrameCodec.encode(frame)));
+            StreamFraming.sendFramed(stream, RelayFrameCodec.encode(frame));
         }
 
         @Override

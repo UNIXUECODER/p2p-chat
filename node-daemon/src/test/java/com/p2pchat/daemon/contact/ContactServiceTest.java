@@ -238,4 +238,39 @@ class ContactServiceTest {
         assertThat(((ContactAddResult.Failed) result).reason()).isEqualTo(ContactAddResult.Reason.LOOKUP_FAILED);
         assertThat(elapsed).isLessThan(2000L); // the injected 100ms timeout actually bounds the wait
     }
+
+    @Test
+    void rejectsRollbackDiscoverySequenceOnAddContactAndRefreshRoute() throws Exception {
+        Identity bob = generateIdentity();
+        PeerId bobId = new PeerId(bob.peerId());
+        byte[] trustedBundle = "bundle-seq-5".getBytes();
+        routingTable.upsert(new PeerRoute(
+                bobId, "/ip4/203.0.113.5/tcp/9000/p2p/" + bob.peerId(), null, "Bob",
+                trustedBundle, 1000L, 5L, 1000L));
+
+        byte[] staleBundle = "bundle-seq-3".getBytes();
+        DiscoveryRecord rolledBack = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.99/tcp/9000/p2p/" + bob.peerId()),
+                staleBundle, null, System.currentTimeMillis() + 60_000, 3L, 500L);
+        byte[] signedRollback = DiscoveryRecordCodec.encodeSigned(
+                rolledBack, bob.rawPublicKey(), bob.rawPrivateKeySeed());
+
+        ContactService.DiscoveryLookup lookup = targetPeerId ->
+                CompletableFuture.completedFuture(new DiscoveryLookupResult(true, signedRollback));
+        ContactService contactService = new ContactService(lookup, storage, routingTable, null);
+
+        String inviteCode = InviteCodeCodec.encode(new InviteCode(bobId, "/ip4/9.9.9.9/tcp/4001", "Bob"));
+        ContactAddResult addResult = contactService.addContact(inviteCode).join();
+
+        assertThat(addResult).isInstanceOf(ContactAddResult.Failed.class);
+        assertThat(((ContactAddResult.Failed) addResult).reason()).isEqualTo(ContactAddResult.Reason.VERIFICATION_FAILED);
+        assertThat(storage.getContact(bobId)).isNull();
+        assertThat(routingTable.get(bobId).discoverySequence()).isEqualTo(5L);
+        assertThat(routingTable.get(bobId).preKeyBundle()).isEqualTo(trustedBundle);
+
+        org.assertj.core.api.Assertions.assertThatThrownBy(() -> contactService.refreshRoute(bobId).join())
+                .hasCauseInstanceOf(ContactService.RouteVerificationException.class);
+        assertThat(routingTable.get(bobId).discoverySequence()).isEqualTo(5L);
+        assertThat(routingTable.get(bobId).preKeyBundle()).isEqualTo(trustedBundle);
+    }
 }

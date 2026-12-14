@@ -61,6 +61,10 @@ class DiscoveryPublisherTest {
         public CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId) {
             return CompletableFuture.completedFuture(new DiscoveryLookupResult(false, null));
         }
+
+        @Override
+        public void close() {
+        }
     }
 
     private DiscoveryPublisher newPublisher(Harness harness, Duration refresh) {

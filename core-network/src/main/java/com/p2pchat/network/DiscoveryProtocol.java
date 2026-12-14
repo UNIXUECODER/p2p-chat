@@ -5,8 +5,8 @@ import io.libp2p.core.Stream;
 import io.libp2p.protocol.ProtocolHandler;
 import io.libp2p.protocol.ProtocolMessageHandler;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
 
+import java.io.IOException;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -40,6 +40,11 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
     public DiscoveryProtocol(DiscoveryRequestHandler requestHandler) {
         super(Long.MAX_VALUE, Long.MAX_VALUE);
         this.requestHandler = requestHandler;
+    }
+
+    @Override
+    protected void initProtocolStream(Stream stream) {
+        StreamFraming.install(stream);
     }
 
     @Override
@@ -109,18 +114,23 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
 
         @Override
         public void onReadClosed(Stream stream) {
-            // no-op
+            close();
         }
 
         @Override
         public void onException(Throwable cause) {
-            // no-op
+            CompletableFuture<DiscoveryLookupResult> pending = pendingLookup.getAndSet(null);
+            if (pending != null) {
+                pending.completeExceptionally(new IOException("Discovery stream failed: " + cause.getMessage(), cause));
+            }
+            timeoutScheduler.shutdownNow();
+            StreamFraming.resetOnException(stream, "discovery-initiator", cause);
         }
 
         @Override
         public void publish(byte[] payload) {
-            stream.writeAndFlush(Unpooled.wrappedBuffer(
-                    DiscoveryFrameCodec.encode(new DiscoveryFrame(DiscoveryMessageType.PUBLISH, "", payload))));
+            StreamFraming.sendFramed(stream, DiscoveryFrameCodec.encode(
+                    new DiscoveryFrame(DiscoveryMessageType.PUBLISH, "", payload)));
         }
 
         @Override
@@ -138,9 +148,17 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
                 }
             }, LOOKUP_TIMEOUT_SECONDS, TimeUnit.SECONDS);
 
-            stream.writeAndFlush(Unpooled.wrappedBuffer(
-                    DiscoveryFrameCodec.encode(new DiscoveryFrame(DiscoveryMessageType.LOOKUP, targetPeerId, new byte[0]))));
+            StreamFraming.sendFramed(stream, DiscoveryFrameCodec.encode(
+                    new DiscoveryFrame(DiscoveryMessageType.LOOKUP, targetPeerId, new byte[0])));
             return future;
+        }
+
+        @Override
+        public void close() {
+            timeoutScheduler.shutdownNow();
+            if (stream != null) {
+                stream.close();
+            }
         }
     }
 
@@ -171,7 +189,7 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
                 DiscoveryFrame response = (result != null)
                         ? new DiscoveryFrame(DiscoveryMessageType.LOOKUP_RESPONSE_FOUND, frame.peerId(), result)
                         : new DiscoveryFrame(DiscoveryMessageType.LOOKUP_RESPONSE_NOT_FOUND, frame.peerId(), new byte[0]);
-                this.stream.writeAndFlush(Unpooled.wrappedBuffer(DiscoveryFrameCodec.encode(response)));
+                StreamFraming.sendFramed(this.stream, DiscoveryFrameCodec.encode(response));
             }
             // A LOOKUP_RESPONSE_* arriving here would be a protocol violation — ignore defensively.
         }
@@ -183,12 +201,12 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
 
         @Override
         public void onReadClosed(Stream stream) {
-            // no-op
+            close();
         }
 
         @Override
         public void onException(Throwable cause) {
-            // no-op
+            StreamFraming.resetOnException(stream, "discovery-responder", cause);
         }
 
         @Override
@@ -199,6 +217,13 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
         @Override
         public CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId) {
             throw new UnsupportedOperationException("This is the discovery responder side — nothing to look up from here");
+        }
+
+        @Override
+        public void close() {
+            if (stream != null) {
+                stream.close();
+            }
         }
     }
 }

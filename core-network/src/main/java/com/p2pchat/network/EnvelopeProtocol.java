@@ -5,7 +5,6 @@ import io.libp2p.core.Stream;
 import io.libp2p.protocol.ProtocolHandler;
 import io.libp2p.protocol.ProtocolMessageHandler;
 import io.netty.buffer.ByteBuf;
-import io.netty.buffer.Unpooled;
 
 import java.util.concurrent.CompletableFuture;
 
@@ -33,6 +32,11 @@ public class EnvelopeProtocol extends ProtocolHandler<EnvelopeController> {
         // No traffic limit on either side — message size is our own concern at the application layer.
         super(Long.MAX_VALUE, Long.MAX_VALUE);
         this.onMessage = onMessage;
+    }
+
+    @Override
+    protected void initProtocolStream(Stream stream) {
+        StreamFraming.install(stream);
     }
 
     @Override
@@ -85,17 +89,24 @@ public class EnvelopeProtocol extends ProtocolHandler<EnvelopeController> {
 
         @Override
         public void onReadClosed(Stream stream) {
-            // no-op for M2b
+            close();
         }
 
         @Override
         public void onException(Throwable cause) {
-            // no-op for M2b — real error handling comes when this is wired into the daemon properly (M2c)
+            StreamFraming.resetOnException(stream, "envelope", cause);
         }
 
         @Override
         public void send(byte[] data) {
-            stream.writeAndFlush(Unpooled.wrappedBuffer(data));
+            StreamFraming.sendFramed(stream, data);
+        }
+
+        @Override
+        public void close() {
+            if (stream != null) {
+                stream.close();
+            }
         }
     }
 }

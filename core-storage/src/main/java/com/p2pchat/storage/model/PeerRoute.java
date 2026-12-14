@@ -49,8 +49,21 @@ public record PeerRoute(
         String relayMultiaddr,
         String displayName,
         byte[] preKeyBundle,
-        long lastSeen
+        long lastSeen,
+        long discoverySequence,
+        long bundleFetchedAt
 ) {
+    /** Compatibility constructor for callers without discovery sequence or bundle-fetch age metadata. */
+    public PeerRoute(
+            PeerId peerId,
+            String directMultiaddr,
+            String relayMultiaddr,
+            String displayName,
+            byte[] preKeyBundle,
+            long lastSeen
+    ) {
+        this(peerId, directMultiaddr, relayMultiaddr, displayName, preKeyBundle, lastSeen, 0L, 0L);
+    }
     public boolean hasDirectMultiaddr() {
         return directMultiaddr != null && !directMultiaddr.isBlank();
     }
@@ -68,6 +81,8 @@ public record PeerRoute(
         if (this == o) return true;
         if (!(o instanceof PeerRoute other)) return false;
         return lastSeen == other.lastSeen
+                && discoverySequence == other.discoverySequence
+                && bundleFetchedAt == other.bundleFetchedAt
                 && java.util.Objects.equals(peerId, other.peerId)
                 && java.util.Objects.equals(directMultiaddr, other.directMultiaddr)
                 && java.util.Objects.equals(relayMultiaddr, other.relayMultiaddr)
@@ -77,7 +92,8 @@ public record PeerRoute(
 
     @Override
     public int hashCode() {
-        int result = java.util.Objects.hash(peerId, directMultiaddr, relayMultiaddr, displayName, lastSeen);
+        int result = java.util.Objects.hash(peerId, directMultiaddr, relayMultiaddr, displayName,
+                lastSeen, discoverySequence, bundleFetchedAt);
         result = 31 * result + java.util.Arrays.hashCode(preKeyBundle);
         return result;
     }

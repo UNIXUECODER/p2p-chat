@@ -253,6 +253,18 @@ public interface StorageService {
     /** M6g-2: every known peer route, most-recently-observed first. */
     List<PeerRoute> listPeerRoutes();
 
+    /** F-9 (DR-8): reads a persisted string entry from {@code daemon_state}, or {@code null} if absent. */
+    String getDaemonState(String key);
+
+    /** F-9 (DR-8): stores a string entry in {@code daemon_state}. */
+    void setDaemonState(String key, String value);
+
+    /**
+     * F-9 (DR-8): atomically increments and persists a monotonic sequence counter stored under {@code key}
+     * in {@code daemon_state}. Starts at {@code 1} when {@code key} is absent.
+     */
+    long nextDaemonSequence(String key);
+
     /**
      * Runs {@code work} inside a single SQLite transaction, committing on normal return and rolling
      * back if {@code work} throws. The database lock is held for the whole transaction, so other

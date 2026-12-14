@@ -215,6 +215,8 @@ public final class SessionManager implements AutoCloseable {
     private volatile ConnectionStrategy connectionStrategy;
     private volatile OutboundMessageService outbound;
     private volatile RelaySession relaySession;
+    // F-9: notified after decrypting a PreKeyMessage so PreKeyManager can top up OPKs asynchronously.
+    private volatile Runnable preKeyConsumedHook;
 
     public SessionManager(PeerNetworkService network, StorageService storage, SignalProtocolStore signalStore,
                            FileTransferHandler fileTransferHandler) {
@@ -230,6 +232,10 @@ public final class SessionManager implements AutoCloseable {
         this.listener = listener;
         this.inboundExecutor = Executors.newSingleThreadExecutor();
         this.eventExecutor = Executors.newSingleThreadExecutor();
+    }
+
+    public void setPreKeyConsumedHook(Runnable preKeyConsumedHook) {
+        this.preKeyConsumedHook = preKeyConsumedHook;
     }
 
     /**
@@ -544,6 +550,16 @@ public final class SessionManager implements AutoCloseable {
                 byte[] plaintext = sessions.decrypt(remote, frame);
                 if (signalStore != null && !hadSessionBefore) {
                     emit(listener::onNetworkStatusChanged);
+                }
+                if (frame.isPreKeyMessage()) {
+                    Runnable hook = preKeyConsumedHook;
+                    if (hook != null) {
+                        try {
+                            hook.run();
+                        } catch (Exception hookError) {
+                            System.err.println("[session-manager] pre-key consumed hook failed: " + hookError);
+                        }
+                    }
                 }
                 handleDecryptedPlaintext(sender, plaintext);
             } catch (Exception e) {

@@ -15,6 +15,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.function.LongSupplier;
 
 /**
  * Orchestrates {@code contacts.add} — {@code docs/M6g-gap-analysis-and-plan.md §2.1}'s flow:
@@ -60,6 +61,20 @@ public final class ContactService {
 
     public static final Duration DEFAULT_LOOKUP_TIMEOUT = Duration.ofSeconds(10);
 
+    /**
+     * Thrown when a fetched discovery record fails signature verification, identity binding,
+     * expiry, or monotonic {@code discoverySequence} rollback protection (F-9 / DR-8).
+     */
+    public static final class RouteVerificationException extends RuntimeException {
+        public RouteVerificationException(String message) {
+            super(message);
+        }
+
+        public RouteVerificationException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     @FunctionalInterface
     public interface DiscoveryLookup {
         CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId);
@@ -70,6 +85,7 @@ public final class ContactService {
     private final PeerRoutingTable routingTable;
     private final String defaultRelayMultiaddr;
     private final Duration lookupTimeout;
+    private final LongSupplier clock;
 
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage,
                            PeerRoutingTable routingTable, String defaultRelayMultiaddr) {
@@ -91,11 +107,17 @@ public final class ContactService {
      */
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
                            String defaultRelayMultiaddr, Duration lookupTimeout) {
+        this(discoveryLookup, storage, routingTable, defaultRelayMultiaddr, lookupTimeout, System::currentTimeMillis);
+    }
+
+    public ContactService(DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
+                           String defaultRelayMultiaddr, Duration lookupTimeout, LongSupplier clock) {
         this.discoveryLookup = discoveryLookup;
         this.storage = storage;
         this.routingTable = routingTable;
         this.defaultRelayMultiaddr = defaultRelayMultiaddr;
         this.lookupTimeout = lookupTimeout;
+        this.clock = clock;
     }
 
     /**
@@ -141,40 +163,78 @@ public final class ContactService {
                 .exceptionally(throwable -> describeFailure(throwable));
     }
 
+    /**
+     * F-9: fetches, signature-checks, rollback-checks, and merges {@code targetPeerId}'s latest
+     * discovery record into {@link #routingTable}. Completes with {@code null} when not found;
+     * completes exceptionally on lookup failures or {@link RouteVerificationException}.
+     */
+    public CompletableFuture<PeerRoute> refreshRoute(PeerId targetPeerId) {
+        return discoveryLookup.lookup(targetPeerId.value())
+                .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .thenApply(lookupResult -> {
+                    if (lookupResult == null || !lookupResult.found()) {
+                        return null;
+                    }
+                    long now = clock.getAsLong();
+                    DiscoveryRecord record = verifyRecordChecked(targetPeerId, lookupResult.payload(), now);
+                    return routingTable.upsert(buildObservedRoute(targetPeerId, null, record, now));
+                });
+    }
+
     private ContactAddResult resolveLookupResult(InviteCode decoded, DiscoveryLookupResult lookupResult) {
         if (!lookupResult.found()) {
             return new ContactAddResult.Failed(ContactAddResult.Reason.PEER_NOT_FOUND,
                     "No discovery record found for " + decoded.peerId());
         }
 
+        long now = clock.getAsLong();
         DiscoveryRecord record;
         try {
-            record = DiscoveryRecordCodec.verifyAndDecode(lookupResult.payload(), decoded.peerId(), System.currentTimeMillis());
-        } catch (DiscoveryRecordException e) {
-            return new ContactAddResult.Failed(ContactAddResult.Reason.VERIFICATION_FAILED,
-                    e.reason() + ": " + e.getMessage());
+            record = verifyRecordChecked(decoded.peerId(), lookupResult.payload(), now);
+        } catch (RouteVerificationException e) {
+            return new ContactAddResult.Failed(ContactAddResult.Reason.VERIFICATION_FAILED, e.getMessage());
         }
-
-        // The first published address, if any. ConnectionStrategy only ever tries one direct
-        // candidate before falling back to relay (see its own Javadoc), so there's currently no
-        // meaningful way to carry more than one forward — matches how PublishSignedRecordMain
-        // already treats its own first listen address as "the" address, for the same reason.
-        String directMultiaddr = record.addresses().isEmpty() ? null : record.addresses().get(0);
 
         // verified = false always — see this class's own Javadoc for why a verified discovery
         // record signature is not the same guarantee as this project's Contact.verified().
-        Contact contact = new Contact(decoded.peerId(), decoded.displayName(), false, System.currentTimeMillis());
+        Contact contact = new Contact(decoded.peerId(), decoded.displayName(), false, now);
         storage.saveContact(contact);
 
-        routingTable.upsert(new PeerRoute(
-                decoded.peerId(),
-                directMultiaddr,
-                record.hasRelayMultiaddr() ? record.relayMultiaddr() : null,
-                decoded.displayName(),
-                record.hasPreKeyBundle() ? record.preKeyBundle() : null,
-                System.currentTimeMillis()));
+        routingTable.upsert(buildObservedRoute(decoded.peerId(), decoded.displayName(), record, now));
 
         return new ContactAddResult.Added(contact);
+    }
+
+    private DiscoveryRecord verifyRecordChecked(PeerId targetPeerId, byte[] payload, long nowMillis) {
+        DiscoveryRecord record;
+        try {
+            record = DiscoveryRecordCodec.verifyAndDecode(payload, targetPeerId, nowMillis);
+        } catch (DiscoveryRecordException e) {
+            throw new RouteVerificationException(e.reason() + ": " + e.getMessage(), e);
+        }
+
+        PeerRoute existingRoute = routingTable.get(targetPeerId);
+        if (existingRoute != null && existingRoute.discoverySequence() > 0
+                && record.sequence() < existingRoute.discoverySequence()) {
+            throw new RouteVerificationException(
+                    "Discovery record sequence rollback rejected for " + targetPeerId
+                            + ": incoming=" + record.sequence() + " < stored=" + existingRoute.discoverySequence());
+        }
+        return record;
+    }
+
+    private static PeerRoute buildObservedRoute(PeerId peerId, String displayName, DiscoveryRecord record, long observedAt) {
+        String directMultiaddr = record.addresses().isEmpty() ? null : record.addresses().get(0);
+        byte[] bundle = record.hasPreKeyBundle() ? record.preKeyBundle() : null;
+        return new PeerRoute(
+                peerId,
+                directMultiaddr,
+                record.hasRelayMultiaddr() ? record.relayMultiaddr() : null,
+                displayName,
+                bundle,
+                observedAt,
+                record.sequence(),
+                bundle != null ? observedAt : 0L);
     }
 
     private ContactAddResult describeFailure(Throwable throwable) {

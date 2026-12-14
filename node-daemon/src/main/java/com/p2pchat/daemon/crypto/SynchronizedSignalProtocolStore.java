@@ -48,7 +48,7 @@ import java.util.UUID;
  * confused for a bug in the other, and this wrapper is equally reusable over {@code
  * InMemorySignalProtocolStore} if a test ever wants that.
  */
-public final class SynchronizedSignalProtocolStore implements SignalProtocolStore {
+public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore {
 
     private final SignalProtocolStore delegate;
     private final Object lock = new Object();
@@ -121,6 +121,28 @@ public final class SynchronizedSignalProtocolStore implements SignalProtocolStor
     }
 
     @Override
+    public List<PreKeyRecord> loadPreKeys() {
+        synchronized (lock) {
+            if (delegate instanceof ManagedPreKeyStore managed) {
+                return managed.loadPreKeys();
+            }
+            throw new UnsupportedOperationException(
+                    "Delegate store does not implement ManagedPreKeyStore: " + delegate.getClass().getName());
+        }
+    }
+
+    @Override
+    public int countPreKeys() {
+        synchronized (lock) {
+            if (delegate instanceof ManagedPreKeyStore managed) {
+                return managed.countPreKeys();
+            }
+            throw new UnsupportedOperationException(
+                    "Delegate store does not implement ManagedPreKeyStore: " + delegate.getClass().getName());
+        }
+    }
+
+    @Override
     public SignedPreKeyRecord loadSignedPreKey(int signedPreKeyId) throws InvalidKeyIdException {
         synchronized (lock) {
             return delegate.loadSignedPreKey(signedPreKeyId);
@@ -180,6 +202,18 @@ public final class SynchronizedSignalProtocolStore implements SignalProtocolStor
     public boolean containsKyberPreKey(int kyberPreKeyId) {
         synchronized (lock) {
             return delegate.containsKyberPreKey(kyberPreKeyId);
+        }
+    }
+
+    @Override
+    public void removeKyberPreKey(int kyberPreKeyId) {
+        synchronized (lock) {
+            if (delegate instanceof ManagedPreKeyStore managed) {
+                managed.removeKyberPreKey(kyberPreKeyId);
+                return;
+            }
+            throw new UnsupportedOperationException(
+                    "Delegate store does not implement ManagedPreKeyStore: " + delegate.getClass().getName());
         }
     }
 

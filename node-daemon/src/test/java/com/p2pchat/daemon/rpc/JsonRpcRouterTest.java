@@ -3,18 +3,23 @@ package com.p2pchat.daemon.rpc;
 import com.p2pchat.daemon.contact.ContactService;
 import com.p2pchat.daemon.contact.InviteCode;
 import com.p2pchat.daemon.contact.InviteCodeCodec;
+import com.p2pchat.daemon.crypto.PreKeyManager;
 import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.daemon.session.DaemonEventListener;
 import com.p2pchat.daemon.session.FileTransferHandler;
 import com.p2pchat.daemon.session.SessionManager;
+import com.p2pchat.discovery.DiscoveryRecord;
+import com.p2pchat.discovery.DiscoveryRecordCodec;
+import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.identity.Identity;
 import com.p2pchat.identity.IdentityNotFoundException;
 import com.p2pchat.identity.IdentityService;
 import com.p2pchat.model.DeviceId;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.DiscoveryController;
+import com.p2pchat.network.DiscoveryLookupResult;
 import com.p2pchat.network.DiscoveryRequestHandler;
 import com.p2pchat.network.OnEnvelopeMessage;
 import com.p2pchat.network.PeerNetworkService;
@@ -25,6 +30,7 @@ import com.p2pchat.storage.SqliteStorageService;
 import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
 
 import com.p2pchat.crypto.PreKeyBundleFactory;
@@ -38,9 +44,15 @@ import org.signal.libsignal.protocol.state.PreKeyBundle;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Duration;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -72,7 +84,9 @@ class JsonRpcRouterTest {
     private FakeNetwork fakeNetwork;
     private SessionManager sessionManager;
     private FakeIdentityService identityService;
-    private ContactService.DiscoveryLookup discoveryLookup;
+    private volatile ContactService.DiscoveryLookup discoveryLookup;
+    private ContactService contactService;
+    private AtomicLong clockMillis;
     private JsonRpcRouter router;
 
     private static final String OWN_PEER_ID = "12D3KooWMe";
@@ -93,11 +107,14 @@ class JsonRpcRouterTest {
         sessionManager.start(0, new byte[32]);
 
         identityService = new FakeIdentityService();
+        clockMillis = new AtomicLong(1_000_000L);
         discoveryLookup = targetPeerId -> CompletableFuture.completedFuture(
-                new com.p2pchat.network.DiscoveryLookupResult(false, null));
-        ContactService contactService = new ContactService(discoveryLookup, storage, routingTable, null);
+                new DiscoveryLookupResult(false, null));
+        contactService = new ContactService(targetPeerId -> discoveryLookup.lookup(targetPeerId),
+                storage, routingTable, null, Duration.ofSeconds(5), clockMillis::get);
 
-        router = new JsonRpcRouter(identityService, tempDir, sessionManager, fakeNetwork, storage, routingTable, contactService);
+        router = new JsonRpcRouter(identityService, tempDir, sessionManager, fakeNetwork, storage,
+                routingTable, contactService, clockMillis::get, JsonRpcRouter.DEFAULT_BUNDLE_REFRESH_AGE);
     }
 
     @AfterEach
@@ -446,6 +463,110 @@ class JsonRpcRouterTest {
         // Must not throw -- a router constructed standalone (e.g. by this very test class before
         // attachEventBroadcaster is called in a given test) is a real, expected state, not a bug.
         router.onNetworkStatusChanged();
+    }
+
+    // ==================================================================== F-9 stale-bundle refresh
+
+    @Test
+    void messagesSendRefreshesStalePreKeyBundleAndSkipsRefreshOnceSessionExists() throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());
+        byte[] pkcs8 = kp.getPrivate().getEncoded();
+        byte[] rawSeed = Arrays.copyOfRange(pkcs8, pkcs8.length - 32, pkcs8.length);
+        PeerId bobId = PeerId.of(Ed25519RecordKeys.peerIdFromRawPublicKey(rawPub));
+
+        try (SqliteDatabase bobDb = SqliteDatabase.openOrCreate(tempDir.resolve("bob-f9"))) {
+            var bobStore = new SynchronizedSignalProtocolStore(
+                    new SqliteSignalProtocolStore(bobDb, IdentityKeyPair.generate(), 3001));
+            AtomicLong bobClock = new AtomicLong(1_000_000L);
+            PreKeyManager bobPreKeys = new PreKeyManager(
+                    bobStore, bobClock::get, PreKeyManager.DEFAULT_POOL_SIZE,
+                    PreKeyManager.DEFAULT_LOW_WATER_MARK, PreKeyManager.DEFAULT_REPLENISH_COOLDOWN,
+                    PreKeyManager.DEFAULT_ROTATION_INTERVAL, PreKeyManager.DEFAULT_RETENTION_AGE,
+                    new java.util.Random(1));
+            byte[] initialPool = bobPreKeys.ensurePoolReadyAndEncode();
+
+            long fetchedAt = 1_000_000L;
+            routingTable.upsert(new PeerRoute(
+                    bobId, "/ip4/10.0.0.1/tcp/9000/p2p/" + bobId.value(), null, "Bob",
+                    initialPool, fetchedAt, 1L, fetchedAt));
+
+            AtomicInteger lookupCalls = new AtomicInteger();
+            bobClock.addAndGet(Duration.ofDays(8).toMillis());
+            byte[] freshPool = bobPreKeys.ensurePoolReadyAndEncode();
+            long staleClock = fetchedAt + Duration.ofMinutes(11).toMillis();
+            DiscoveryRecord freshRecord = new DiscoveryRecord(
+                    List.of("/ip4/10.0.0.9/tcp/9000/p2p/" + bobId.value()),
+                    freshPool, null, staleClock + 60_000, 2L, staleClock);
+            byte[] freshWire = DiscoveryRecordCodec.encodeSigned(freshRecord, rawPub, rawSeed);
+            discoveryLookup = peer -> {
+                lookupCalls.incrementAndGet();
+                return CompletableFuture.completedFuture(new DiscoveryLookupResult(true, freshWire));
+            };
+
+            clockMillis.set(staleClock);
+            String conversationId = "direct-" + bobId.value() + "-" + OWN_PEER_ID;
+            String firstResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
+                    + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"hi stale\"}}");
+
+            assertThat(firstResp).doesNotContain("\"error\"").contains("\"messageId\"");
+            assertThat(lookupCalls.get()).isEqualTo(1);
+            assertThat(sessionManager.hasSession(bobId)).isTrue();
+            PeerRoute updated = routingTable.get(bobId);
+            assertThat(updated.discoverySequence()).isEqualTo(2L);
+            assertThat(updated.bundleFetchedAt()).isEqualTo(staleClock);
+            assertThat(updated.preKeyBundle()).isEqualTo(freshPool);
+
+            // Second send after session is established skips discovery lookup even as time advances.
+            clockMillis.addAndGet(Duration.ofHours(1).toMillis());
+            String secondResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"messages.send\",\"params\":"
+                    + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"hi again\"}}");
+            assertThat(secondResp).doesNotContain("\"error\"").contains("\"messageId\"");
+            assertThat(lookupCalls.get()).isEqualTo(1);
+        }
+    }
+
+    @Test
+    void messagesSendFallsBackToCachedBundleWhenRefreshLookupFailsAndRejectsRollbackSequence() throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());
+        byte[] pkcs8 = kp.getPrivate().getEncoded();
+        byte[] rawSeed = Arrays.copyOfRange(pkcs8, pkcs8.length - 32, pkcs8.length);
+        PeerId bobId = PeerId.of(Ed25519RecordKeys.peerIdFromRawPublicKey(rawPub));
+
+        try (SqliteDatabase bobDb = SqliteDatabase.openOrCreate(tempDir.resolve("bob-fallback"))) {
+            var bobStore = new SynchronizedSignalProtocolStore(
+                    new SqliteSignalProtocolStore(bobDb, IdentityKeyPair.generate(), 3002));
+            byte[] cachedPool = new PreKeyManager(bobStore).ensurePoolReadyAndEncode();
+
+            long fetchedAt = 1_000_000L;
+            routingTable.upsert(new PeerRoute(
+                    bobId, "/ip4/10.0.0.1/tcp/9000/p2p/" + bobId.value(), null, "Bob",
+                    cachedPool, fetchedAt, 5L, fetchedAt));
+
+            clockMillis.set(fetchedAt + Duration.ofMinutes(15).toMillis());
+            String conversationId = "direct-" + bobId.value() + "-" + OWN_PEER_ID;
+
+            // Case A: rolled-back sequence (< 5) is rejected without establishing session or overwriting route.
+            DiscoveryRecord rollback = new DiscoveryRecord(
+                    List.of("/ip4/10.0.0.99/tcp/9000/p2p/" + bobId.value()),
+                    cachedPool, null, clockMillis.get() + 60_000, 3L, fetchedAt);
+            byte[] rollbackWire = DiscoveryRecordCodec.encodeSigned(rollback, rawPub, rawSeed);
+            discoveryLookup = peer -> CompletableFuture.completedFuture(new DiscoveryLookupResult(true, rollbackWire));
+
+            String rollbackResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
+                    + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"should fail\"}}");
+            assertThat(rollbackResp).contains("\"error\"").contains("rollback");
+            assertThat(sessionManager.hasSession(bobId)).isFalse();
+            assertThat(routingTable.get(bobId).discoverySequence()).isEqualTo(5L);
+
+            // Case B: transient lookup failure falls back cleanly to the cached pool and establishes session.
+            discoveryLookup = peer -> CompletableFuture.failedFuture(new java.io.IOException("relay offline"));
+            String fallbackResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"messages.send\",\"params\":"
+                    + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"fallback ok\"}}");
+            assertThat(fallbackResp).doesNotContain("\"error\"").contains("\"messageId\"");
+            assertThat(sessionManager.hasSession(bobId)).isTrue();
+        }
     }
 
     // ==================================================================== test doubles

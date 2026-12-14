@@ -161,7 +161,7 @@ class DiscoveryRecordCodecTest {
     void rejectsAnImplausiblyLargeAddressCountWithoutAllocating() {
         // Marker byte + an address count claiming far more than MAX_ADDRESSES, then nothing
         // else — must fail fast on the count check, not attempt to read MAX_INT addresses.
-        byte[] wire = new byte[]{0x02, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff};
+        byte[] wire = new byte[]{0x03, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff};
         assertThatThrownBy(() -> DiscoveryRecordCodec.decodeUnverified(wire))
                 .isInstanceOfSatisfying(DiscoveryRecordException.class,
                         e -> assertThat(e.reason()).isEqualTo(DiscoveryRecordException.Reason.MALFORMED));
@@ -185,5 +185,23 @@ class DiscoveryRecordCodecTest {
         assertThat(decoded.record().expiresAt()).isEqualTo(original.expiresAt());
         // The signature is now invalid, but decodeUnverified itself never checked that.
         assertThat(decoded.verifySignature()).isFalse();
+    }
+
+    @Test
+    void signedSequenceAndIssuedAtAreCoveredBySignatureAndRoundTrip() throws Exception {
+        Identity id = generateIdentity();
+        long now = System.currentTimeMillis();
+        DiscoveryRecord original = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId()),
+                "pool-bytes".getBytes(),
+                null,
+                now + 60_000,
+                42L,
+                now);
+        byte[] wire = DiscoveryRecordCodec.encodeSigned(original, id.rawPublicKey(), id.rawPrivateKeySeed());
+
+        DiscoveryRecord decoded = DiscoveryRecordCodec.verifyAndDecode(wire, new PeerId(id.peerId()), now);
+        assertThat(decoded.sequence()).isEqualTo(42L);
+        assertThat(decoded.issuedAt()).isEqualTo(now);
     }
 }

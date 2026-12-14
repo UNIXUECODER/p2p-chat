@@ -455,14 +455,24 @@ public final class SqliteStorageService implements StorageService {
         // route at different times, so a null field on `observed` means "this call didn't learn
         // anything new here," not "clear it." last_seen is the one field taken from `excluded`
         // unconditionally -- every call is a real, fresh observation, so it should always win.
-        String sql = "INSERT INTO peer_routes (peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen) " +
-                "VALUES (?, ?, ?, ?, ?, ?) " +
+        // F-9 (DR-8): discovery_sequence only ratchets upward when a positive sequence is observed,
+        // and bundle_fetched_at updates only when a bundle fetch timestamp (or new bundle) arrives.
+        String sql = "INSERT INTO peer_routes " +
+                "(peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen, discovery_sequence, bundle_fetched_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?) " +
                 "ON CONFLICT(peer_id) DO UPDATE SET " +
                 "direct_multiaddr = COALESCE(excluded.direct_multiaddr, peer_routes.direct_multiaddr), " +
                 "relay_multiaddr = COALESCE(excluded.relay_multiaddr, peer_routes.relay_multiaddr), " +
                 "display_name = COALESCE(excluded.display_name, peer_routes.display_name), " +
                 "pre_key_bundle = COALESCE(excluded.pre_key_bundle, peer_routes.pre_key_bundle), " +
-                "last_seen = excluded.last_seen";
+                "last_seen = excluded.last_seen, " +
+                "discovery_sequence = CASE WHEN excluded.discovery_sequence > 0 " +
+                "THEN MAX(peer_routes.discovery_sequence, excluded.discovery_sequence) " +
+                "ELSE peer_routes.discovery_sequence END, " +
+                "bundle_fetched_at = CASE WHEN excluded.bundle_fetched_at > 0 " +
+                "THEN excluded.bundle_fetched_at " +
+                "WHEN excluded.pre_key_bundle IS NOT NULL THEN excluded.bundle_fetched_at " +
+                "ELSE peer_routes.bundle_fetched_at END";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             statement.setString(1, observed.peerId().value());
@@ -471,6 +481,8 @@ public final class SqliteStorageService implements StorageService {
             statement.setString(4, observed.displayName());
             statement.setBytes(5, observed.preKeyBundle());
             statement.setLong(6, observed.lastSeen());
+            statement.setLong(7, observed.discoverySequence());
+            statement.setLong(8, observed.bundleFetchedAt());
             statement.executeUpdate();
         } catch (SQLException e) {
             throw new RuntimeException("Failed to upsert peer route for " + observed.peerId(), e);
@@ -490,8 +502,8 @@ public final class SqliteStorageService implements StorageService {
 
     @Override
     public PeerRoute getPeerRoute(PeerId peerId) {
-        String sql = "SELECT peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen " +
-                "FROM peer_routes WHERE peer_id = ?";
+        String sql = "SELECT peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen, " +
+                "discovery_sequence, bundle_fetched_at FROM peer_routes WHERE peer_id = ?";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             statement.setString(1, peerId.value());
@@ -506,8 +518,8 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public List<PeerRoute> listPeerRoutes() {
         List<PeerRoute> results = new ArrayList<>();
-        String sql = "SELECT peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen " +
-                "FROM peer_routes ORDER BY last_seen DESC";
+        String sql = "SELECT peer_id, direct_multiaddr, relay_multiaddr, display_name, pre_key_bundle, last_seen, " +
+                "discovery_sequence, bundle_fetched_at FROM peer_routes ORDER BY last_seen DESC";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql);
              ResultSet resultSet = statement.executeQuery()) {
@@ -527,8 +539,51 @@ public final class SqliteStorageService implements StorageService {
                 resultSet.getString("relay_multiaddr"),
                 resultSet.getString("display_name"),
                 resultSet.getBytes("pre_key_bundle"),
-                resultSet.getLong("last_seen")
+                resultSet.getLong("last_seen"),
+                resultSet.getLong("discovery_sequence"),
+                resultSet.getLong("bundle_fetched_at")
         );
+    }
+
+    @Override
+    public String getDaemonState(String key) {
+        if (key == null || key.isBlank()) {
+            throw new IllegalArgumentException("key must not be blank");
+        }
+        String sql = "SELECT value FROM daemon_state WHERE key = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, key);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() ? resultSet.getString(1) : null;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to read daemon state key=" + key, e);
+        }
+    }
+
+    @Override
+    public void setDaemonState(String key, String value) {
+        if (key == null || key.isBlank()) {
+            throw new IllegalArgumentException("key must not be blank");
+        }
+        if (value == null) {
+            throw new IllegalArgumentException("value must not be null");
+        }
+        runUpdate("INSERT OR REPLACE INTO daemon_state (key, value) VALUES (?, ?)", statement -> {
+            statement.setString(1, key);
+            statement.setString(2, value);
+        });
+    }
+
+    @Override
+    public long nextDaemonSequence(String key) {
+        return runInTransaction(() -> {
+            String existing = getDaemonState(key);
+            long next = existing == null ? 1L : Long.parseLong(existing) + 1L;
+            setDaemonState(key, Long.toString(next));
+            return next;
+        });
     }
 
     /**

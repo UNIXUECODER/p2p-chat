@@ -1,7 +1,5 @@
 package com.p2pchat.daemon;
 
-import com.p2pchat.crypto.PreKeyBundleCodec;
-import com.p2pchat.crypto.PreKeyBundleFactory;
 import com.p2pchat.crypto.SignalIdentity;
 import com.p2pchat.crypto.SignalIdentityVault;
 import com.p2pchat.daemon.config.ConfigException;
@@ -10,6 +8,7 @@ import com.p2pchat.daemon.config.DaemonConfig;
 import com.p2pchat.daemon.contact.ContactService;
 import com.p2pchat.daemon.contact.InviteCode;
 import com.p2pchat.daemon.contact.InviteCodeCodec;
+import com.p2pchat.daemon.crypto.PreKeyManager;
 import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
 import com.p2pchat.daemon.discovery.DiscoveryClient;
@@ -35,8 +34,6 @@ import com.p2pchat.storage.SqliteDatabase;
 import com.p2pchat.storage.SqliteStorageService;
 import com.p2pchat.storage.StorageService;
 
-import org.signal.libsignal.protocol.state.PreKeyBundle;
-
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Duration;
@@ -60,10 +57,9 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <ul>
  *   <li>First run creates the identity automatically from {@code identity.displayName} (default
  *       "anonymous"); the "start uninitialized, create over RPC" flow is F-11a.
- *   <li>One pre-key bundle is minted per process start and reused for every republish (the plan's
- *       A-4d trap: minting per publish would grow the pre-key tables without bound). Because
- *       bundles carry a single one-time key, a second first-contact before the next restart can
- *       fail: that is F-9, not fixed here.
+ *   <li>Pre-key lifecycle (F-9): {@link PreKeyManager} maintains a 20-key OPK pool, tops up below
+ *       the low-water mark (cooldown rate-limited), and rotates signed/Kyber pre-keys every 7 days
+ *       (with 30-day retention).
  *   <li>Exactly one relay is used (the first configured); an invite's own discovery address
  *       ({@code d}) is not yet honoured: lookups always go to the configured relay (A-4d item 1,
  *       A-4b).
@@ -175,11 +171,11 @@ public final class DaemonMain {
         SessionManager sessions = new SessionManager(network, storage, signalStore, fileTransferHandler, listener);
 
         String relay = config.primaryRelay();
-        byte[] preKeyBundleBytes = null;
+        PreKeyManager preKeyManager = new PreKeyManager(signalStore);
         if (relay != null) {
-            // Exactly once per process: see class Javadoc (A-4d trap).
-            PreKeyBundle bundle = PreKeyBundleFactory.create(signalStore);
-            preKeyBundleBytes = PreKeyBundleCodec.encode(bundle);
+            // F-9: ensure the OPK pool, signed EC pre-key, and Kyber last-resort pre-key exist
+            // before accepting connections; idempotent across restarts and republishes.
+            preKeyManager.ensurePoolReadyAndEncode();
         }
 
         sessions.start(config.listenPort(), identitySeed, relay);
@@ -194,16 +190,20 @@ public final class DaemonMain {
             discovery = new DiscoveryClient(relay, network::connectToDiscovery,
                     Duration.ofSeconds(3), Duration.ofSeconds(3));
             resources.push(discovery);
-            byte[] bundleForRecord = preKeyBundleBytes;
             Duration ttl = Duration.ofHours(config.recordTtlHours());
             publisher = new DiscoveryPublisher(discovery, () -> {
+                byte[] poolBytes = preKeyManager.ensurePoolReadyAndEncode();
+                long sequence = storage.nextDaemonSequence("discovery.sequence");
+                long now = System.currentTimeMillis();
                 DiscoveryRecord record = new DiscoveryRecord(
-                        List.of(ownAddress), bundleForRecord, relay, System.currentTimeMillis() + ttl.toMillis());
+                        List.of(ownAddress), poolBytes, relay, now + ttl.toMillis(), sequence, now);
                 return DiscoveryRecordCodec.encodeSigned(record, rawPublicKey, identitySeed);
             }, Duration.ofHours(config.refreshHours()), Duration.ofSeconds(2), Duration.ofSeconds(60),
                     DaemonMain::log);
             resources.push(publisher);
             DiscoveryPublisher publisherForHook = publisher;
+            sessions.setPreKeyConsumedHook(
+                    () -> preKeyManager.maybeReplenishAfterConsume(publisherForHook::requestPublish));
             // The relay's registry is in memory: when our relay session (re)connects, our record may
             // be gone, so republish immediately instead of waiting for the next refresh.
             listener.setNetworkStatusHook(() -> {

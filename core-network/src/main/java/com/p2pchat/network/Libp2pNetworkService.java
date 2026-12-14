@@ -70,7 +70,11 @@ public class Libp2pNetworkService implements PeerNetworkService {
                 .dial(host, address)
                 .getController()
                 .get();
-        controller.send(data);
+        try {
+            controller.send(data);
+        } finally {
+            controller.close();
+        }
     }
 
     @Override
@@ -138,7 +142,11 @@ public class Libp2pNetworkService implements PeerNetworkService {
                 .dial(host, address)
                 .getController()
                 .get(timeoutMillis, TimeUnit.MILLISECONDS);
-        controller.send(data);
+        try {
+            controller.send(data);
+        } finally {
+            controller.close();
+        }
     }
 
     @Override

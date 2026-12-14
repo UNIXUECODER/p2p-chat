@@ -37,11 +37,16 @@ class DiscoveryClientTest {
         final AtomicInteger lookups = new AtomicInteger();
         final AtomicInteger concurrent = new AtomicInteger();
         final AtomicInteger maxConcurrent = new AtomicInteger();
+        final AtomicInteger closes = new AtomicInteger();
+        volatile boolean throwOnPublish = false;
         volatile java.util.function.Supplier<CompletableFuture<DiscoveryLookupResult>> lookupBehavior =
                 () -> CompletableFuture.completedFuture(FOUND);
 
         @Override
         public void publish(byte[] payload) {
+            if (throwOnPublish) {
+                throw new RuntimeException("publish boom");
+            }
             published.add(payload);
         }
 
@@ -55,6 +60,11 @@ class DiscoveryClientTest {
             } finally {
                 concurrent.decrementAndGet();
             }
+        }
+
+        @Override
+        public void close() {
+            closes.incrementAndGet();
         }
     }
 
@@ -163,6 +173,27 @@ class DiscoveryClientTest {
         assertThat(made).hasSize(2);
         assertThat(made.get(0).published).hasSize(1);
         assertThat(made.get(1).published).hasSize(1);
+        assertThat(made.get(0).closes.get()).isEqualTo(1);
+        assertThat(made.get(1).closes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void publishClosesFreshControllerOnFailureAndClientCloseClosesCachedController() throws Exception {
+        FakeController failingPublish = new FakeController();
+        failingPublish.throwOnPublish = true;
+        FakeController cachedLookup = new FakeController();
+        AtomicInteger connects = new AtomicInteger();
+        newClient(address -> connects.incrementAndGet() == 1 ? failingPublish : cachedLookup);
+
+        Throwable failure = failureOf(client.publish(new byte[] {1}));
+        assertThat(failure.getMessage()).contains("publish boom");
+        assertThat(failingPublish.closes.get()).isEqualTo(1);
+
+        assertThat(client.lookup("peer").get(5, TimeUnit.SECONDS).found()).isTrue();
+        assertThat(cachedLookup.closes.get()).isZero();
+
+        client.close();
+        assertThat(cachedLookup.closes.get()).isEqualTo(1);
     }
 
     @Test

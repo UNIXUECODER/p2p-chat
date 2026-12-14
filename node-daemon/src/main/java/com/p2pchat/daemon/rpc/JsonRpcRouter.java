@@ -34,8 +34,13 @@ import org.signal.libsignal.protocol.InvalidKeyException;
 import org.signal.libsignal.protocol.state.PreKeyBundle;
 
 import java.nio.file.Path;
+import java.security.SecureRandom;
+import java.time.Duration;
 import java.util.List;
+import java.util.Random;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.function.LongSupplier;
 
 /**
  * M6g-4: the JSON-RPC 2.0 router {@code docs/architecture-spec.md §7} describes and {@code
@@ -98,6 +103,8 @@ import java.util.concurrent.CompletableFuture;
  */
 public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventListener {
 
+    public static final Duration DEFAULT_BUNDLE_REFRESH_AGE = Duration.ofMinutes(10);
+
     private final IdentityService identityService;
     private final Path dataDir;
     private final SessionManager sessionManager;
@@ -105,6 +112,9 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     private final StorageService storage;
     private final PeerRoutingTable routingTable;
     private final ContactService contactService;
+    private final LongSupplier clock;
+    private final Duration bundleRefreshAge;
+    private final Random bundleSelectionRandom = new SecureRandom();
 
     /**
      * The single capability this router needs from whatever transport is actually pushing bytes
@@ -129,6 +139,13 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     public JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
                           PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
                           ContactService contactService) {
+        this(identityService, dataDir, sessionManager, network, storage, routingTable, contactService,
+                System::currentTimeMillis, DEFAULT_BUNDLE_REFRESH_AGE);
+    }
+
+    public JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
+                          PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
+                          ContactService contactService, LongSupplier clock, Duration bundleRefreshAge) {
         this.identityService = identityService;
         this.dataDir = dataDir;
         this.sessionManager = sessionManager;
@@ -136,6 +153,8 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         this.storage = storage;
         this.routingTable = routingTable;
         this.contactService = contactService;
+        this.clock = clock;
+        this.bundleRefreshAge = bundleRefreshAge;
     }
 
     /** See class Javadoc — must be called once a real broadcaster exists, before any push event needs to go out. */
@@ -387,28 +406,58 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         }
 
         PeerId targetPeerId = resolveOtherPartyOfDirectConversation(conversationId);
-        PeerRoute route = routingTable.get(targetPeerId);
+        PeerRoute initialRoute = routingTable.get(targetPeerId);
+
+        if (initialRoute != null && initialRoute.hasPreKeyBundle()
+                && !sessionManager.hasSession(targetPeerId)
+                && isBundleStale(initialRoute)) {
+            return contactService.refreshRoute(targetPeerId)
+                    .handle((refreshed, error) -> {
+                        if (error != null) {
+                            Throwable cause = error instanceof CompletionException && error.getCause() != null
+                                    ? error.getCause() : error;
+                            if (cause instanceof ContactService.RouteVerificationException verificationError) {
+                                return new RefreshOutcome(null, verificationError);
+                            }
+                            System.err.println("[json-rpc-router] discovery refresh for stale bundle of "
+                                    + targetPeerId + " failed, falling back to cached bundle: " + cause.getMessage());
+                            return new RefreshOutcome(initialRoute, null);
+                        }
+                        return new RefreshOutcome(refreshed != null ? refreshed : initialRoute, null);
+                    })
+                    .thenCompose(outcome -> {
+                        if (outcome.verificationError() != null) {
+                            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                                    request.id(),
+                                    JsonRpcError.of(DaemonErrorCode.MALFORMED_RECORD,
+                                            outcome.verificationError().getMessage())));
+                        }
+                        return sendWithResolvedRoute(request.id(), targetPeerId, outcome.route(), conversationId, content);
+                    });
+        }
+
+        return sendWithResolvedRoute(request.id(), targetPeerId, initialRoute, conversationId, content);
+    }
+
+    private record RefreshOutcome(PeerRoute route, ContactService.RouteVerificationException verificationError) {
+    }
+
+    private boolean isBundleStale(PeerRoute route) {
+        if (route.bundleFetchedAt() <= 0) {
+            return true;
+        }
+        return (clock.getAsLong() - route.bundleFetchedAt()) > bundleRefreshAge.toMillis();
+    }
+
+    private CompletableFuture<JsonRpcResponse> sendWithResolvedRoute(
+            JsonValue requestId, PeerId targetPeerId, PeerRoute route, String conversationId, String content) {
         String directMultiaddr = route == null ? null : route.directMultiaddr();
         String relayMultiaddr = route == null ? null : route.relayMultiaddr();
         PreKeyBundle bundle = decodeBundleIfPresent(route);
 
         return sessionManager.sendChatMessage(targetPeerId, directMultiaddr, relayMultiaddr, bundle, conversationId, content)
-                .thenApply(result -> {
-                    // messages.send's documented response is exactly { messageId } (architecture-
-                    // spec.md §7) -- no status field. sendChatMessage's own "never completes
-                    // exceptionally" contract means this always resolves to a real ChatSendResult,
-                    // so success is reported here even when result.status() is UNREACHABLE -- the
-                    // send genuinely happened (or was genuinely attempted) from this daemon's
-                    // perspective; the client can already learn about eventual delivery failure
-                    // via messages.history's own state field. No push notification exists yet for
-                    // a locally-detected send failure specifically -- a real, named gap, distinct
-                    // from the already-tracked file-transfer-receipt gap, tracked in the README's
-                    // M6g-4 section rather than solved here (it is SessionManager's own event
-                    // emission that would need to grow a new call site, not this router's job to
-                    // invent one on SessionManager's behalf).
-                    return (JsonRpcResponse) new JsonRpcResponse.Success(request.id(),
-                            JsonObject.builder().put("messageId", result.messageId()).build());
-                });
+                .thenApply(result -> (JsonRpcResponse) new JsonRpcResponse.Success(requestId,
+                        JsonObject.builder().put("messageId", result.messageId()).build()));
     }
 
     private CompletableFuture<JsonRpcResponse> handleMessagesHistory(JsonRpcRequest request) throws JsonRpcParamException {
@@ -528,7 +577,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             return null;
         }
         try {
-            return PreKeyBundleCodec.decode(route.preKeyBundle());
+            return PreKeyBundleCodec.decode(route.preKeyBundle(), bundleSelectionRandom);
         } catch (InvalidKeyException e) {
             // A corrupted/unparseable stored bundle must not crash a send -- sendChatMessage/
             // sendFile already treat a null bundle as "no session to establish speculatively,"

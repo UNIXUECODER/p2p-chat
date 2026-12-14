@@ -84,7 +84,7 @@ import java.util.UUID;
  * rolled back with it. Lock order is the (future) crypto lock, then the synchronized-store monitor,
  * then the database lock (R-1).
  */
-public final class SqliteSignalProtocolStore implements SignalProtocolStore {
+public final class SqliteSignalProtocolStore implements ManagedPreKeyStore {
 
     private final SqliteDatabase database;
     private final IdentityKeyPair localIdentityKeyPair;
@@ -193,6 +193,23 @@ public final class SqliteSignalProtocolStore implements SignalProtocolStore {
         runUpdate("DELETE FROM signal_pre_keys WHERE prekey_id = ?", statement -> statement.setInt(1, preKeyId));
     }
 
+    @Override
+    public List<PreKeyRecord> loadPreKeys() {
+        return queryList("SELECT record FROM signal_pre_keys ORDER BY prekey_id ASC", PreKeyRecord::new);
+    }
+
+    @Override
+    public int countPreKeys() {
+        String sql = "SELECT COUNT(*) FROM signal_pre_keys";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql);
+             ResultSet resultSet = statement.executeQuery()) {
+            return resultSet.next() ? resultSet.getInt(1) : 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Query failed: " + sql, e);
+        }
+    }
+
     // ---------------------------------------------------------------- SignedPreKeyStore
 
     @Override
@@ -259,6 +276,17 @@ public final class SqliteSignalProtocolStore implements SignalProtocolStore {
     @Override
     public boolean containsKyberPreKey(int kyberPreKeyId) {
         return exists("SELECT 1 FROM signal_kyber_pre_keys WHERE kyber_prekey_id = ?", kyberPreKeyId);
+    }
+
+    @Override
+    public void removeKyberPreKey(int kyberPreKeyId) {
+        database.inTransaction(() -> {
+            runUpdate("DELETE FROM signal_kyber_base_keys_seen WHERE kyber_prekey_id = ?",
+                    statement -> statement.setInt(1, kyberPreKeyId));
+            runUpdate("DELETE FROM signal_kyber_pre_keys WHERE kyber_prekey_id = ?",
+                    statement -> statement.setInt(1, kyberPreKeyId));
+            return null;
+        });
     }
 
     @Override

@@ -12,6 +12,7 @@ import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
  * A-4d: the daemon's single point of contact with one discovery server (the relay).
@@ -53,6 +54,7 @@ public final class DiscoveryClient implements AutoCloseable {
             r -> daemonThread(r, "discovery-dial"));
 
     private DiscoveryController cached; // serial thread only
+    private final AtomicBoolean closed = new AtomicBoolean();
 
     public DiscoveryClient(String discoveryAddress, Connector connector, Duration dialTimeout,
                            Duration responseTimeout) {
@@ -69,12 +71,17 @@ public final class DiscoveryClient implements AutoCloseable {
     /** Publishes {@code signedRecord}; completes exceptionally if the dial or write fails. */
     public CompletableFuture<Void> publish(byte[] signedRecord) {
         return CompletableFuture.runAsync(() -> {
+            closeCached();
+            DiscoveryController fresh = null;
             try {
-                cached = null; // always a fresh dial, see class Javadoc
-                DiscoveryController fresh = dial();
+                fresh = dial();
                 fresh.publish(signedRecord);
             } catch (Exception e) {
                 throw wrap(e);
+            } finally {
+                if (fresh != null) {
+                    fresh.close();
+                }
             }
         }, serial);
     }
@@ -87,14 +94,14 @@ public final class DiscoveryClient implements AutoCloseable {
                 try {
                     return lookupOn(controller(), targetPeerId);
                 } catch (Exception first) {
-                    cached = null;
+                    closeCached();
                     if (!hadCached) {
                         throw first;
                     }
                     return lookupOn(controller(), targetPeerId); // one retry on a fresh dial
                 }
             } catch (Exception e) {
-                cached = null;
+                closeCached();
                 throw wrap(e);
             }
         }, serial);
@@ -143,9 +150,30 @@ public final class DiscoveryClient implements AutoCloseable {
         return thread;
     }
 
+    private void closeCached() {
+        DiscoveryController controller = cached;
+        cached = null;
+        if (controller != null) {
+            try {
+                controller.close();
+            } catch (RuntimeException ignored) {
+                // Best-effort stream close
+            }
+        }
+    }
+
     @Override
     public void close() {
-        serial.shutdownNow();
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        Future<?> closing = serial.submit(this::closeCached);
+        serial.shutdown();
+        try {
+            closing.get(2, TimeUnit.SECONDS);
+        } catch (Exception ignored) {
+            serial.shutdownNow();
+        }
         dialer.shutdownNow();
     }
 }
