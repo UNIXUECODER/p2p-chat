@@ -63,11 +63,9 @@ Commands: `status identity invite contacts convs add send history sendfile accep
 `--port` selects the daemon (default 9400); the token is read from `<data-dir>/rpc-token`.
 Paths given to the Gradle `-P` properties must not contain spaces.
 
-## Known limitations of this first runnable version
+## Known limitations & notes
 
 - First run auto-creates the identity; the "create it over RPC" flow is plan item F-11a.
-- One pre-key bundle per process start, with a single one-time key: a **second** first-contact
-  before the next restart can fail (F-9).
-- An invite's own discovery address is ignored; lookups go to the configured relay (A-4b).
-- Logging is plain `System.out`; RPC runs on the WebSocket I/O thread (F-12).
-- The transport still has no framing and never closes streams (F-3a/F-3b): next in the plan.
+- An invite's own discovery address (`d`) is currently ignored by `DaemonMain` lookups, which query the daemon's configured relay (A-4b / A-4d item 1).
+- Logging is plain `System.out`; JSON-RPC handlers run on the WebSocket I/O thread (F-12).
+- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`) and signed discovery records use marker `0x03` with `PreKeyBundlePool` and monotonic `sequence` (`F-9`, schema `V005`): restart `relay-server` and all `node-daemon` processes on the same build together.

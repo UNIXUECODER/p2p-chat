@@ -33,8 +33,8 @@ For the full design rationale, module contracts, wire protocol, and storage sche
 | M4e | `conversations`/`messages` foreign-key fix | ✅ Verified |
 | M5 | 1:1 messaging (`core-messaging`): send/receive, delivery/read receipts, HLC ordering, dedup — **M5a, M5b, M5c, M5d all done and verified on real hardware** | ✅ Verified |
 | M5e | Pre-M6 cleanup pass: file-transfer deadlock fix, decoder/marker validation, HLC remote-drift guard, M5d dedup confirmed live — see the M5e section below | ✅ Verified |
-| M6 | `node-daemon` composition root + local JSON-RPC/WebSocket API (§7), 1:1 scope — **M6a–M6g-4 done** (dispatch, outbound send, JSON model, WebSocket, Signal store + SessionManager, signed discovery, JSON-RPC router); **M6g-5** (pre-M6h hardening pass, 🧪 tested — real `./gradlew test`, 368/368) and **M6g-6** (Track B: protocol versioning, 🔨 compiled/hand-traced) done; **M6h** (`DaemonMain`) remaining, after Track A from the hardening audit — see [`M6g-gap-analysis-and-plan.md`](docs/M6g-gap-analysis-and-plan.md) and [`pre-m6h-hardening-plan.md`](docs/pre-m6h-hardening-plan.md) | 🔄 In Progress |
-| M7 | Electron frontend wired to the API — 1:1 chat + file transfer UI | 🔜 Planned |
+| M6 | `node-daemon` composition root + local JSON-RPC/WebSocket API (§7), 1:1 scope — **M6a–M6g-6**, **Track A-1..A-4e** (`DaemonMain`, `ConfigLoader`, async relay startup, `DiscoveryClient`/`DiscoveryPublisher`), **F-1..F-4**, **F-6**, **F-7d**, **F-11e**, **F-13a–f**, **F-3a/F-3b** (`/0.2.0` framing + stream close), **F-9** (OPK pool + rotation + signed `sequence` + `V005`), and WAL/windowed/`.part` file-transfer hardening implemented; remaining Track F items (`F-5`, `F-7a–c`, `F-8`, `F-10`, `F-12`, `F-13g`, `DR-7`/`ADR-0002`) tracked in [`pre-m6h-hardening-plan.md`](docs/pre-m6h-hardening-plan.md) | 🔄 In Progress (Core Runnable) |
+| M7 | Electron + React/TypeScript desktop client (`client-desktop`) wired to `node-daemon` WebSocket JSON-RPC API — 1:1 chat, invite codes, file transfer progress UI, multi-process live-verified | ✅ Verified (hardware) |
 | M8 | Group chat: CRDT membership + sender-key group encryption (`core-groups`) | 🔜 Planned |
 | M9 | Packaging & Android port | 🔜 Planned |
 
@@ -1093,6 +1093,18 @@ Resolves audit finding A-3 from `docs/pre-m6h-hardening-plan.md`, promoting the 
 
 ---
 
+## Recent progress (`DaemonMain`, M7 Desktop Client, F-3a/F-3b, F-9 & File-Transfer Hardening)
+
+- **`DaemonMain` & Discovery (`A-4a`, `A-4c`, `A-4d`, `A-4e`):** Added versioned config (`ConfigLoader`), bounded asynchronous initial relay dial (`connectToRelay`), persistent `DiscoveryClient` / `DiscoveryPublisher`, `DaemonRpcCli`, and the full `DaemonMain` composition root (see [`docs/daemon-quickstart.md`](docs/daemon-quickstart.md)).
+- **Desktop Client (`client-desktop`, M7):** Electron + React/TypeScript client connecting over `ws://127.0.0.1:<port>/v1?token=...` with contact management (`identity.inviteCode`, `contacts.add`), direct chat (`messages.send`, `messages.history`, delivery state tracking), and file transfer progress UI (`TransferTray`, `files.send`, `files.accept`).
+- **Transport Framing & Stream Close (`F-3a` / `F-3b`):** Added Netty `[4-byte length][payload]` framing (`StreamFraming`, `MAX_FRAME_BYTES = 2 MiB`) across `EnvelopeProtocol`, `RelayProtocol`, and `DiscoveryProtocol`, bumped protocol IDs to `/0.2.0`, closed streams at both initiator and responder ends, and un-ignored / expanded `TransportFramingAndStreamLeakStressTest` (regression checks for up to 2 MiB frames and zero open stream leaks).
+- **Pre-Key Pool Lifecycle & Discovery Anti-Rollback (`F-9`):** Added `PreKeyBundlePool` / `PreKeyBundlePoolCodec` (`PKP` v1) + `PreKeyManager` (K = 20 OPKs, low-water 5 with 10-minute post-bootstrap cooldown, 7-day signed/Kyber rotation with 30-day pruning), `DiscoveryRecord` `0x03` with signed `sequence` and `issuedAt`, migration `V005__prekey_lifecycle.sql` (`discovery_sequence`, `bundle_fetched_at`, `daemon_state`), rollback rejection in `ContactService`, and 10-minute stale-cache refresh in `JsonRpcRouter`.
+- **File-Transfer Performance & Windows Lock Hardening:** Updated `DefaultFileTransferHandler` to write chunks into a `<file>.part` sibling via a persistent `RandomAccessFile` handle (preventing OneDrive/AV per-chunk locking on `.exe`/desktop downloads), replaced per-chunk `missingChunks` scans with `StorageService.countReceivedChunks`, added 32-chunk windowed requests, and enabled SQLite WAL mode (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`, `busy_timeout = 5000`) in `SqliteDatabase`.
+
+---
+
 ## Next milestone
 
-Then **Track A-4** (relay configuration) precedes **M6h** (`DaemonMain`, the composition root + E2E test). Real external/public address discovery remains fully unbuilt and is M7's problem, not resolved by `DialableAddressResolver`'s LAN scope. See `docs/pre-m6h-hardening-plan.md`.
+1. Verify the updated WAL + 32-chunk windowed `.part` transfer live on multi-hundred-MB files on Windows.
+2. Complete remaining Track F format-break window items (**F-5** identity binding, **F-8c** `STORED`/`ACK` relay spool frames, **F-13g** AES-GCM chunk AAD, **DR-7** codec extensions block, and **`docs/adr/0002-pre-release-format-reset.md`**), plus **F-7a–c**, **F-8a/b/d**, **F-10**, and **F-12**.
+3. Move to **M8** (group chat / `core-groups`) once 1:1 hardening is complete. See `docs/pre-m6h-hardening-plan.md`.

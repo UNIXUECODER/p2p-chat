@@ -477,11 +477,16 @@ class SqliteStorageServiceTest {
         assertThat(storageService.getTransferState("t1")).isEqualTo(TransferState.FAILED);
 
         storageService.markChunkReceived("t1", 0);
+        assertThat(storageService.countReceivedChunks("t1")).isEqualTo(1);
+        storageService.markChunkReceived("t1", 0); // idempotent
+        assertThat(storageService.countReceivedChunks("t1")).isEqualTo(1);
         storageService.markChunkReceived("t1", 1);
+        assertThat(storageService.countReceivedChunks("t1")).isEqualTo(2);
         assertThat(storageService.missingChunks("t1", 2)).isEmpty();
 
         storageService.resetChunkState("t1");
         assertThat(storageService.getTransferState("t1")).isEqualTo(TransferState.OFFERED);
+        assertThat(storageService.countReceivedChunks("t1")).isZero();
         assertThat(storageService.missingChunks("t1", 2)).containsExactly(0, 1);
     }
 

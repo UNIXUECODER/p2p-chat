@@ -81,6 +81,9 @@ public final class SqliteDatabase implements AutoCloseable {
             Connection connection = DriverManager.getConnection("jdbc:sqlite:" + dbFile);
             try (Statement statement = connection.createStatement()) {
                 statement.execute("PRAGMA foreign_keys = ON");
+                statement.execute("PRAGMA journal_mode = WAL");
+                statement.execute("PRAGMA synchronous = NORMAL");
+                statement.execute("PRAGMA busy_timeout = 5000");
             }
             migrationRunner.migrate(connection);
             return new SqliteDatabase(connection);

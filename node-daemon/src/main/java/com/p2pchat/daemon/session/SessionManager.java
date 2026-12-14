@@ -58,6 +58,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 
 /**
  * M6e-2: the actual heart of M6 — the long-running, multi-session core that M6a (dispatch), M6b
@@ -857,6 +858,18 @@ public final class SessionManager implements AutoCloseable {
     public void close() {
         inboundExecutor.shutdown();
         eventExecutor.shutdown();
+        try {
+            inboundExecutor.awaitTermination(2, TimeUnit.SECONDS);
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        }
+        if (fileTransferHandler instanceof AutoCloseable closeable) {
+            try {
+                closeable.close();
+            } catch (Exception e) {
+                System.err.println("[session-manager] error closing file transfer handler: " + e);
+            }
+        }
         if (outbound != null) {
             outbound.close();
         }

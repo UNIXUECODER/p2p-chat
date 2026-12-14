@@ -128,6 +128,9 @@ public interface StorageService {
     /** Returns the indices in {@code [0, totalChunks)} NOT yet marked received for this transfer — empty means the transfer is complete. */
     List<Integer> missingChunks(String transferId, int totalChunks);
 
+    /** Returns how many unique chunks in this transfer are currently marked received. */
+    int countReceivedChunks(String transferId);
+
     /**
      * M5d: returns true if a message with this {@code messageId} has already been persisted.
      * Callers receiving an inbound {@code ChatMessagePayload} check this <i>before</i> calling

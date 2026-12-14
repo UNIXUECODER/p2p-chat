@@ -212,6 +212,20 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public int countReceivedChunks(String transferId) {
+        String sql = "SELECT COUNT(*) FROM file_chunk_state WHERE transfer_id = ? AND received = 1";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, transferId);
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() ? resultSet.getInt(1) : 0;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to count received chunks for transfer " + transferId, e);
+        }
+    }
+
+    @Override
     public boolean hasMessage(String messageId) {
         String sql = "SELECT 1 FROM messages WHERE message_id = ? LIMIT 1";
         try (SqliteDatabase.Lease lease = database.lease();

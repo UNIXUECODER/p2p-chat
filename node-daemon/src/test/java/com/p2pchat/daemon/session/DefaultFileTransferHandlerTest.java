@@ -860,6 +860,71 @@ class DefaultFileTransferHandlerTest {
                 .containsExactly(TransferState.FAILED);
     }
 
+    @Test
+    void stagesIncomingChunksInPartFileMovesOnCompletionAndDeletesPartOnHashFailure(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("app.exe", 3500); // 4 chunks
+        Path finalExe = h.receiverDir.resolve("app.exe");
+        Path partFile = h.receiverDir.resolve("app.exe.part");
+
+        h.senderChunkFilter = chunk -> chunk.chunkIndex() < 2;
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, finalExe);
+
+        // Mid-transfer: chunks are written to the .part staging file; the final .exe does not exist yet.
+        assertThat(Files.exists(partFile)).isTrue();
+        assertThat(Files.exists(finalExe)).isFalse();
+        assertThat(h.receiverStorage.missingChunks(transferId, 4)).containsExactly(2, 3);
+
+        // Simulate clean daemon restart while staged: close() releases the .part handle so it can resume cleanly.
+        h.rebuildReceiverHandlerSimulatingRestart();
+        h.senderChunkFilter = chunk -> true;
+        h.reOffer(transferId, sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, finalExe);
+
+        assertThat(Files.exists(partFile)).isFalse();
+        assertThat(Files.readAllBytes(finalExe)).isEqualTo(Files.readAllBytes(sourceFile));
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+
+        // Corrupt hash failure must remove the corrupt .part file and never create finalFile.
+        Path badSource = h.writeRandomFile("bad.exe", 1500);
+        Path badFinal = h.receiverDir.resolve("bad.exe");
+        Path badPart = h.receiverDir.resolve("bad.exe.part");
+        h.nextOfferFileHashOverride = "0".repeat(64);
+        String badId = h.offer(badSource);
+        h.receiverHandler.acceptFileTransfer(badId, badFinal);
+
+        assertThat(h.receiverStorage.getTransferState(badId)).isEqualTo(TransferState.FAILED);
+        assertThat(Files.exists(badPart)).isFalse();
+        assertThat(Files.exists(badFinal)).isFalse();
+    }
+
+    @Test
+    void windowedRequestsTransferFileInBoundedBatchesAndEmitCompletedOnlyAfterFinalBatch(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        h.senderHandler.setChunkWindowSize(3);
+        h.receiverHandler.setChunkWindowSize(3);
+
+        List<Harness.CapturedEvent> senderEvents = new CopyOnWriteArrayList<>();
+        h.senderListener = h.captureInto(senderEvents);
+
+        List<Integer> requestBatchSizes = new CopyOnWriteArrayList<>();
+        h.onSenderChunkRequestObserved = req -> requestBatchSizes.add(req.missingChunkIndices().length);
+
+        Path sourceFile = h.writeRandomFile("windowed.bin", 9500); // 10 chunks: batches of 3, 3, 3, 1
+        Path saveFile = h.receiverDir.resolve("windowed-out.bin");
+
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        assertThat(requestBatchSizes).containsExactly(3, 3, 3, 1);
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(senderEvents).extracting(Harness.CapturedEvent::state)
+                .filteredOn(state -> state == TransferState.COMPLETED)
+                .hasSize(1);
+    }
+
 
     /** Wires two independent DefaultFileTransferHandler instances together via a fake transport. */
     private class Harness {
@@ -929,6 +994,9 @@ class DefaultFileTransferHandlerTest {
         }
 
         void rebuildReceiverHandlerSimulatingRestart() {
+            if (receiverHandler != null) {
+                receiverHandler.close();
+            }
             receiverHandler = new DefaultFileTransferHandler(receiverStorage, receiverListenerDelegate);
             receiverHandler.attach(this::routeFromReceiver, receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + receiverId.value());
             receiverHandler.setDialPolicy(DialPolicy.permitAll());

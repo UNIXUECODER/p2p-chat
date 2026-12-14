@@ -58,6 +58,18 @@
 > failure modes on the original code: overlapping transactions *throw* at runtime, and an `Error`
 > inside a transaction *commits* partial work.
 >
+> **Update (2026-12-13 / 2026-12-14 — A-4a/c/d/e, M7, F-3a/F-3b, F-9 & Transfer Hardening):**
+> `DaemonMain` (`A-4a`, `A-4c`, `A-4d`/`A-4e`), the Electron/React desktop client (`client-desktop`,
+> M7), **F-3a / F-3b** (`/0.2.0` Netty length-prefixed framing up to 2 MiB and controller/stream close
+> on both ends), and **F-9** (`PreKeyBundlePoolCodec`, `PreKeyManager` K=20 OPKs / low-water 5 /
+> 10-min cooldown / 7-day rotation / 30-day retention, `DiscoveryRecord` `0x03` with signed `sequence`
+> + `issuedAt`, `V005` `daemon_state` + `peer_routes` rollback/freshness tracking, 10-min stale
+> bundle refresh) are implemented and verified (`🧪 Tested (local run)` + multi-process Windows
+> `✅ Verified (hardware)`). Follow-up file-transfer hardening adds `<dest>.part` staging with a
+> persistent handle, SQLite WAL mode, `countReceivedChunks`, and 32-chunk windowed requests. The
+> §10.5 format-break window remains **open** until **F-5**, **F-8c**, **F-13g**, **DR-7**, and
+> `ADR-0002` land before any external distribution.
+>
 > **Author:** Audit pass conducted against commit `3a14054` (M6g-4)
 > **Scope:** Everything that should be done *before* M6h (`DaemonMain`), and before M7 (UI).
 >
@@ -1127,7 +1139,9 @@ interleaving variant. After the fix, the existing scenario should yield **20 dis
   counter collisions, and 20/20 decrypted**.
 
 
-### F-3. Transport framing is a library accident; streams are never closed; chunk ceiling is untransportable 🔴 (3a, 3b) / 🟠 (3c) · 🔬 Reproduced (3a, 3b)
+### F-3. Transport framing is a library accident; streams are never closed; chunk ceiling is untransportable 🔴 (3a, 3b) / 🟠 (3c) · 🧪 **F-3a/F-3b/F-3c Implemented & Tested** (`TransportFramingAndStreamLeakStressTest`) · ✅ **Hardware verified (2026-12-14)**
+
+*Status (2026-12-13 / 2026-12-14):* **F-3a & F-3b completed.** Added `StreamFraming` (`MAX_FRAME_BYTES = 2 MiB`, Netty `LengthFieldBasedFrameDecoder` / `LengthFieldPrepender`, `reset` on oversize/exception) across `EnvelopeProtocol`, `RelayProtocol`, and `DiscoveryProtocol`, bumped all three bindings to `/0.2.0`, added `close()` to `EnvelopeController`/`DiscoveryController`, closed envelope streams in `Libp2pNetworkService.sendEnvelope`, and made `DiscoveryClient.close()` idempotent while closing fresh publish controllers cleanly. `TransportFramingAndStreamLeakStressTest` converted from reproducing defects to regression assertions (2 MiB, `1 B..2 MiB` boundary frames, oversize rejection, zero leaked open streams across 100 sends on both ends, and >1 MiB Relay/Discovery framing). Hardware verified in 3-node live runs (including relay restart/reconnect and 35.2 MB transfer). Remaining window note: `ADR-0002` and `DR-7` remain open until F-5 / F-8c / F-13g land.
 
 **F-3a — No length-prefixed framing on any of the three protocols.** 🔬 Reproduced on jvm-libp2p 1.3.4 (pinned) · 📖 Source-confirmed.
 `EnvelopeProtocol` (line 72), `RelayProtocol` (line 79) and `DiscoveryProtocol` (lines 80, 161) all
@@ -1402,7 +1416,9 @@ retried message is shown once. (e) A frame that fails decoding is acknowledged a
 forever. (f) Retrying to an offline recipient across a simulated 7 days adds at most the capped number
 of spooled copies, and a `STORED` ack stops further re-sends.
 
-### F-9. Pre-key lifecycle: one one-time key per bundle, no rotation, stale cache 🔴 Functional · ✍️ Reviewed
+### F-9. Pre-key lifecycle: one one-time key per bundle, no rotation, stale cache 🔴 Functional · 🧪 **Implemented & Tested** (`PreKeyBundlePoolCodecTest`, `PreKeyManagerTest`, `ContactServiceTest`, `JsonRpcRouterTest`) · ✅ **Hardware verified (2026-12-14)**
+
+*Status (2026-12-13 / 2026-12-14):* **Completed.** Added `PreKeyBundlePool` / `PreKeyBundlePoolCodec` (`PKP` v1 + legacy single-bundle fallback in `PreKeyBundleCodec`), `DiscoveryRecord` / `DiscoveryRecordCodec` `0x03` with signed non-negative `sequence` and `issuedAt`, migration `V005__prekey_lifecycle.sql` (`discovery_sequence`, `bundle_fetched_at`, `daemon_state`), `ManagedPreKeyStore`, and `PreKeyManager` (K = 20 OPKs, low-water 5 with 10-min post-bootstrap cooldown, 7-day signed/Kyber rotation, 30-day pruning). Wired `SessionManager` post-`PreKeyMessage` replenishment hook, `ContactService` rollback protection (`VERIFICATION_FAILED` / `RouteVerificationException`), `JsonRpcRouter` 10-min stale-cache refresh with offline fallback and rollback rejection, and `DaemonMain` (`nextDaemonSequence`). Live 3-process run verified `V004 -> V005` upgrade, fresh `C` peer onboarding via `0x03` pool, relay restart republish, and daemon restart persistence (`daemon_state`). Note: `DR-7` trailing extensions block is still deferred to the remaining format-break window closure (`F-5`/`F-8c`/`F-13g`/`ADR-0002`).
 
 **Finding.** `PreKeyBundleFactory.create` (line 28) produces a bundle with **one** one-time
 pre-key and one Kyber key, all stored; the signed pre-key is regenerated on each call and none is
@@ -1693,9 +1709,7 @@ alone make A-4's original *Done when* demonstrable.
 **3.2 — Concurrency.** **Results are in (§15, 2026-10-03):** F-2 is confirmed, implemented, and verified (**2026-10-11**; 20/20 decrypts, 0 duplicate counter collisions across both in-memory and production compositions), moving ahead of F-8 and F-12. F-3b is confirmed on both ends and ships with F-3a in
 3.3 (same handlers) rather than waiting here. **F-12** (executors) follows R-2.
 
-**3.3 — The format-break window.** One coordinated change, one ADR-0002: **F-3a, F-5, F-8c (with the `STORED`
-ack), F-9 (with `sequence`), F-13g**, DR-7's extension block, A-4a's `configVersion`. Close the window when the first build
-leaves the owner's machines.
+**3.3 — The format-break window *(partially landed; window still open)*.** `F-3a` (`0.2.0` + framing, with `F-3b` stream close) and `F-9` (`0x03` discovery pool + `sequence` + `V005`) are implemented and hardware-verified; remaining window items (**F-5**, **F-8c** with `STORED` ack, **F-13g**, **DR-7** extensions block) and **`ADR-0002`** remain open before any external distribution.
 
 **3.4 — Finish Track A.** **A-4b, A-4d, A-4e/f/g**, **F-10a–c**, **F-7a–c** (= A-3d). Run the
 hardware checkpoint in A-4g #8. Apply the Track A closure criteria (§11).
@@ -1800,8 +1814,7 @@ agreed work above.** Promote an item by giving it a Track F number.
   "must be usable and prominent" for v1.
 - **Discovery lookups are unauthenticated.** Anyone holding a peer ID can fetch that peer's
   addresses and bundle (presence and IP disclosure); this belongs in the threat model (C-6).
-- **`missingChunks` is O(totalChunks) per received chunk,** so O(n²) over a transfer (≈ 8,192 chunks
-  at the 2 GiB maximum). Replace with a count/bitmap if profiling shows it matters.
+- **`missingChunks` O(n²) scan resolved (2026-12-14):** Replaced per-chunk `missingChunks` scans in `DefaultFileTransferHandler.onFileChunk` with `StorageService.countReceivedChunks` (`SELECT COUNT(*)`) + 32-chunk windowed requests, `.part` file staging with a kept-open `RandomAccessFile`, and SQLite WAL mode (`PRAGMA journal_mode = WAL`, `synchronous = NORMAL`). *(Live 267.9 MB Windows OneDrive/Defender lock test surfaced the open-per-chunk destination `.exe` contention fixed by `.part` staging, WAL, and windowing.)*
 - **The HLC is in memory.** After a restart it relies on the wall clock; persist the last value if
   clock regression becomes a real problem.
 

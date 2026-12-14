@@ -46,4 +46,19 @@ class SqliteDatabaseTest {
             assertThat(second.connection().isClosed()).isFalse();
         }
     }
+
+    @Test
+    void databaseOpensInWalModeWithForeignKeysEnabled(@TempDir Path tempDir) throws SQLException {
+        try (SqliteDatabase database = SqliteDatabase.openOrCreate(tempDir);
+             var stmt = database.connection().createStatement()) {
+            try (var rs = stmt.executeQuery("PRAGMA journal_mode")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getString(1)).isEqualToIgnoringCase("wal");
+            }
+            try (var rs = stmt.executeQuery("PRAGMA foreign_keys")) {
+                assertThat(rs.next()).isTrue();
+                assertThat(rs.getInt(1)).isEqualTo(1);
+            }
+        }
+    }
 }
