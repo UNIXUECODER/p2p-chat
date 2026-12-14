@@ -93,6 +93,18 @@ public interface FileTransferHandler {
     }
 
     /**
+     * F-13g overload carrying {@code fileHash} so chunk encryption binds {@code (transferId,
+     * fileHash, chunkIndex, chunkSize)} in AES-GCM AAD without re-hashing the source file. Default
+     * delegates to the 7-arg signature so lightweight test stubs continue to work unchanged.
+     */
+    default void registerOutgoingTransfer(String transferId, Path sourceFile, FileKey fileKey, String fileHash,
+                                           int chunkSize, PeerId targetPeerId, String targetDirectMultiaddr,
+                                           String targetRelayMultiaddr) {
+        registerOutgoingTransfer(transferId, sourceFile, fileKey, chunkSize,
+                targetPeerId, targetDirectMultiaddr, targetRelayMultiaddr);
+    }
+
+    /**
      * Called by {@link SessionManager#acceptFileTransfer} once a caller has decided to accept a
      * previously-offered transfer and chosen where to save it. A no-op (not an error) if {@code
      * transferId} isn't a known, pending offer — matches this project's established convention

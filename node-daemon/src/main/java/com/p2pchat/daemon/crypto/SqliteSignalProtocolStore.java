@@ -84,11 +84,12 @@ import java.util.UUID;
  * rolled back with it. Lock order is the (future) crypto lock, then the synchronized-store monitor,
  * then the database lock (R-1).
  */
-public final class SqliteSignalProtocolStore implements ManagedPreKeyStore {
+public final class SqliteSignalProtocolStore implements ManagedPreKeyStore, ProvisionalIdentityStore {
 
     private final SqliteDatabase database;
     private final IdentityKeyPair localIdentityKeyPair;
     private final int localRegistrationId;
+    private final ThreadLocal<Integer> provisionalSaveDepth = ThreadLocal.withInitial(() -> 0);
 
     public SqliteSignalProtocolStore(SqliteDatabase database, IdentityKeyPair localIdentityKeyPair,
                                       int localRegistrationId) {
@@ -110,15 +111,79 @@ public final class SqliteSignalProtocolStore implements ManagedPreKeyStore {
     }
 
     @Override
+    public <T, E extends Exception> T callWithProvisionalNewIdentity(ThrowingAction<T, E> action) throws E {
+        provisionalSaveDepth.set(provisionalSaveDepth.get() + 1);
+        try {
+            return action.get();
+        } finally {
+            int remaining = provisionalSaveDepth.get() - 1;
+            if (remaining <= 0) {
+                provisionalSaveDepth.remove();
+            } else {
+                provisionalSaveDepth.set(remaining);
+            }
+        }
+    }
+
+    @Override
+    public boolean isIdentityProvisional(SignalProtocolAddress address) {
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(
+                     "SELECT provisional FROM signal_identities WHERE address = ?")) {
+            statement.setString(1, addressKey(address));
+            try (ResultSet resultSet = statement.executeQuery()) {
+                return resultSet.next() && resultSet.getInt(1) != 0;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Query failed: provisional identity check", e);
+        }
+    }
+
+    @Override
+    public void markIdentityProvisional(SignalProtocolAddress address) {
+        runUpdate("UPDATE signal_identities SET provisional = 1 WHERE address = ?",
+                statement -> statement.setString(1, addressKey(address)));
+    }
+
+    @Override
+    public void markIdentityVerified(SignalProtocolAddress address) {
+        runUpdate("UPDATE signal_identities SET provisional = 0 WHERE address = ?",
+                statement -> statement.setString(1, addressKey(address)));
+    }
+
+    @Override
+    public boolean deleteIdentityAndSessionIfProvisional(SignalProtocolAddress address) {
+        String key = addressKey(address);
+        return database.inTransaction(() -> {
+            int deleted;
+            try (PreparedStatement statement = database.connection().prepareStatement(
+                    "DELETE FROM signal_identities WHERE address = ? AND provisional = 1")) {
+                statement.setString(1, key);
+                deleted = statement.executeUpdate();
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to delete provisional identity for " + key, e);
+            }
+            if (deleted > 0) {
+                runUpdate("DELETE FROM signal_sessions WHERE address = ?",
+                        statement -> statement.setString(1, key));
+                return true;
+            }
+            return false;
+        });
+    }
+
+    @Override
     public IdentityChange saveIdentity(SignalProtocolAddress address, IdentityKey identityKey) {
         IdentityKey existing = getIdentity(address);
         byte[] newBytes = identityKey.serialize();
 
         if (existing == null) {
-            runUpdate("INSERT INTO signal_identities (address, identity_key) VALUES (?, ?)",
+            int provisional = provisionalSaveDepth.get() > 0 ? 1 : 0;
+            runUpdate("INSERT INTO signal_identities (address, identity_key, provisional) VALUES (?, ?, ?)",
                     statement -> {
                         statement.setString(1, addressKey(address));
                         statement.setBytes(2, newBytes);
+                        statement.setInt(3, provisional);
                     });
             return IdentityChange.NEW_OR_UNCHANGED; // first time seeing this address -- nothing replaced
         }

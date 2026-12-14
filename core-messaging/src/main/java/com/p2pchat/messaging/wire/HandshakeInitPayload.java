@@ -1,5 +1,6 @@
 package com.p2pchat.messaging.wire;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
 
@@ -18,17 +19,24 @@ import java.util.Set;
  * present in the set — this is the whole reason B-2 exists per the audit ("what makes M8
  * additive rather than breaking, and it is far cheaper to add now than to retrofit").
  *
- * @param senderAddress          this node's own dialable multiaddr — same convention as {@code
- *                               ChatMessagePayload.senderAddress}, and for the same reason: this
- *                               is how the receiving side knows where to send its {@link
- *                               HandshakeResponsePayload} back to (see {@code SessionManager}'s
- *                               own reply wiring). Never null or empty.
- * @param supportedCapabilities feature-name strings this build actually supports — see {@code
- *                               SessionManager.SUPPORTED_CAPABILITIES} for the current real list.
- *                               Never null; individual entries never null or blank.
+ * @param senderAddress             this node's own dialable multiaddr — never null or empty.
+ * @param supportedCapabilities     feature-name strings this build actually supports — never null.
+ * @param identityBindingSignature  optional (nullable) 64-byte Ed25519 signature (F-5) binding the
+ *                                  sender's libp2p identity key to its Signal identity key for
+ *                                  this recipient. Mandatory in live sessions (quarantined/rejected
+ *                                  on missing or invalid binding).
  */
-public record HandshakeInitPayload(String senderAddress, Set<String> supportedCapabilities)
-        implements HandshakeWireMessage {
+public record HandshakeInitPayload(
+        String senderAddress,
+        Set<String> supportedCapabilities,
+        byte[] identityBindingSignature
+) implements HandshakeWireMessage {
+
+    public static final int IDENTITY_BINDING_SIGNATURE_BYTES = 64;
+
+    public HandshakeInitPayload(String senderAddress, Set<String> supportedCapabilities) {
+        this(senderAddress, supportedCapabilities, null);
+    }
 
     public HandshakeInitPayload {
         if (senderAddress == null || senderAddress.isEmpty()) {
@@ -41,5 +49,35 @@ public record HandshakeInitPayload(String senderAddress, Set<String> supportedCa
             }
         }
         supportedCapabilities = Set.copyOf(supportedCapabilities); // defensive + immutable, same reasoning as any other collection-typed record component
+        if (identityBindingSignature != null) {
+            if (identityBindingSignature.length != IDENTITY_BINDING_SIGNATURE_BYTES) {
+                throw new IllegalArgumentException("identityBindingSignature must be "
+                        + IDENTITY_BINDING_SIGNATURE_BYTES + " bytes, got " + identityBindingSignature.length);
+            }
+            identityBindingSignature = identityBindingSignature.clone();
+        }
+    }
+
+    @Override
+    public byte[] identityBindingSignature() {
+        return identityBindingSignature != null ? identityBindingSignature.clone() : null;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof HandshakeInitPayload other)) {
+            return false;
+        }
+        return senderAddress.equals(other.senderAddress)
+                && supportedCapabilities.equals(other.supportedCapabilities)
+                && Arrays.equals(identityBindingSignature, other.identityBindingSignature);
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * Objects.hash(senderAddress, supportedCapabilities) + Arrays.hashCode(identityBindingSignature);
     }
 }

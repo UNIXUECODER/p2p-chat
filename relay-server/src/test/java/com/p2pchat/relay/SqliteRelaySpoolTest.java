@@ -32,12 +32,14 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class SqliteRelaySpoolTest {
 
+    private static final List<String> RELAY_MIGRATIONS = List.of("V001__relay_spool.sql", "V002__spool_ack.sql");
+
     private SqliteDatabase database;
     private SqliteRelaySpool spool;
 
     @BeforeEach
     void setUp(@TempDir Path tempDir) {
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         database = SqliteDatabase.openOrCreate(tempDir, "relay-spool.sqlite", relayMigrations);
         spool = new SqliteRelaySpool(database.connection());
     }
@@ -219,7 +221,7 @@ class SqliteRelaySpoolTest {
 
     @Test
     void messageExceedingMaxFrameSizeIsRejectedBeforeTouchingTheDatabase(@TempDir Path isolatedDir) throws Exception {
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         try (SqliteDatabase isolatedDb = SqliteDatabase.openOrCreate(isolatedDir, "isolated.sqlite", relayMigrations);
              SqliteRelaySpool tinySpool = new SqliteRelaySpool(isolatedDb.connection(), SqliteRelaySpool.DEFAULT_TTL,
                      SqliteRelaySpool.DEFAULT_MAX_MESSAGES_PER_PEER, SqliteRelaySpool.DEFAULT_MAX_BYTES_PER_PEER, 10)) {
@@ -233,7 +235,7 @@ class SqliteRelaySpoolTest {
 
     @Test
     void messageCountQuotaRejectsOnceTheLimitIsReached(@TempDir Path isolatedDir) throws Exception {
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         try (SqliteDatabase isolatedDb = SqliteDatabase.openOrCreate(isolatedDir, "isolated.sqlite", relayMigrations);
              SqliteRelaySpool tinySpool = new SqliteRelaySpool(isolatedDb.connection(), SqliteRelaySpool.DEFAULT_TTL,
                      3, SqliteRelaySpool.DEFAULT_MAX_BYTES_PER_PEER, SqliteRelaySpool.DEFAULT_MAX_FRAME_SIZE_BYTES)) {
@@ -255,7 +257,7 @@ class SqliteRelaySpoolTest {
     void messageCountQuotaIsPerTargetNotGlobal(@TempDir Path isolatedDir) throws Exception {
         // A quota-exhausted target must not block a DIFFERENT target from being spooled -- per-
         // peer means per-peer, not a shared global counter across the whole relay.
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         try (SqliteDatabase isolatedDb = SqliteDatabase.openOrCreate(isolatedDir, "isolated.sqlite", relayMigrations);
              SqliteRelaySpool tinySpool = new SqliteRelaySpool(isolatedDb.connection(), SqliteRelaySpool.DEFAULT_TTL,
                      1, SqliteRelaySpool.DEFAULT_MAX_BYTES_PER_PEER, SqliteRelaySpool.DEFAULT_MAX_FRAME_SIZE_BYTES)) {
@@ -271,7 +273,7 @@ class SqliteRelaySpoolTest {
 
     @Test
     void byteQuotaRejectsAMessageThatWouldPushTotalOverTheBudget(@TempDir Path isolatedDir) throws Exception {
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         try (SqliteDatabase isolatedDb = SqliteDatabase.openOrCreate(isolatedDir, "isolated.sqlite", relayMigrations);
              SqliteRelaySpool tinySpool = new SqliteRelaySpool(isolatedDb.connection(), SqliteRelaySpool.DEFAULT_TTL,
                      SqliteRelaySpool.DEFAULT_MAX_MESSAGES_PER_PEER, 10, SqliteRelaySpool.DEFAULT_MAX_FRAME_SIZE_BYTES)) {
@@ -288,7 +290,7 @@ class SqliteRelaySpoolTest {
 
     @Test
     void startPeriodicPurgeActuallyRunsOnSchedule(@TempDir Path isolatedDir) throws Exception {
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
         // A deliberately tiny TTL (not the real 7-day default) so a message enqueued "now" is
         // already expired by the time the first sweep fires -- this test is about proving the
         // scheduling itself works, not re-testing purgeExpired's own cutoff logic (already
@@ -303,6 +305,46 @@ class SqliteRelaySpoolTest {
             awaitEmpty(tinySpool, "bob");
 
             assertThat(tinySpool.fetchForTarget("bob").join()).isEmpty();
+        }
+    }
+
+    @Test
+    void f8cAckOwnershipAndRedeliveryCapOf20AreEnforcedAgainstV002(@TempDir Path isolatedDir) throws Exception {
+        // Prove upgrade from V001 -> V002 works seamlessly on existing spooled rows, too.
+        MigrationRunner v1Only = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        try (SqliteDatabase v1Db = SqliteDatabase.openOrCreate(isolatedDir, "upgrade.sqlite", v1Only)) {
+            v1Db.connection().createStatement().execute(
+                    "INSERT INTO spooled_messages (target_peer_id, sender_peer_id, payload, enqueued_at) " +
+                            "VALUES ('bob', 'alice', X'0102', 1000)");
+        }
+        MigrationRunner v2Runner = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
+        try (SqliteDatabase upgradedDb = SqliteDatabase.openOrCreate(isolatedDir, "upgrade.sqlite", v2Runner);
+             SqliteRelaySpool upgradedSpool = new SqliteRelaySpool(upgradedDb.connection())) {
+            var migrated = upgradedSpool.fetchForTarget("bob").join();
+            assertThat(migrated).hasSize(1);
+            assertThat(migrated.get(0).redeliveryCount()).isZero();
+
+            // Non-target cannot delete bob's spooled row.
+            long id = migrated.get(0).id();
+            assertThat(upgradedSpool.deleteIfTarget(id, "alice").join()).isFalse();
+            assertThat(upgradedSpool.fetchForTarget("bob").join()).hasSize(1);
+
+            // Real target ACKing deletes it cleanly.
+            assertThat(upgradedSpool.deleteIfTarget(id, "bob").join()).isTrue();
+            assertThat(upgradedSpool.fetchForTarget("bob").join()).isEmpty();
+
+            // Verify DEFAULT_MAX_REDELIVERIES = 20 cap stops returning & prunes exhausted rows.
+            var outcome = upgradedSpool.enqueueWithId("bob", "alice", "retry-forever".getBytes(StandardCharsets.UTF_8)).join();
+            assertThat(outcome.result()).isEqualTo(EnqueueResult.ACCEPTED);
+            assertThat(outcome.spoolId()).isPositive();
+            for (int attempt = 1; attempt <= SqliteRelaySpool.DEFAULT_MAX_REDELIVERIES; attempt++) {
+                List<SpooledMessage> eligible = upgradedSpool.fetchEligibleForDelivery("bob").join();
+                assertThat(eligible).hasSize(1);
+                upgradedSpool.recordDeliveryAttempt(eligible.get(0).id()).join();
+            }
+            // Attempt 21 finds 0 eligible and physically prunes the exhausted row.
+            assertThat(upgradedSpool.fetchEligibleForDelivery("bob").join()).isEmpty();
+            assertThat(upgradedSpool.fetchForTarget("bob").join()).isEmpty();
         }
     }
 

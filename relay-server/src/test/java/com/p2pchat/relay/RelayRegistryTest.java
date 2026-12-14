@@ -3,6 +3,7 @@ package com.p2pchat.relay;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.RelayController;
 import com.p2pchat.network.RelayFrame;
+import com.p2pchat.network.RelayFrameType;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
@@ -84,14 +85,25 @@ class RelayRegistryTest {
     }
 
     @Test
-    void reconnectingPeerReceivesEverySpooledMessageInFifoOrderThenTheySAreCleared() {
+    void reconnectingPeerReceivesSpooledMessagesWithIdRedeliversWhenUnackedAndDeletesOnlyAfterAck() {
         PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
         PeerId carol = PeerId.of("12D3KooWCarol12345678901234567890123456789");
         PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
 
+        // Register Alice so DR-10 STORED acknowledgements can reach her controller too.
+        RecordingController aliceController = new RecordingController(new AtomicReference<>());
+        registry.onConnected(alice, aliceController);
+
         // Bob is offline for both of these -- both get spooled, from two different senders.
-        registry.onFrame(alice, new RelayFrame(true, bob.toString(), "msg1".getBytes()));
-        registry.onFrame(carol, new RelayFrame(true, bob.toString(), "msg2".getBytes()));
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), "msg1".getBytes(), 101L));
+        registry.onFrame(carol, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), "msg2".getBytes(), 202L));
+
+        assertThat(aliceController.allSentFrames()).anySatisfy(f -> {
+            assertThat(f.type()).isEqualTo(RelayFrameType.STORED);
+            assertThat(f.peerId()).isEqualTo(bob.toString());
+            assertThat(f.spoolId()).isPositive();
+            assertThat(RelayFrame.trackingIdOfStored(f)).isEqualTo(101L);
+        });
 
         RecordingController bobController = new RecordingController(new AtomicReference<>());
         registry.onConnected(bob, bobController);
@@ -100,10 +112,27 @@ class RelayRegistryTest {
         assertThat(delivered).hasSize(2);
         assertThat(delivered.get(0).peerId()).isEqualTo(alice.toString());
         assertThat(delivered.get(0).payload()).isEqualTo("msg1".getBytes());
+        assertThat(delivered.get(0).spoolId()).isPositive();
         assertThat(delivered.get(1).peerId()).isEqualTo(carol.toString());
         assertThat(delivered.get(1).payload()).isEqualTo("msg2".getBytes());
+        assertThat(delivered.get(1).spoolId()).isPositive();
 
-        // Delivered messages are removed from the spool -- a second reconnect wouldn't re-deliver.
+        // F-8c: without client ACK, rows stay spooled and ARE redelivered on reconnect!
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).hasSize(2);
+        registry.onDisconnected(bob, bobController);
+        RecordingController bobReconnectController = new RecordingController(new AtomicReference<>());
+        registry.onConnected(bob, bobReconnectController);
+        assertThat(bobReconnectController.allSentFrames()).hasSize(2);
+
+        // Forged ACK from wrong peer (Alice trying to delete Bob's spool entry) MUST NOT delete it!
+        registry.onFrame(alice, RelayFrame.ack(delivered.get(0).spoolId()));
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).hasSize(2);
+
+        // Real recipient Bob acknowledges message 1 only: only message 1 disappears; message 2 redelivers.
+        registry.onFrame(bob, RelayFrame.ack(delivered.get(0).spoolId()));
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).hasSize(1);
+
+        registry.onFrame(bob, RelayFrame.ack(delivered.get(1).spoolId()));
         assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).isEmpty();
     }
 
@@ -144,14 +173,17 @@ class RelayRegistryTest {
 
         registry.onConnected(bob, disconnectingController);
 
-        // Only the first message was delivered before disconnect stopped the drain;
-        // remaining messages stay safely in the spool instead of being dropped.
+        // Only the first message was sent before disconnect stopped the drain, and since it wasn't ACKed,
+        // all 3 stay in spool with attempts=(1, 0, 0) -- ACK one and verify remaining 2 redeliver cleanly.
         List<SpooledMessage> remaining = fakeSpool.fetchForTarget(bob.toString()).join();
-        assertThat(remaining).hasSize(2);
-        assertThat(remaining.get(0).payload()).isEqualTo("msg2".getBytes());
-        assertThat(remaining.get(1).payload()).isEqualTo("msg3".getBytes());
+        assertThat(remaining).hasSize(3);
+        assertThat(remaining.get(0).redeliveryCount()).isEqualTo(1);
+        assertThat(remaining.get(1).redeliveryCount()).isZero();
+        assertThat(remaining.get(2).redeliveryCount()).isZero();
 
-        // Upon reconnecting, the remaining messages are delivered
+        registry.onFrame(bob, RelayFrame.ack(remaining.get(0).id()));
+
+        // Upon reconnecting, the remaining 2 unacknowledged messages are delivered
         RecordingController freshBobController = new RecordingController(new AtomicReference<>());
         registry.onConnected(bob, freshBobController);
 
@@ -159,7 +191,46 @@ class RelayRegistryTest {
         assertThat(flushed).hasSize(2);
         assertThat(flushed.get(0).payload()).isEqualTo("msg2".getBytes());
         assertThat(flushed.get(1).payload()).isEqualTo("msg3".getBytes());
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).hasSize(2);
+
+        // Once both are ACKed by Bob, spool empties cleanly.
+        registry.onFrame(bob, RelayFrame.ack(flushed.get(0).spoolId()));
+        registry.onFrame(bob, RelayFrame.ack(flushed.get(1).spoolId()));
         assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).isEmpty();
+    }
+
+    @Test
+    void redeliveryStopsAtCap20AndLiveForwardEmitsStoredAckToRegisteredSender() {
+        PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+
+        // Spooled message delivered 20 times without ACK stops at 21st connect.
+        registry.onFrame(alice, new RelayFrame(true, bob.toString(), "poison".getBytes()));
+        for (int attempt = 1; attempt <= RelaySpool.DEFAULT_MAX_REDELIVERIES; attempt++) {
+            RecordingController bobCtrl = new RecordingController(new AtomicReference<>());
+            registry.onConnected(bob, bobCtrl);
+            assertThat(bobCtrl.allSentFrames()).hasSize(1);
+            registry.onDisconnected(bob, bobCtrl);
+        }
+        RecordingController bobCtrl21 = new RecordingController(new AtomicReference<>());
+        registry.onConnected(bob, bobCtrl21);
+        assertThat(bobCtrl21.allSentFrames()).isEmpty();
+
+        // Live forward delivers with spoolId == 0 and sends STORED(bob, 0, trackingId) to Alice.
+        RecordingController aliceCtrl = new RecordingController(new AtomicReference<>());
+        registry.onConnected(alice, aliceCtrl);
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), "live".getBytes(), 55L));
+
+        assertThat(bobCtrl21.allSentFrames()).anySatisfy(f -> {
+            assertThat(f.type()).isEqualTo(RelayFrameType.DELIVER);
+            assertThat(f.spoolId()).isZero();
+            assertThat(f.payload()).isEqualTo("live".getBytes());
+        });
+        assertThat(aliceCtrl.allSentFrames()).anySatisfy(f -> {
+            assertThat(f.type()).isEqualTo(RelayFrameType.STORED);
+            assertThat(f.spoolId()).isZero();
+            assertThat(RelayFrame.trackingIdOfStored(f)).isEqualTo(55L);
+        });
     }
 
     @Test
@@ -262,12 +333,18 @@ class RelayRegistryTest {
 
         @Override
         public CompletableFuture<EnqueueResult> enqueue(String targetPeerId, String senderPeerId, byte[] payload) {
+            return enqueueWithId(targetPeerId, senderPeerId, payload).thenApply(EnqueueOutcome::result);
+        }
+
+        @Override
+        public CompletableFuture<EnqueueOutcome> enqueueWithId(String targetPeerId, String senderPeerId, byte[] payload) {
             if (forcedResult != EnqueueResult.ACCEPTED) {
-                return CompletableFuture.completedFuture(forcedResult);
+                return CompletableFuture.completedFuture(new EnqueueOutcome(forcedResult, 0L));
             }
+            long id = nextId++;
             byTarget.computeIfAbsent(targetPeerId, key -> new ArrayList<>())
-                    .add(new SpooledMessage(nextId++, senderPeerId, payload, Instant.now()));
-            return CompletableFuture.completedFuture(EnqueueResult.ACCEPTED);
+                    .add(new SpooledMessage(id, senderPeerId, payload, Instant.now(), 0));
+            return CompletableFuture.completedFuture(new EnqueueOutcome(EnqueueResult.ACCEPTED, id));
         }
 
         @Override
@@ -276,9 +353,40 @@ class RelayRegistryTest {
         }
 
         @Override
+        public CompletableFuture<List<SpooledMessage>> fetchEligibleForDelivery(String targetPeerId) {
+            List<SpooledMessage> list = byTarget.get(targetPeerId);
+            if (list == null) {
+                return CompletableFuture.completedFuture(List.of());
+            }
+            list.removeIf(msg -> msg.redeliveryCount() >= DEFAULT_MAX_REDELIVERIES);
+            return CompletableFuture.completedFuture(List.copyOf(list));
+        }
+
+        @Override
+        public CompletableFuture<Void> recordDeliveryAttempt(long id) {
+            byTarget.values().forEach(list -> {
+                for (int i = 0; i < list.size(); i++) {
+                    SpooledMessage m = list.get(i);
+                    if (m.id() == id) {
+                        list.set(i, new SpooledMessage(m.id(), m.senderPeerId(), m.payload(), m.enqueuedAt(),
+                                m.redeliveryCount() + 1));
+                    }
+                }
+            });
+            return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
         public CompletableFuture<Void> delete(long id) {
             byTarget.values().forEach(messages -> messages.removeIf(message -> message.id() == id));
             return CompletableFuture.completedFuture(null);
+        }
+
+        @Override
+        public CompletableFuture<Boolean> deleteIfTarget(long id, String targetPeerId) {
+            List<SpooledMessage> list = byTarget.get(targetPeerId);
+            boolean removed = list != null && list.removeIf(m -> m.id() == id);
+            return CompletableFuture.completedFuture(removed);
         }
 
         @Override

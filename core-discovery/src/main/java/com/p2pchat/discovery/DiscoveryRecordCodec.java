@@ -1,6 +1,8 @@
 package com.p2pchat.discovery;
 
 import com.p2pchat.model.PeerId;
+import com.p2pchat.model.wire.WireExtension;
+import com.p2pchat.model.wire.WireExtensions;
 
 import java.io.ByteArrayInputStream;
 import java.io.ByteArrayOutputStream;
@@ -11,7 +13,9 @@ import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.Signature;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
+import java.util.Set;
 
 /**
  * Wire codec for signed discovery records (M6f). Same hand-rolled, length-prefixed binary
@@ -51,7 +55,7 @@ public final class DiscoveryRecordCodec {
     private DiscoveryRecordCodec() {
     }
 
-    private static final byte FORMAT_MARKER = 0x03;
+    private static final byte FORMAT_MARKER = 0x04;
 
     // Generous ceilings against a malicious or corrupt publisher forcing large allocations
     // while decoding untrusted bytes — same discipline as DiscoveryFrameCodec/PreKeyBundleCodec's
@@ -70,8 +74,16 @@ public final class DiscoveryRecordCodec {
      * {@code PeerNetworkService.start()} and {@code PreKeyBundleFactory} already use.
      */
     public static byte[] encodeSigned(DiscoveryRecord record, byte[] rawPublicKey, byte[] rawPrivateKeySeed) {
+        return encodeSigned(record, rawPublicKey, rawPrivateKeySeed, List.of());
+    }
+
+    /**
+     * Signs and encodes a discovery record with DR-7 extensions placed inside the signed byte region.
+     */
+    public static byte[] encodeSigned(DiscoveryRecord record, byte[] rawPublicKey, byte[] rawPrivateKeySeed,
+                                      List<WireExtension> extensions) {
         try {
-            byte[] canonical = encodeCanonicalUnsigned(record);
+            byte[] canonical = encodeCanonicalUnsigned(record, extensions);
 
             Signature signer = Signature.getInstance("Ed25519");
             signer.initSign(Ed25519RecordKeys.toPrivateKey(rawPrivateKeySeed));
@@ -168,6 +180,11 @@ public final class DiscoveryRecordCodec {
                         "Negative freshness metadata: sequence=" + sequence + ", issuedAt=" + issuedAt);
             }
 
+            // DR-7: trailing extensions sit inside the signed region before publicKey + signature.
+            WireExtensions.readBlock(in, Set.of());
+            int signedEndOffset = wire.length - in.available();
+            byte[] canonicalSignedBytes = Arrays.copyOfRange(wire, 1, signedEndOffset);
+
             byte[] publicKey = readBytes(in, Ed25519RecordKeys.RAW_PUBLIC_KEY_LENGTH);
             if (publicKey.length != Ed25519RecordKeys.RAW_PUBLIC_KEY_LENGTH) {
                 throw new DiscoveryRecordException(DiscoveryRecordException.Reason.MALFORMED,
@@ -178,10 +195,14 @@ public final class DiscoveryRecordCodec {
                 throw new DiscoveryRecordException(DiscoveryRecordException.Reason.MALFORMED,
                         "Signature must be exactly " + Ed25519RecordKeys.SIGNATURE_LENGTH + " bytes");
             }
+            if (in.available() != 0) {
+                throw new DiscoveryRecordException(DiscoveryRecordException.Reason.MALFORMED,
+                        "Unexpected trailing bytes after signature: " + in.available());
+            }
 
             DiscoveryRecord record = new DiscoveryRecord(
                     addresses, preKeyBundle, relayMultiaddr, expiresAt, sequence, issuedAt);
-            return new SignedDiscoveryRecord(record, publicKey, signature);
+            return new SignedDiscoveryRecord(record, publicKey, signature, canonicalSignedBytes);
         } catch (DiscoveryRecordException e) {
             throw e;
         } catch (IOException | RuntimeException e) {
@@ -197,6 +218,10 @@ public final class DiscoveryRecordCodec {
      * against.
      */
     static byte[] encodeCanonicalUnsigned(DiscoveryRecord record) throws IOException {
+        return encodeCanonicalUnsigned(record, List.of());
+    }
+
+    static byte[] encodeCanonicalUnsigned(DiscoveryRecord record, List<WireExtension> extensions) throws IOException {
         ByteArrayOutputStream buffer = new ByteArrayOutputStream();
         DataOutputStream out = new DataOutputStream(buffer);
 
@@ -222,6 +247,7 @@ public final class DiscoveryRecordCodec {
         out.writeLong(record.expiresAt());
         out.writeLong(record.sequence());
         out.writeLong(record.issuedAt());
+        WireExtensions.writeBlock(out, extensions);
         return buffer.toByteArray();
     }
 

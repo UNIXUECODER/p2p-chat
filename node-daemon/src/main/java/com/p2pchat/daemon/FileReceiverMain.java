@@ -227,7 +227,8 @@ public class FileReceiverMain {
         }
 
         EncryptedChunk encrypted = new EncryptedChunk(chunkPayload.chunkIndex(), chunkPayload.nonce(), chunkPayload.ciphertext());
-        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted);
+        byte[] aad = ChunkCipher.aad(chunkPayload.transferId(), transfer.fileHash, chunkPayload.chunkIndex(), transfer.chunkSize);
+        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted, aad);
 
         // Written directly to the correct offset in the real output file, not held in memory —
         // this is what makes the bytes actually resumable, not just "not re-requested". A

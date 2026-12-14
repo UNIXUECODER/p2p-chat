@@ -48,7 +48,7 @@ import java.util.UUID;
  * confused for a bug in the other, and this wrapper is equally reusable over {@code
  * InMemorySignalProtocolStore} if a test ever wants that.
  */
-public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore {
+public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore, ProvisionalIdentityStore {
 
     private final SignalProtocolStore delegate;
     private final Object lock = new Object();
@@ -270,6 +270,50 @@ public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore
     public void deleteAllSessions(String name) {
         synchronized (lock) {
             delegate.deleteAllSessions(name);
+        }
+    }
+
+    @Override
+    public <T, E extends Exception> T callWithProvisionalNewIdentity(ThrowingAction<T, E> action) throws E {
+        // Deliberately does NOT hold `lock` across `action` (R-1 lock order: external crypto work
+        // acquires `lock` only on individual store calls, and ThreadLocal state stays thread-scoped).
+        if (delegate instanceof ProvisionalIdentityStore provisionalStore) {
+            return provisionalStore.callWithProvisionalNewIdentity(action);
+        }
+        return action.get();
+    }
+
+    @Override
+    public boolean isIdentityProvisional(SignalProtocolAddress address) {
+        synchronized (lock) {
+            return delegate instanceof ProvisionalIdentityStore provisionalStore
+                    && provisionalStore.isIdentityProvisional(address);
+        }
+    }
+
+    @Override
+    public void markIdentityProvisional(SignalProtocolAddress address) {
+        synchronized (lock) {
+            if (delegate instanceof ProvisionalIdentityStore provisionalStore) {
+                provisionalStore.markIdentityProvisional(address);
+            }
+        }
+    }
+
+    @Override
+    public void markIdentityVerified(SignalProtocolAddress address) {
+        synchronized (lock) {
+            if (delegate instanceof ProvisionalIdentityStore provisionalStore) {
+                provisionalStore.markIdentityVerified(address);
+            }
+        }
+    }
+
+    @Override
+    public boolean deleteIdentityAndSessionIfProvisional(SignalProtocolAddress address) {
+        synchronized (lock) {
+            return delegate instanceof ProvisionalIdentityStore provisionalStore
+                    && provisionalStore.deleteIdentityAndSessionIfProvisional(address);
         }
     }
 

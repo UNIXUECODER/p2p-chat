@@ -414,6 +414,43 @@ class SqliteSignalProtocolStoreTest {
         }
     }
 
+    @Nested
+    class ProvisionalIdentities {
+
+        @Test
+        void callWithProvisionalNewIdentityMarksSavedRowAndPromotesOnVerify() throws Exception {
+            IdentityKey bobKey = newIdentityKey();
+            store.callWithProvisionalNewIdentity(() -> store.saveIdentity(bob, bobKey));
+            store.storeSession(bob, new SessionRecord());
+
+            assertThat(store.isIdentityProvisional(bob)).isTrue();
+            assertThat(store.getIdentity(bob)).isEqualTo(bobKey);
+
+            // Persists across re-opening the database (restart durability for V006).
+            SqliteSignalProtocolStore reopened = new SqliteSignalProtocolStore(database, IdentityKeyPair.generate(), 1);
+            assertThat(reopened.isIdentityProvisional(bob)).isTrue();
+
+            reopened.markIdentityVerified(bob);
+            assertThat(reopened.isIdentityProvisional(bob)).isFalse();
+            // Deleting provisional must be a no-op once verified.
+            assertThat(reopened.deleteIdentityAndSessionIfProvisional(bob)).isFalse();
+            assertThat(reopened.getIdentity(bob)).isEqualTo(bobKey);
+            assertThat(reopened.containsSession(bob)).isTrue();
+        }
+
+        @Test
+        void deleteIdentityAndSessionIfProvisionalDeletesBothAtomically() {
+            IdentityKey spoofKey = newIdentityKey();
+            store.callWithProvisionalNewIdentity(() -> store.saveIdentity(bob, spoofKey));
+            store.storeSession(bob, new SessionRecord());
+
+            assertThat(store.deleteIdentityAndSessionIfProvisional(bob)).isTrue();
+            assertThat(store.isIdentityProvisional(bob)).isFalse();
+            assertThat(store.getIdentity(bob)).isNull();
+            assertThat(store.containsSession(bob)).isFalse();
+        }
+    }
+
     private static PreKeyRecord newPreKey(int id) {
         return new PreKeyRecord(id, ECKeyPair.generate());
     }

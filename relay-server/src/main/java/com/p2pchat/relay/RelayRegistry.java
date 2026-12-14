@@ -60,7 +60,7 @@ public class RelayRegistry implements RelayEventHandler {
      * worker — see {@link RelaySpool}'s own Javadoc for why that thread must never block on this).
      */
     private void drainSpooledMessages(String targetPeerId, RelayController controller) {
-        spool.fetchForTarget(targetPeerId).thenAccept(messages -> {
+        spool.fetchEligibleForDelivery(targetPeerId).thenAccept(messages -> {
             int deliveredCount = 0;
             for (SpooledMessage message : messages) {
                 if (registered.get(targetPeerId) != controller) {
@@ -68,16 +68,21 @@ public class RelayRegistry implements RelayEventHandler {
                             + " disconnected or changed connection mid-drain — stopping spool flush");
                     break;
                 }
-                controller.send(new RelayFrame(false, message.senderPeerId(), message.payload()));
-                spool.delete(message.id()).exceptionally(ex -> {
-                    System.err.println("[relay] failed to remove delivered spooled message " + message.id() + ": " + ex);
+                controller.send(new RelayFrame(
+                        com.p2pchat.network.RelayFrameType.DELIVER,
+                        message.senderPeerId(),
+                        message.payload(),
+                        message.id()));
+                spool.recordDeliveryAttempt(message.id()).exceptionally(ex -> {
+                    System.err.println("[relay] failed to record delivery attempt for spooled message "
+                            + message.id() + ": " + ex);
                     return null;
                 });
                 deliveredCount++;
             }
             if (deliveredCount > 0) {
                 System.out.println("[relay] delivered " + deliveredCount + " spooled message(s) to " + targetPeerId
-                        + " on reconnect");
+                        + " on reconnect (awaiting client ACK)");
             }
         }).exceptionally(ex -> {
             System.err.println("[relay] failed to drain spooled messages for " + targetPeerId + ": " + ex);
@@ -94,17 +99,33 @@ public class RelayRegistry implements RelayEventHandler {
 
     @Override
     public void onFrame(PeerId sender, RelayFrame frame) {
-        if (!frame.isForwardRequest()) {
-            // A relay server should only ever RECEIVE forward requests — only clients
-            // receive deliveries. Ignore defensively rather than fail loudly on a
-            // message shape that should never reach this side of the protocol.
+        if (frame.type() == com.p2pchat.network.RelayFrameType.ACK) {
+            if (frame.spoolId() <= 0) {
+                return;
+            }
+            spool.deleteIfTarget(frame.spoolId(), sender.toString()).exceptionally(ex -> {
+                System.err.println("[relay] failed to delete acknowledged spool message "
+                        + frame.spoolId() + " for " + sender + ": " + ex);
+                return false;
+            });
+            return;
+        }
+        if (frame.type() != com.p2pchat.network.RelayFrameType.FORWARD) {
             return;
         }
 
+        RelayController senderController = registered.get(sender.toString());
         RelayController target = registered.get(frame.peerId());
         if (target == null) {
-            spool.enqueue(frame.peerId(), sender.toString(), frame.payload())
-                    .thenAccept(result -> logEnqueueResult(frame.peerId(), result))
+            long clientTrackingId = frame.spoolId();
+            spool.enqueueWithId(frame.peerId(), sender.toString(), frame.payload())
+                    .thenAccept(outcome -> {
+                        logEnqueueResult(frame.peerId(), outcome.result());
+                        if (outcome.result() == EnqueueResult.ACCEPTED && senderController != null
+                                && registered.get(sender.toString()) == senderController) {
+                            senderController.send(RelayFrame.stored(frame.peerId(), outcome.spoolId(), clientTrackingId));
+                        }
+                    })
                     .exceptionally(ex -> {
                         System.err.println("[relay] failed to spool message for " + frame.peerId() + ": " + ex);
                         return null;
@@ -112,7 +133,15 @@ public class RelayRegistry implements RelayEventHandler {
             return;
         }
 
-        target.send(new RelayFrame(false, sender.toString(), frame.payload()));
+        target.send(new RelayFrame(
+                com.p2pchat.network.RelayFrameType.DELIVER,
+                sender.toString(),
+                frame.payload(),
+                RelayFrame.LIVE_DELIVERY_SPOOL_ID));
+        if (senderController != null && registered.get(sender.toString()) == senderController) {
+            senderController.send(RelayFrame.stored(
+                    frame.peerId(), RelayFrame.LIVE_DELIVERY_SPOOL_ID, frame.spoolId()));
+        }
         System.out.println("[relay] forwarded " + frame.payload().length + " bytes from " + sender + " to " + frame.peerId());
     }
 

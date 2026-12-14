@@ -39,7 +39,9 @@ public class RelayServerMain {
                 ? identityService.loadIdentity()
                 : identityService.createIdentity("relay");
 
-        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", List.of("V001__relay_spool.sql"));
+        MigrationRunner relayMigrations = new MigrationRunner(
+                "/db/relay-migration/",
+                List.of("V001__relay_spool.sql", "V002__spool_ack.sql"));
         SqliteDatabase spoolDatabase = SqliteDatabase.openOrCreate(baseDir, "relay-spool.sqlite", relayMigrations);
         SqliteRelaySpool spool = new SqliteRelaySpool(spoolDatabase.connection());
         spool.purgeExpired(Instant.now()).thenAccept(purged -> {

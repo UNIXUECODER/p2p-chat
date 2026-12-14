@@ -1,5 +1,9 @@
 plugins {
-    java
+    id("java-library")
+}
+
+dependencies {
+    api(project(":core-model"))
 }
 
 // core-messaging (M5a): zero dependencies, deliberately, same reasoning as core-filetransfer

@@ -1,8 +1,10 @@
 package com.p2pchat.messaging.wire;
 
+import com.p2pchat.model.wire.WireExtension;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 import java.util.Set;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -64,8 +66,8 @@ class HandshakeMessageCodecTest {
     @Test
     void rejectUnknownMarker() {
         ByteBuffer buf = ByteBuffer.allocate(6);
-        buf.put((byte) 2); // valid version, but marker 2 belongs to CHAT_MESSAGE, not this codec
-        buf.put((byte) 1);
+        buf.put((byte) 2); // marker 2 belongs to CHAT_MESSAGE, not this codec
+        buf.put((byte) 2);
         buf.putInt(0);
         assertThatThrownBy(() -> HandshakeMessageCodec.decode(buf.array()))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -76,7 +78,7 @@ class HandshakeMessageCodecTest {
     void rejectOversizedCapabilityCount() {
         ByteBuffer buf = ByteBuffer.allocate(14);
         buf.put((byte) 0); // HANDSHAKE_INIT_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION
+        buf.put((byte) 2); // PROTOCOL_VERSION
         buf.putInt(0); // empty (valid) senderAddress
         buf.putInt(Integer.MAX_VALUE); // absurd capability count
         assertThatThrownBy(() -> HandshakeMessageCodec.decode(buf.array()))
@@ -88,7 +90,7 @@ class HandshakeMessageCodecTest {
     void rejectOversizedCapabilityStringLength() {
         ByteBuffer buf = ByteBuffer.allocate(18);
         buf.put((byte) 0); // HANDSHAKE_INIT_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION
+        buf.put((byte) 2); // PROTOCOL_VERSION
         buf.putInt(0); // empty (valid) senderAddress
         buf.putInt(1); // one capability follows
         buf.putInt(Integer.MAX_VALUE); // that capability's claimed length
@@ -116,5 +118,34 @@ class HandshakeMessageCodecTest {
                 .isInstanceOf(UnsupportedProtocolVersionException.class)
                 .isInstanceOf(IllegalArgumentException.class) // still catchable by existing broad catch sites
                 .hasMessageContaining("99");
+
+        wire[1] = 1; // legacy v1 rejected too
+        assertThatThrownBy(() -> HandshakeMessageCodec.decode(wire))
+                .isInstanceOf(UnsupportedProtocolVersionException.class);
+    }
+
+    @Test
+    void dr7IgnoresUnknownNonCriticalAndRejectsUnknownCriticalExtensions() {
+        HandshakeInitPayload msg = new HandshakeInitPayload(SENDER_ADDRESS, Set.of("file-transfer"));
+        byte[] nonCritWire = HandshakeMessageCodec.encode(msg, List.of(new WireExtension(0x0010, "ext".getBytes())));
+        assertThat(HandshakeMessageCodec.decode(nonCritWire)).isEqualTo(msg);
+
+        byte[] critWire = HandshakeMessageCodec.encode(msg, List.of(new WireExtension(0x8000, new byte[]{1})));
+        assertThatThrownBy(() -> HandshakeMessageCodec.decode(critWire))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported critical wire extension");
+    }
+
+    @Test
+    void identityBindingSignatureRoundTripsOnInitAndResponse() {
+        byte[] sig = new byte[64];
+        sig[0] = 0x11;
+        sig[63] = 0x77;
+
+        HandshakeInitPayload init = new HandshakeInitPayload(SENDER_ADDRESS, Set.of("identity-binding"), sig);
+        assertThat(HandshakeMessageCodec.decode(HandshakeMessageCodec.encode(init))).isEqualTo(init);
+
+        HandshakeResponsePayload resp = new HandshakeResponsePayload(SENDER_ADDRESS, Set.of("identity-binding"), sig);
+        assertThat(HandshakeMessageCodec.decode(HandshakeMessageCodec.encode(resp))).isEqualTo(resp);
     }
 }

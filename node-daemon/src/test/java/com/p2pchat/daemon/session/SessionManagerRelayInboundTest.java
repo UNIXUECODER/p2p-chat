@@ -7,18 +7,34 @@ import com.p2pchat.messaging.HybridLogicalClock;
 import com.p2pchat.messaging.wire.ChatMessageCodec;
 import com.p2pchat.messaging.wire.ChatMessagePayload;
 import com.p2pchat.model.PeerId;
+import com.p2pchat.network.DiscoveryController;
+import com.p2pchat.network.DiscoveryRequestHandler;
+import com.p2pchat.network.OnEnvelopeMessage;
+import com.p2pchat.network.PeerNetworkService;
+import com.p2pchat.network.RelayController;
+import com.p2pchat.network.RelayEventHandler;
 import com.p2pchat.network.RelayFrame;
 import com.p2pchat.network.RelayFrameType;
+import com.p2pchat.network.RelaySession;
 import com.p2pchat.storage.SqliteDatabase;
 import com.p2pchat.storage.SqliteStorageService;
+import com.p2pchat.storage.StorageService;
 
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
+import java.lang.reflect.InvocationTargetException;
+import java.lang.reflect.Proxy;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
+import java.time.Duration;
+import java.util.List;
+import java.util.UUID;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -111,6 +127,135 @@ class SessionManagerRelayInboundTest {
         sessionManager.handleRelayDeliveredFrame(forwardFrame);
 
         assertThat(fakeNetwork.sentTo()).isEmpty();
+    }
+
+    @Test
+    void f8cSpooledDeliverSendsAckOnTerminalOutcomesAndSkipsAckForLiveZeroIdAndTransientFailure(
+            @TempDir Path extraDir) throws Exception {
+        List<RelayFrame> ackFramesSent = new CopyOnWriteArrayList<>();
+        List<RelayFrame> storedHooksObserved = new CopyOnWriteArrayList<>();
+        AtomicBoolean failStorageWrites = new AtomicBoolean(false);
+
+        SqliteDatabase localDb = SqliteDatabase.openOrCreate(extraDir);
+        SqliteStorageService realStorage = new SqliteStorageService(localDb);
+        StorageService flakyStorage = (StorageService) Proxy.newProxyInstance(
+                StorageService.class.getClassLoader(),
+                new Class<?>[]{StorageService.class},
+                (proxy, method, args) -> {
+                    if (failStorageWrites.get() && method.getName().equals("runInTransaction")) {
+                        throw new RuntimeException("simulated transient DB unavailable");
+                    }
+                    try {
+                        return method.invoke(realStorage, args);
+                    } catch (InvocationTargetException e) {
+                        throw e.getCause();
+                    }
+                });
+
+        RecordingRelayNetwork relayNet = new RecordingRelayNetwork(ackFramesSent);
+        SessionManager mgr = new SessionManager(relayNet, flakyStorage, null, new FileTransferHandler() {
+        });
+        mgr.initializeForTesting(ownPeerId, "/ip4/127.0.0.1/tcp/9200/p2p/" + ownPeerId.value(),
+                new HybridLogicalClock(ownPeerId.value()), new FakeSecureSessionServiceForTest());
+        mgr.setStoredAckHook(storedHooksObserved::add);
+
+        RelaySession relaySession = new RelaySession(relayNet, "/ip4/127.0.0.1/tcp/9999/p2p/12D3KooWRelay",
+                null, null, Duration.ofMillis(20), Duration.ofMillis(200),
+                Duration.ofSeconds(60), Duration.ofSeconds(5));
+        relaySession.connect();
+        mgr.setRelaySessionForTesting(relaySession);
+
+        try {
+            String msgId1 = UUID.randomUUID().toString();
+            ChatMessagePayload chat1 = new ChatMessagePayload(
+                    msgId1, senderAddress,
+                    new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()),
+                    "conv-f8c", "text/plain", "persisted".getBytes(StandardCharsets.UTF_8), null);
+            byte[] chat1Wire = EncryptedFrameCodec.encode(new EncryptedFrame(false, ChatMessageCodec.encode(chat1)));
+
+            // 1. Transient DB failure -> NOT stored, NO ACK sent!
+            failStorageWrites.set(true);
+            mgr.submitRelayDeliveredFrameForTesting(
+                    new RelayFrame(RelayFrameType.DELIVER, senderPeerId.value(), chat1Wire, 70L))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(realStorage.hasMessage(msgId1)).isFalse();
+            assertThat(ackFramesSent).isEmpty();
+
+            // 2. DB recovers -> persisted -> ACK(70) sent!
+            failStorageWrites.set(false);
+            mgr.submitRelayDeliveredFrameForTesting(
+                    new RelayFrame(RelayFrameType.DELIVER, senderPeerId.value(), chat1Wire, 70L))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(realStorage.hasMessage(msgId1)).isTrue();
+            assertThat(ackFramesSent).containsExactly(RelayFrame.ack(70L));
+
+            // 3. Duplicate -> ACK(71) still sent terminally.
+            mgr.submitRelayDeliveredFrameForTesting(
+                    new RelayFrame(RelayFrameType.DELIVER, senderPeerId.value(), chat1Wire, 71L))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(ackFramesSent).containsExactly(RelayFrame.ack(70L), RelayFrame.ack(71L));
+
+            // 4. Permanently corrupt wire frame -> ACK(72) sent terminally so poison exits spool.
+            mgr.submitRelayDeliveredFrameForTesting(
+                    new RelayFrame(RelayFrameType.DELIVER, senderPeerId.value(), new byte[]{99, 99, 99}, 72L))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(ackFramesSent).containsExactly(
+                    RelayFrame.ack(70L), RelayFrame.ack(71L), RelayFrame.ack(72L));
+
+            // 5. Live delivery (spoolId == 0) -> persisted cleanly, no ACK emitted.
+            String msgIdLive = UUID.randomUUID().toString();
+            ChatMessagePayload chatLive = new ChatMessagePayload(
+                    msgIdLive, senderAddress,
+                    new HlcTimestamp(System.currentTimeMillis() + 5, 0, senderPeerId.value()),
+                    "conv-f8c", "text/plain", "live".getBytes(StandardCharsets.UTF_8), null);
+            byte[] liveWire = EncryptedFrameCodec.encode(new EncryptedFrame(false, ChatMessageCodec.encode(chatLive)));
+            mgr.submitRelayDeliveredFrameForTesting(
+                    new RelayFrame(RelayFrameType.DELIVER, senderPeerId.value(), liveWire, 0L))
+                    .get(5, TimeUnit.SECONDS);
+            assertThat(realStorage.hasMessage(msgIdLive)).isTrue();
+            assertThat(ackFramesSent).hasSize(3);
+
+            // 6. DR-10 STORED ack delivered through RelaySession reaches SessionManager's storedAckHook.
+            relaySession.eventHandler().onFrame(
+                    PeerId.of("12D3KooWRelay"), RelayFrame.stored(senderPeerId.value(), 99L, 1234L));
+            assertThat(storedHooksObserved).hasSize(1);
+            assertThat(storedHooksObserved.get(0).spoolId()).isEqualTo(99L);
+            assertThat(RelayFrame.trackingIdOfStored(storedHooksObserved.get(0))).isEqualTo(1234L);
+        } finally {
+            mgr.close();
+            localDb.close();
+        }
+    }
+
+    private static final class RecordingRelayNetwork implements PeerNetworkService {
+        private final List<RelayFrame> sentRelayFrames;
+
+        RecordingRelayNetwork(List<RelayFrame> sentRelayFrames) {
+            this.sentRelayFrames = sentRelayFrames;
+        }
+
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage) { }
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage, RelayEventHandler relayEventHandler) { }
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage, RelayEventHandler relayEventHandler, DiscoveryRequestHandler discoveryRequestHandler) { }
+        @Override public void stop() { }
+        @Override public String[] listenAddresses() { return new String[0]; }
+        @Override public long pingPeer(String multiaddr) { return 0; }
+        @Override public void sendEnvelope(String multiaddr, byte[] data) { }
+        @Override public void sendEnvelope(String multiaddr, byte[] data, long timeoutMillis) { }
+        @Override public DiscoveryController connectToDiscovery(String discoveryMultiaddr) { throw new UnsupportedOperationException(); }
+
+        @Override
+        public RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent) {
+            return new RelayController() {
+                @Override
+                public void send(RelayFrame frame) {
+                    sentRelayFrames.add(frame);
+                }
+
+                @Override
+                public void close() { }
+            };
+        }
     }
 
     private void awaitSentCount(int expectedCount) throws Exception {

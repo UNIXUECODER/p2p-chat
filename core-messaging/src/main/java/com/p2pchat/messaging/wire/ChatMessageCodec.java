@@ -2,6 +2,9 @@ package com.p2pchat.messaging.wire;
 
 import com.p2pchat.messaging.HlcTimestamp;
 
+import com.p2pchat.model.wire.WireExtension;
+import com.p2pchat.model.wire.WireExtensions;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
@@ -51,19 +54,25 @@ public final class ChatMessageCodec {
     private static final byte DELIVERY_RECEIPT_MARKER = 3;
     private static final byte READ_RECEIPT_MARKER = 4;
 
-    private static final byte PROTOCOL_VERSION = 1;
+    private static final byte PROTOCOL_VERSION = 2;
 
     private static final byte NO_REPLY = 0;
     private static final byte HAS_REPLY = 1;
+    private static final byte NO_IDENTITY_BINDING = 0;
+    private static final byte HAS_IDENTITY_BINDING = 1;
 
     private ChatMessageCodec() {
     }
 
     public static byte[] encode(ChatWireMessage message) {
+        return encode(message, java.util.List.of());
+    }
+
+    public static byte[] encode(ChatWireMessage message, java.util.List<WireExtension> extensions) {
         return switch (message) {
-            case ChatMessagePayload chat -> encodeChatMessage(chat);
-            case DeliveryReceiptPayload delivery -> encodeDeliveryReceipt(delivery);
-            case ReadReceiptPayload read -> encodeReadReceipt(read);
+            case ChatMessagePayload chat -> encodeChatMessage(chat, extensions);
+            case DeliveryReceiptPayload delivery -> encodeDeliveryReceipt(delivery, extensions);
+            case ReadReceiptPayload read -> encodeReadReceipt(read, extensions);
         };
     }
 
@@ -85,7 +94,7 @@ public final class ChatMessageCodec {
         };
     }
 
-    private static byte[] encodeChatMessage(ChatMessagePayload chat) {
+    private static byte[] encodeChatMessage(ChatMessagePayload chat, java.util.List<WireExtension> extensions) {
         byte[] messageIdBytes = utf8(chat.messageId());
         byte[] senderAddressBytes = utf8(chat.senderAddress());
         byte[] hlcBytes = utf8(chat.hlcTimestamp().toString());
@@ -94,6 +103,8 @@ public final class ChatMessageCodec {
         byte[] content = chat.content();
         boolean hasReply = chat.replyToMessageId() != null;
         byte[] replyToBytes = hasReply ? utf8(chat.replyToMessageId()) : new byte[0];
+        byte[] bindingSig = chat.identityBindingSignature();
+        boolean hasBinding = bindingSig != null;
 
         int size = 1 + 1
                 + 4 + messageIdBytes.length
@@ -103,7 +114,10 @@ public final class ChatMessageCodec {
                 + 4 + contentTypeBytes.length
                 + 4 + content.length
                 + 1
-                + (hasReply ? 4 + replyToBytes.length : 0);
+                + (hasReply ? 4 + replyToBytes.length : 0)
+                + 1
+                + (hasBinding ? ChatMessagePayload.IDENTITY_BINDING_SIGNATURE_BYTES : 0)
+                + WireExtensions.encodedSize(extensions);
 
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(CHAT_MESSAGE_MARKER);
@@ -118,6 +132,11 @@ public final class ChatMessageCodec {
         if (hasReply) {
             putBytes(buf, replyToBytes);
         }
+        buf.put(hasBinding ? HAS_IDENTITY_BINDING : NO_IDENTITY_BINDING);
+        if (hasBinding) {
+            buf.put(bindingSig);
+        }
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
@@ -128,46 +147,75 @@ public final class ChatMessageCodec {
         String conversationId = getString(buf);
         String contentType = getString(buf);
         byte[] content = getBytes(buf);
+        if (!buf.hasRemaining()) {
+            throw new IllegalArgumentException("Truncated chat message: missing reply flag");
+        }
         byte replyFlag = buf.get();
         String replyToMessageId = (replyFlag == HAS_REPLY) ? getString(buf) : null;
-        return new ChatMessagePayload(messageId, senderAddress, hlcTimestamp, conversationId, contentType, content, replyToMessageId);
+        if (!buf.hasRemaining()) {
+            throw new IllegalArgumentException("Truncated chat message: missing identity-binding flag");
+        }
+        byte bindingFlag = buf.get();
+        byte[] bindingSig = null;
+        if (bindingFlag == HAS_IDENTITY_BINDING) {
+            if (buf.remaining() < ChatMessagePayload.IDENTITY_BINDING_SIGNATURE_BYTES) {
+                throw new IllegalArgumentException("Truncated identity-binding signature: remaining=" + buf.remaining());
+            }
+            bindingSig = new byte[ChatMessagePayload.IDENTITY_BINDING_SIGNATURE_BYTES];
+            buf.get(bindingSig);
+        } else if (bindingFlag != NO_IDENTITY_BINDING) {
+            throw new IllegalArgumentException("Invalid identity-binding flag: " + bindingFlag);
+        }
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
+        return new ChatMessagePayload(
+                messageId, senderAddress, hlcTimestamp, conversationId, contentType,
+                content, replyToMessageId, bindingSig);
     }
 
-    private static byte[] encodeDeliveryReceipt(DeliveryReceiptPayload delivery) {
+    private static byte[] encodeDeliveryReceipt(DeliveryReceiptPayload delivery, java.util.List<WireExtension> extensions) {
         byte[] conversationIdBytes = utf8(delivery.conversationId());
         byte[] messageIdBytes = utf8(delivery.messageId());
 
-        int size = 1 + 1 + 4 + conversationIdBytes.length + 4 + messageIdBytes.length;
+        int size = 1 + 1 + 4 + conversationIdBytes.length + 4 + messageIdBytes.length
+                + WireExtensions.encodedSize(extensions);
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(DELIVERY_RECEIPT_MARKER);
         buf.put(PROTOCOL_VERSION);
         putBytes(buf, conversationIdBytes);
         putBytes(buf, messageIdBytes);
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
     private static DeliveryReceiptPayload decodeDeliveryReceipt(ByteBuffer buf) {
         String conversationId = getString(buf);
         String messageId = getString(buf);
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
         return new DeliveryReceiptPayload(conversationId, messageId);
     }
 
-    private static byte[] encodeReadReceipt(ReadReceiptPayload read) {
+    private static byte[] encodeReadReceipt(ReadReceiptPayload read, java.util.List<WireExtension> extensions) {
         byte[] conversationIdBytes = utf8(read.conversationId());
         byte[] hlcBytes = utf8(read.readUpToHlcTimestamp().toString());
 
-        int size = 1 + 1 + 4 + conversationIdBytes.length + 4 + hlcBytes.length;
+        int size = 1 + 1 + 4 + conversationIdBytes.length + 4 + hlcBytes.length
+                + WireExtensions.encodedSize(extensions);
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(READ_RECEIPT_MARKER);
         buf.put(PROTOCOL_VERSION);
         putBytes(buf, conversationIdBytes);
         putBytes(buf, hlcBytes);
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
     private static ReadReceiptPayload decodeReadReceipt(ByteBuffer buf) {
         String conversationId = getString(buf);
         HlcTimestamp readUpToHlcTimestamp = HlcTimestamp.parse(getString(buf));
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
         return new ReadReceiptPayload(conversationId, readUpToHlcTimestamp);
     }
 

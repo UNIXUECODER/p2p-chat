@@ -206,6 +206,35 @@ class RelaySessionTest {
         assertThat(network.connectAttempts()).isEqualTo(1);
     }
 
+    @Test
+    void sendAckAndStoredFramesFlowThroughRelaySession() {
+        List<RelayFrame> downstreamFrames = new CopyOnWriteArrayList<>();
+        RelayEventHandler downstream = new RelayEventHandler() {
+            @Override public void onConnected(PeerId peerId, RelayController controller) { }
+            @Override public void onFrame(PeerId sender, RelayFrame frame) { downstreamFrames.add(frame); }
+            @Override public void onDisconnected(PeerId peerId, RelayController controller) { }
+        };
+        List<RelayFrame> storedAcks = new CopyOnWriteArrayList<>();
+        session = new RelaySession(network, "/ip4/127.0.0.1/tcp/9999/p2p/relay", downstream, null,
+                Duration.ofMillis(20), Duration.ofMillis(200), Duration.ofMillis(150), Duration.ofMillis(60));
+        session.setStoredAckHandler(storedAcks::add);
+        session.connect();
+
+        assertThat(session.send("bob", "hello".getBytes(), 123L)).isTrue();
+        assertThat(session.sendAck(55L)).isTrue();
+        assertThat(session.sendAck(0L)).isFalse(); // live delivery needs no ACK
+
+        List<RelayFrame> sent = network.currentController().sentFrames();
+        assertThat(sent).anyMatch(f -> f.type() == RelayFrameType.FORWARD && f.spoolId() == 123L);
+        assertThat(sent).anyMatch(f -> f.type() == RelayFrameType.ACK && f.spoolId() == 55L);
+
+        network.deliverFrame(RelayFrame.stored("bob", 99L, 123L));
+        assertThat(storedAcks).hasSize(1);
+        assertThat(storedAcks.get(0).spoolId()).isEqualTo(99L);
+        assertThat(RelayFrame.trackingIdOfStored(storedAcks.get(0))).isEqualTo(123L);
+        assertThat(downstreamFrames).isEmpty(); // STORED handled cleanly before downstream
+    }
+
     private RelaySession newSession() {
         return new RelaySession(network, "/ip4/127.0.0.1/tcp/9999/p2p/relay", null, null,
                 Duration.ofMillis(20), Duration.ofMillis(200), Duration.ofMillis(150), Duration.ofMillis(60));

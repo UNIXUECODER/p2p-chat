@@ -33,7 +33,7 @@ class MigrationRunnerTest {
             try (Statement statement = database.connection().createStatement();
                  ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                 resultSet.next();
-                assertThat(resultSet.getInt("v")).isEqualTo(5);
+                assertThat(resultSet.getInt("v")).isEqualTo(6);
             }
         }
     }
@@ -97,7 +97,8 @@ class MigrationRunnerTest {
         // statement list under the new splitter than they did under the old naive split -- i.e. the
         // change cannot alter what any shipped migration does.
         for (String script : List.of("V001__init.sql", "V002__signal_store.sql",
-                "V003__kyber_base_key_replay.sql", "V004__peer_routes.sql", "V005__prekey_lifecycle.sql")) {
+                "V003__kyber_base_key_replay.sql", "V004__peer_routes.sql",
+                "V005__prekey_lifecycle.sql", "V006__identity_binding.sql")) {
             String sql = new String(MigrationRunner.class.getResourceAsStream("/db/migration/" + script).readAllBytes(),
                     java.nio.charset.StandardCharsets.UTF_8);
             List<String> legacy = java.util.Arrays.stream(sql.split(";")).map(String::trim).filter(x -> !x.isEmpty()).toList();
@@ -108,7 +109,7 @@ class MigrationRunnerTest {
             try (Statement statement = connection.createStatement();
                  ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                 resultSet.next();
-                assertThat(resultSet.getInt("v")).isEqualTo(5);
+                assertThat(resultSet.getInt("v")).isEqualTo(6);
             }
         }
     }
@@ -126,7 +127,7 @@ class MigrationRunnerTest {
                 try (Statement statement = coreStorageDb.connection().createStatement();
                      ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                     resultSet.next();
-                    assertThat(resultSet.getInt("v")).isEqualTo(5);
+                    assertThat(resultSet.getInt("v")).isEqualTo(6);
                 }
                 try (Statement statement = relayConnection.createStatement();
                      ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {

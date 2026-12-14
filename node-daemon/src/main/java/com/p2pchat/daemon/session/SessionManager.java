@@ -4,9 +4,11 @@ import com.p2pchat.crypto.EncryptedFrame;
 import com.p2pchat.crypto.EncryptedFrameCodec;
 import com.p2pchat.crypto.LibsignalSecureSessionService;
 import com.p2pchat.crypto.SecureSessionService;
+import com.p2pchat.daemon.crypto.ProvisionalIdentityStore;
 import com.p2pchat.daemon.dispatch.ApplicationMessageRouter;
 import com.p2pchat.daemon.dispatch.DispatchedMessage;
 import com.p2pchat.daemon.send.OutboundMessageService;
+import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.filetransfer.FileChunker;
 import com.p2pchat.filetransfer.FileKey;
 import com.p2pchat.filetransfer.wire.FileChunkPayload;
@@ -43,6 +45,7 @@ import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.Message;
 
+import org.signal.libsignal.protocol.IdentityKey;
 import org.signal.libsignal.protocol.SignalProtocolAddress;
 import org.signal.libsignal.protocol.state.PreKeyBundle;
 import org.signal.libsignal.protocol.state.SignalProtocolStore;
@@ -50,7 +53,12 @@ import org.signal.libsignal.protocol.state.SignalProtocolStore;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.sql.SQLException;
 import java.time.Duration;
+import java.util.ArrayDeque;
+import java.util.Deque;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -58,7 +66,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
 
 /**
  * M6e-2: the actual heart of M6 — the long-running, multi-session core that M6a (dispatch), M6b
@@ -177,7 +187,10 @@ public final class SessionManager implements AutoCloseable {
     // are real features yet. A future milestone adding one of those adds one string here, not a
     // wire-format change (see HandshakeInitPayload's own Javadoc on why the wire shape is an
     // open-ended Set<String>, not a closed enum).
-    private static final Set<String> SUPPORTED_CAPABILITIES = Set.of("file-transfer");
+    static final Duration DEFAULT_QUARANTINE_TTL = Duration.ofSeconds(60);
+    static final int DEFAULT_MAX_QUARANTINED_MESSAGES_PER_PEER = 32;
+
+    private static final Set<String> SUPPORTED_CAPABILITIES = Set.of("file-transfer", "identity-binding");
 
     private final PeerNetworkService network;
     private final StorageService storage;
@@ -186,6 +199,20 @@ public final class SessionManager implements AutoCloseable {
     private final DaemonEventListener listener;
     private final ExecutorService inboundExecutor;
     private final ExecutorService eventExecutor;
+    private final ScheduledExecutorService quarantineScheduler;
+
+    // R-1: per-peer crypto lock ordering: peerCryptoLock -> SynchronizedSignalProtocolStore -> DB.
+    private final ConcurrentHashMap<String, Object> peerCryptoLocks = new ConcurrentHashMap<>();
+
+    // DR-4: peers from whom we have verified at least one inbound message/reply; until observed,
+    // every outbound ChatMessagePayload carries this node's F-5 identity-binding signature.
+    private final Set<String> peersWithVerifiedInboundReply = ConcurrentHashMap.newKeySet();
+
+    // F-5 / DR-4: memory-only per-peer quarantine queue for messages received while the sender's
+    // Signal identity is still provisional (accessed exclusively on single-threaded inboundExecutor).
+    private final Map<String, PeerQuarantine> inboundQuarantines = new HashMap<>();
+    private volatile Duration quarantineTtl = DEFAULT_QUARANTINE_TTL;
+    private volatile int maxQuarantinedMessagesPerPeer = DEFAULT_MAX_QUARANTINED_MESSAGES_PER_PEER;
 
     // What each peer has told us it supports, keyed by PeerId.value(). Populated from either
     // direction of the B-2 handshake -- receiving an INIT records it (before replying), receiving
@@ -200,6 +227,7 @@ public final class SessionManager implements AutoCloseable {
     // this node's own HLC node id) isn't known until network.start() has actually returned.
     private volatile PeerId ownPeerId;
     private volatile String ownAddress;
+    private volatile byte[] identityKeySeed;
     private volatile HybridLogicalClock clock;
     private volatile SecureSessionService sessions;
     // F-4: decides whether a received delivery/read receipt is believable before storage is touched.
@@ -218,6 +246,9 @@ public final class SessionManager implements AutoCloseable {
     private volatile RelaySession relaySession;
     // F-9: notified after decrypting a PreKeyMessage so PreKeyManager can top up OPKs asynchronously.
     private volatile Runnable preKeyConsumedHook;
+    // F-8c / DR-10: receives relay STORED frames (future F-8b outbox hook).
+    private volatile Consumer<RelayFrame> storedAckHook;
+    private volatile boolean closing = false;
 
     public SessionManager(PeerNetworkService network, StorageService storage, SignalProtocolStore signalStore,
                            FileTransferHandler fileTransferHandler) {
@@ -233,6 +264,7 @@ public final class SessionManager implements AutoCloseable {
         this.listener = listener;
         this.inboundExecutor = Executors.newSingleThreadExecutor();
         this.eventExecutor = Executors.newSingleThreadExecutor();
+        this.quarantineScheduler = Executors.newSingleThreadScheduledExecutor();
     }
 
     public void setPreKeyConsumedHook(Runnable preKeyConsumedHook) {
@@ -282,6 +314,7 @@ public final class SessionManager implements AutoCloseable {
     public void start(int listenPort, byte[] identityKeySeed, String relayMultiaddr) {
         network.start(listenPort, identityKeySeed, this::handleInboundEnvelope);
 
+        this.identityKeySeed = identityKeySeed != null ? identityKeySeed.clone() : null;
         this.ownAddress = DialableAddressResolver.resolve(network.listenAddresses());
         String ownPeerIdValue = extractPeerId(ownAddress);
         this.ownPeerId = PeerId.of(ownPeerIdValue);
@@ -315,6 +348,12 @@ public final class SessionManager implements AutoCloseable {
             };
             this.relaySession = new RelaySession(network, relayMultiaddr, relayDownstreamHandler,
                     () -> emit(listener::onNetworkStatusChanged));
+            this.relaySession.setStoredAckHandler(frame -> {
+                Consumer<RelayFrame> hook = storedAckHook;
+                if (hook != null) {
+                    hook.accept(frame);
+                }
+            });
             // A-4c: first dial happens off this thread, so a dead relay cannot hang startup.
             this.relaySession.connectAsync();
             this.connectionStrategy = new ConnectionStrategy(network, 5_000, relaySession);
@@ -373,27 +412,32 @@ public final class SessionManager implements AutoCloseable {
         SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
         String messageId = UUID.randomUUID().toString();
         try {
-            if (bundleIfNoSessionYet != null && !signalStore.containsSession(remote)) {
-                sessions.establishSession(remote, bundleIfNoSessionYet);
-                // A session that didn't exist a moment ago now does -- see DaemonEventListener's
-                // own Javadoc for why this fires bare, with no payload, rather than trying to
-                // build the full network.status shape here.
-                emit(listener::onNetworkStatusChanged);
-                // pre-m6h-hardening-plan.md finding B-2: "at session start" means here, the one
-                // and only place a fresh session gets established on the initiating side (the
-                // responding side's equivalent moment is transparent, inside
-                // SecureSessionService.decrypt() -- see handleHandshakeMessage's own comment on
-                // why replying to a received INIT is that side's version of this). Best-effort,
-                // deliberately: a HELLO failure must not turn a working chat send into a failed
-                // one, so failures are logged, not propagated.
-                sendHandshakeHello(remote, targetPeerId.value(), directMultiaddr, relayMultiaddr,
-                        new HandshakeInitPayload(ownAddress, SUPPORTED_CAPABILITIES));
-            }
+            EncryptedFrame encryptedInit = null;
             HlcTimestamp timestamp = clock.now();
             byte[] content = text.getBytes(StandardCharsets.UTF_8);
-            ChatMessagePayload payload = new ChatMessagePayload(
-                    messageId, ownAddress, timestamp, conversationId, "text/plain", content, null);
-            EncryptedFrame frame = sessions.encrypt(remote, ChatMessageCodec.encode(payload));
+            EncryptedFrame frame;
+            synchronized (cryptoLockFor(targetPeerId.value())) {
+                if (bundleIfNoSessionYet != null && !signalStore.containsSession(remote)) {
+                    sessions.establishSession(remote, bundleIfNoSessionYet);
+                    // A session that didn't exist a moment ago now does -- see DaemonEventListener's
+                    // own Javadoc for why this fires bare, with no payload, rather than trying to
+                    // build the full network.status shape here.
+                    emit(listener::onNetworkStatusChanged);
+                    HandshakeInitPayload initPayload = new HandshakeInitPayload(
+                            ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(targetPeerId));
+                    encryptedInit = sessions.encrypt(remote, HandshakeMessageCodec.encode(initPayload));
+                }
+                byte[] chatBindingSig = !peersWithVerifiedInboundReply.contains(targetPeerId.value())
+                        ? signBindingFor(targetPeerId)
+                        : null;
+                ChatMessagePayload payload = new ChatMessagePayload(
+                        messageId, ownAddress, timestamp, conversationId, "text/plain",
+                        content, null, chatBindingSig);
+                frame = sessions.encrypt(remote, ChatMessageCodec.encode(payload));
+            }
+            if (encryptedInit != null) {
+                sendEncryptedHandshakeFrame(targetPeerId.value(), directMultiaddr, relayMultiaddr, encryptedInit);
+            }
             byte[] wire = EncryptedFrameCodec.encode(frame);
 
             storage.runInTransaction(() -> {
@@ -436,18 +480,26 @@ public final class SessionManager implements AutoCloseable {
     private void sendHandshakeHello(SignalProtocolAddress remote, String targetPeerIdValue, String directMultiaddr,
                                      String relayMultiaddr, HandshakeWireMessage payload) {
         try {
-            EncryptedFrame frame = sessions.encrypt(remote, HandshakeMessageCodec.encode(payload));
-            outbound.send(directMultiaddr, relayMultiaddr, targetPeerIdValue, EncryptedFrameCodec.encode(frame))
-                    .whenComplete((status, error) -> {
-                        if (error != null) {
-                            System.err.println("[session-manager] failed to send handshake hello to " + targetPeerIdValue + ": " + error);
-                        } else if (status == ConnectivityStatus.UNREACHABLE) {
-                            System.out.println("[session-manager] handshake hello to " + targetPeerIdValue + " could not be delivered (peer unreachable)");
-                        }
-                    });
+            EncryptedFrame frame;
+            synchronized (cryptoLockFor(targetPeerIdValue)) {
+                frame = sessions.encrypt(remote, HandshakeMessageCodec.encode(payload));
+            }
+            sendEncryptedHandshakeFrame(targetPeerIdValue, directMultiaddr, relayMultiaddr, frame);
         } catch (Exception e) {
             System.err.println("[session-manager] failed to encrypt/send handshake hello to " + targetPeerIdValue + ": " + e);
         }
+    }
+
+    private void sendEncryptedHandshakeFrame(String targetPeerIdValue, String directMultiaddr,
+                                             String relayMultiaddr, EncryptedFrame frame) {
+        outbound.send(directMultiaddr, relayMultiaddr, targetPeerIdValue, EncryptedFrameCodec.encode(frame))
+                .whenComplete((status, error) -> {
+                    if (error != null) {
+                        System.err.println("[session-manager] failed to send handshake hello to " + targetPeerIdValue + ": " + error);
+                    } else if (status == ConnectivityStatus.UNREACHABLE) {
+                        System.out.println("[session-manager] handshake hello to " + targetPeerIdValue + " could not be delivered (peer unreachable)");
+                    }
+                });
     }
 
     /**
@@ -498,13 +550,16 @@ public final class SessionManager implements AutoCloseable {
             String transferId = UUID.randomUUID().toString();
 
             fileTransferHandler.registerOutgoingTransfer(
-                    transferId, filePath, fileKey, chunkSize, targetPeerId, directMultiaddr, relayMultiaddr);
+                    transferId, filePath, fileKey, fileHash, chunkSize, targetPeerId, directMultiaddr, relayMultiaddr);
 
             FileOfferPayload offer = new FileOfferPayload(transferId, ownAddress, filePath.getFileName().toString(),
                     fileSize, fileHash, chunkSize, totalChunks, fileKey.bytes());
 
             SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
-            EncryptedFrame frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(offer));
+            EncryptedFrame frame;
+            synchronized (cryptoLockFor(targetPeerId.value())) {
+                frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(offer));
+            }
             byte[] wire = EncryptedFrameCodec.encode(frame);
 
             return outbound.send(directMultiaddr, relayMultiaddr, targetPeerId.value(), wire)
@@ -533,43 +588,156 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private void handleInboundEnvelope(PeerId sender, byte[] wireData) {
-        inboundExecutor.submit(() -> {
-            try {
-                EncryptedFrame frame = EncryptedFrameCodec.decode(wireData);
-                SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
-                // Read-only, so safe to check before the decrypt it's reasoning about -- PQXDH
-                // session establishment for a peer's first PreKey message happens transparently
-                // INSIDE decrypt() (see class Javadoc), invisible to this caller unless it
-                // compares before/after itself. This is that comparison.
-                //
-                // signalStore is only ever null in a test double that deliberately bypasses real Signal
-                // session tracking (see SessionManagerRelayInboundTest / SessionManagerReceivePipelineTest);
-                // every real entry point (SessionManagerListenerMain, SessionManagerSenderMain, the eventual
-                // DaemonMain) always constructs a real SqliteSignalProtocolStore. Null-safe here purely so
-                // those tests don't need a full SignalProtocolStore fake to exercise this seam.
-                boolean hadSessionBefore = signalStore != null && signalStore.containsSession(remote);
-                byte[] plaintext = sessions.decrypt(remote, frame);
-                if (signalStore != null && !hadSessionBefore) {
-                    emit(listener::onNetworkStatusChanged);
+        handleInboundEnvelope(sender, wireData, RelayFrame.LIVE_DELIVERY_SPOOL_ID);
+    }
+
+    private void handleInboundEnvelope(PeerId sender, byte[] wireData, long spoolId) {
+        if (closing) {
+            return;
+        }
+        inboundExecutor.submit(() -> processInboundEnvelope(sender, wireData, spoolId));
+    }
+
+    CompletableFuture<Void> submitInboundEnvelopeForTesting(PeerId sender, byte[] wireData) {
+        return CompletableFuture.runAsync(
+                () -> processInboundEnvelope(sender, wireData, RelayFrame.LIVE_DELIVERY_SPOOL_ID),
+                inboundExecutor);
+    }
+
+    CompletableFuture<Void> submitRelayDeliveredFrameForTesting(RelayFrame frame) {
+        if (frame.type() != RelayFrameType.DELIVER) {
+            return CompletableFuture.completedFuture(null);
+        }
+        return CompletableFuture.runAsync(
+                () -> processInboundEnvelope(PeerId.of(frame.peerId()), frame.payload(), frame.spoolId()),
+                inboundExecutor);
+    }
+
+    private void processInboundEnvelope(PeerId sender, byte[] wireData, long spoolId) {
+        if (closing || Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        final DispatchedMessage dispatched;
+        final ProvisionalIdentityStore provisionalStore =
+                signalStore instanceof ProvisionalIdentityStore store ? store : null;
+        final SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
+        final boolean hadSessionBefore;
+        final boolean provisionalAfterDecrypt;
+        final byte[] remoteSignalIdentityKey;
+
+        // Phase 1: framing decode, Signal decrypt, and application dispatch.
+        try {
+            EncryptedFrame frame = EncryptedFrameCodec.decode(wireData);
+
+            byte[] plaintext;
+            synchronized (cryptoLockFor(sender.value())) {
+                hadSessionBefore = signalStore != null && signalStore.containsSession(remote);
+                if (provisionalStore != null) {
+                    plaintext = provisionalStore.callWithProvisionalNewIdentity(
+                            () -> sessions.decrypt(remote, frame));
+                    provisionalAfterDecrypt = provisionalStore.isIdentityProvisional(remote);
+                } else {
+                    plaintext = sessions.decrypt(remote, frame);
+                    provisionalAfterDecrypt = false;
                 }
-                if (frame.isPreKeyMessage()) {
-                    Runnable hook = preKeyConsumedHook;
-                    if (hook != null) {
-                        try {
-                            hook.run();
-                        } catch (Exception hookError) {
-                            System.err.println("[session-manager] pre-key consumed hook failed: " + hookError);
-                        }
+                IdentityKey pinned = signalStore != null ? signalStore.getIdentity(remote) : null;
+                remoteSignalIdentityKey = pinned != null ? pinned.serialize() : null;
+            }
+
+            if (frame.isPreKeyMessage()) {
+                Runnable hook = preKeyConsumedHook;
+                if (hook != null) {
+                    try {
+                        hook.run();
+                    } catch (Exception hookError) {
+                        System.err.println("[session-manager] pre-key consumed hook failed: " + hookError);
                     }
                 }
-                handleDecryptedPlaintext(sender, plaintext);
-            } catch (Exception e) {
-                // One peer's malformed/corrupted frame must not take the daemon down, and must
-                // not stop other peers' messages already queued on inboundExecutor from being
-                // served.
-                System.err.println("[session-manager] failed to process inbound envelope from " + sender + ": " + e);
             }
-        });
+
+            dispatched = ApplicationMessageRouter.dispatch(plaintext);
+        } catch (Exception e) {
+            System.err.println("[session-manager] failed to process inbound envelope from " + sender + ": " + e);
+            if (!closing && !hasSqlCause(e)) {
+                // F-8c: definitively malformed/corrupt/duplicate crypto or wire bytes never recover
+                // on retry, so acknowledge spooled copy terminally. Transient SQL/shutdown errors do not ACK.
+                ackIfSpooled(spoolId);
+            }
+            return;
+        }
+
+        // Phase 2: F-5 identity verification/quarantine and durable persistence.
+        try {
+            if (signalStore == null) {
+                handleDispatchedMessage(sender, dispatched);
+                ackIfSpooled(spoolId);
+                return;
+            }
+
+            expireQuarantinesOnInboundThread();
+
+            byte[] bindingSignature = extractIdentityBindingSignature(dispatched);
+            if (!provisionalAfterDecrypt) {
+                if (bindingSignature != null && remoteSignalIdentityKey != null
+                        && !Ed25519RecordKeys.verifyIdentityBinding(
+                                sender.value(), ownPeerId.value(), remoteSignalIdentityKey, bindingSignature)) {
+                    System.err.println("[session-manager] REJECTED invalid F-5 identity-binding signature from " + sender);
+                    ackIfSpooled(spoolId);
+                    return;
+                }
+                peersWithVerifiedInboundReply.add(sender.value());
+                if (!hadSessionBefore) {
+                    emit(listener::onNetworkStatusChanged);
+                }
+                handleDispatchedMessage(sender, dispatched);
+                ackIfSpooled(spoolId);
+                return;
+            }
+
+            // F-5 / DR-4: sender identity is still provisional (inbound TOFU prior to verified Ed25519 binding).
+            if (bindingSignature != null) {
+                boolean valid = remoteSignalIdentityKey != null
+                        && Ed25519RecordKeys.verifyIdentityBinding(
+                                sender.value(), ownPeerId.value(), remoteSignalIdentityKey, bindingSignature);
+                if (valid) {
+                    synchronized (cryptoLockFor(sender.value())) {
+                        provisionalStore.markIdentityVerified(remote);
+                    }
+                    peersWithVerifiedInboundReply.add(sender.value());
+                    emit(listener::onNetworkStatusChanged);
+                    PeerQuarantine released = inboundQuarantines.remove(sender.value());
+                    if (released != null) {
+                        for (QuarantinedEnvelope queued : released.messages) {
+                            handleDispatchedMessage(sender, queued.message);
+                            ackIfSpooled(queued.spoolId);
+                        }
+                    }
+                    handleDispatchedMessage(sender, dispatched);
+                } else {
+                    rejectProvisionalPeer(sender, remote, provisionalStore,
+                            "forged or mismatched F-5 identity-binding signature");
+                }
+                ackIfSpooled(spoolId);
+                return;
+            }
+
+            // No binding attached to this message yet while sender is still provisional.
+            if (dispatched instanceof DispatchedMessage.Handshake) {
+                rejectProvisionalPeer(sender, remote, provisionalStore,
+                        "missing mandatory F-5 identity-binding signature on handshake");
+                ackIfSpooled(spoolId);
+                return;
+            }
+
+            quarantineMessageOnInboundThread(sender, dispatched, spoolId);
+        } catch (Exception e) {
+            System.err.println("[session-manager] failed while handling decoded message from " + sender + ": " + e);
+            if (!closing && !hasSqlCause(e) && hasCause(e, GeneralSecurityException.class)) {
+                // E.g. AEADBadTagException on tampered file chunk — permanently undecryptable.
+                ackIfSpooled(spoolId);
+            }
+            // Otherwise (e.g. transient SQL/storage error): do NOT ACK so relay preserves message.
+        }
     }
 
     /**
@@ -581,7 +749,10 @@ public final class SessionManager implements AutoCloseable {
      * crypto) already established.
      */
     void handleDecryptedPlaintext(PeerId sender, byte[] plaintext) {
-        DispatchedMessage dispatched = ApplicationMessageRouter.dispatch(plaintext);
+        handleDispatchedMessage(sender, ApplicationMessageRouter.dispatch(plaintext));
+    }
+
+    private void handleDispatchedMessage(PeerId sender, DispatchedMessage dispatched) {
         switch (dispatched) {
             case DispatchedMessage.Chat chat -> handleChatMessage(sender, chat.message());
             case DispatchedMessage.FileTransfer file -> handleFileTransferMessage(sender, file.message());
@@ -620,7 +791,7 @@ public final class SessionManager implements AutoCloseable {
         if (frame.type() != RelayFrameType.DELIVER) {
             return;
         }
-        handleInboundEnvelope(PeerId.of(frame.peerId()), frame.payload());
+        handleInboundEnvelope(PeerId.of(frame.peerId()), frame.payload(), frame.spoolId());
     }
 
     /**
@@ -641,7 +812,7 @@ public final class SessionManager implements AutoCloseable {
                 // F-6: init.senderAddress() is the peer's own claim about where to reach it.
                 sendHandshakeHello(remote, sender.value(),
                         dialPolicy.filter(sender, init.senderAddress(), "handshake reply"), null,
-                        new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES));
+                        new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(sender)));
             }
             case HandshakeResponsePayload response -> {
                 peerCapabilities.put(sender.value(), response.supportedCapabilities());
@@ -725,7 +896,10 @@ public final class SessionManager implements AutoCloseable {
         // a peer's behalf.
         try {
             byte[] receiptWire = ChatMessageCodec.encode(new DeliveryReceiptPayload(conversationId, chat.messageId()));
-            EncryptedFrame receiptFrame = sessions.encrypt(remote, receiptWire);
+            EncryptedFrame receiptFrame;
+            synchronized (cryptoLockFor(sender.value())) {
+                receiptFrame = sessions.encrypt(remote, receiptWire);
+            }
             // F-6: chat.senderAddress() is the peer's own claim; a refused one means relay only.
             String receiptAddress = dialPolicy.filter(sender, chat.senderAddress(), "delivery receipt");
             outbound.send(receiptAddress, null, sender.value(), EncryptedFrameCodec.encode(receiptFrame));
@@ -766,9 +940,15 @@ public final class SessionManager implements AutoCloseable {
      * per this class's own testable-seam design) would NPE on that send instead.
      */
     void initializeForTesting(PeerId ownPeerId, String ownAddress, HybridLogicalClock clock,
-                               SecureSessionService sessions) {
+                              SecureSessionService sessions) {
+        initializeForTesting(ownPeerId, ownAddress, clock, sessions, null);
+    }
+
+    void initializeForTesting(PeerId ownPeerId, String ownAddress, HybridLogicalClock clock,
+                               SecureSessionService sessions, byte[] identityKeySeed) {
         this.ownPeerId = ownPeerId;
         this.ownAddress = ownAddress;
+        this.identityKeySeed = identityKeySeed != null ? identityKeySeed.clone() : null;
         this.clock = clock;
         this.sessions = sessions;
         this.receiptProcessor = newReceiptProcessor();
@@ -778,6 +958,12 @@ public final class SessionManager implements AutoCloseable {
         // something else, so they get an explicit permit-all. A test that IS about address policy
         // calls setDialPolicyForTesting. The production path (start) never reaches this method.
         setDialPolicyForTesting(DialPolicy.permitAll());
+    }
+
+    /** F-5 test hook: overrides quarantine TTL and cap. */
+    void setQuarantineLimitsForTesting(Duration ttl, int maxMessagesPerPeer) {
+        this.quarantineTtl = ttl;
+        this.maxQuarantinedMessagesPerPeer = maxMessagesPerPeer;
     }
 
     /**
@@ -792,9 +978,22 @@ public final class SessionManager implements AutoCloseable {
         return session != null && session.isConnected();
     }
 
-    /** F-11e test hook: installs a relay session without going through {@code start}. */
+    /** F-11e / F-8c test hook: installs a relay session without going through {@code start}. */
     void setRelaySessionForTesting(RelaySession relaySession) {
         this.relaySession = relaySession;
+        if (relaySession != null) {
+            relaySession.setStoredAckHandler(frame -> {
+                Consumer<RelayFrame> hook = storedAckHook;
+                if (hook != null) {
+                    hook.accept(frame);
+                }
+            });
+        }
+    }
+
+    /** DR-10 hook: receives relay {@code STORED} frames confirming enqueue or live forwarding. */
+    public void setStoredAckHook(Consumer<RelayFrame> storedAckHook) {
+        this.storedAckHook = storedAckHook;
     }
 
     /** F-6 test hook: swaps the dial policy (here and in the file-transfer handler). */
@@ -831,10 +1030,142 @@ public final class SessionManager implements AutoCloseable {
             PeerId targetPeerId, String directMultiaddr, String relayMultiaddr, FileTransferMessage message) {
         try {
             SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
-            EncryptedFrame frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(message));
+            EncryptedFrame frame;
+            synchronized (cryptoLockFor(targetPeerId.value())) {
+                frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(message));
+            }
             return outbound.send(directMultiaddr, relayMultiaddr, targetPeerId.value(), EncryptedFrameCodec.encode(frame));
         } catch (Exception e) {
             return CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE);
+        }
+    }
+
+    private Object cryptoLockFor(String peerIdValue) {
+        return peerCryptoLocks.computeIfAbsent(peerIdValue, ignored -> new Object());
+    }
+
+    private byte[] signBindingFor(PeerId targetPeerId) {
+        if (identityKeySeed == null || signalStore == null) {
+            return null;
+        }
+        byte[] localSignalPub = signalStore.getIdentityKeyPair().getPublicKey().serialize();
+        return Ed25519RecordKeys.signIdentityBinding(
+                identityKeySeed, ownPeerId.value(), targetPeerId.value(), localSignalPub);
+    }
+
+    private static byte[] extractIdentityBindingSignature(DispatchedMessage msg) {
+        return switch (msg) {
+            case DispatchedMessage.Handshake h -> switch (h.message()) {
+                case HandshakeInitPayload init -> init.identityBindingSignature();
+                case HandshakeResponsePayload resp -> resp.identityBindingSignature();
+            };
+            case DispatchedMessage.Chat c ->
+                    c.message() instanceof ChatMessagePayload chat ? chat.identityBindingSignature() : null;
+            default -> null;
+        };
+    }
+
+    private void ackIfSpooled(long spoolId) {
+        if (spoolId <= 0 || closing) {
+            return;
+        }
+        RelaySession session = relaySession;
+        if (session != null) {
+            session.sendAck(spoolId);
+        }
+    }
+
+    private static boolean hasSqlCause(Throwable t) {
+        return hasCause(t, SQLException.class);
+    }
+
+    private static boolean hasCause(Throwable t, Class<? extends Throwable> expected) {
+        for (Throwable cur = t; cur != null; cur = cur.getCause()) {
+            if (expected.isInstance(cur)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private void quarantineMessageOnInboundThread(PeerId sender, DispatchedMessage dispatched, long spoolId) {
+        long now = System.currentTimeMillis();
+        String key = sender.value();
+        PeerQuarantine quarantine = inboundQuarantines.get(key);
+        if (quarantine == null) {
+            quarantine = new PeerQuarantine(now);
+            inboundQuarantines.put(key, quarantine);
+            long delayMs = Math.max(1L, quarantineTtl.toMillis() + 5L);
+            quarantineScheduler.schedule(() -> inboundExecutor.submit(this::expireQuarantinesOnInboundThread),
+                    delayMs, TimeUnit.MILLISECONDS);
+        }
+        if (quarantine.messages.size() >= maxQuarantinedMessagesPerPeer) {
+            System.err.println("[session-manager] quarantine capacity (" + maxQuarantinedMessagesPerPeer
+                    + ") reached for provisional peer " + sender + "; dropping message");
+            ackIfSpooled(spoolId);
+            return;
+        }
+        quarantine.messages.addLast(new QuarantinedEnvelope(dispatched, spoolId));
+    }
+
+    private void expireQuarantinesOnInboundThread() {
+        if (inboundQuarantines.isEmpty() || !(signalStore instanceof ProvisionalIdentityStore provisionalStore)) {
+            return;
+        }
+        long cutoffMs = System.currentTimeMillis() - quarantineTtl.toMillis();
+        var it = inboundQuarantines.entrySet().iterator();
+        while (it.hasNext()) {
+            var entry = it.next();
+            if (entry.getValue().firstQueuedAtEpochMs <= cutoffMs) {
+                String peerIdValue = entry.getKey();
+                PeerQuarantine expired = entry.getValue();
+                it.remove();
+                PeerId peerId = PeerId.of(peerIdValue);
+                SignalProtocolAddress remote = new SignalProtocolAddress(peerIdValue, 1);
+                peerCapabilities.remove(peerIdValue);
+                boolean removed;
+                synchronized (cryptoLockFor(peerIdValue)) {
+                    removed = provisionalStore.deleteIdentityAndSessionIfProvisional(remote);
+                }
+                for (QuarantinedEnvelope qe : expired.messages) {
+                    ackIfSpooled(qe.spoolId);
+                }
+                if (removed) {
+                    emit(listener::onNetworkStatusChanged);
+                }
+                System.err.println("[session-manager] discarded expired F-5 quarantine and provisional identity for " + peerId);
+            }
+        }
+    }
+
+    private void rejectProvisionalPeer(PeerId sender, SignalProtocolAddress remote,
+                                       ProvisionalIdentityStore provisionalStore, String reason) {
+        PeerQuarantine removedQueue = inboundQuarantines.remove(sender.value());
+        peerCapabilities.remove(sender.value());
+        boolean removed;
+        synchronized (cryptoLockFor(sender.value())) {
+            removed = provisionalStore.deleteIdentityAndSessionIfProvisional(remote);
+        }
+        if (removedQueue != null) {
+            for (QuarantinedEnvelope qe : removedQueue.messages) {
+                ackIfSpooled(qe.spoolId);
+            }
+        }
+        if (removed) {
+            emit(listener::onNetworkStatusChanged);
+        }
+        System.err.println("[session-manager] REJECTED provisional peer " + sender + ": " + reason);
+    }
+
+    private record QuarantinedEnvelope(DispatchedMessage message, long spoolId) {
+    }
+
+    private static final class PeerQuarantine {
+        final long firstQueuedAtEpochMs;
+        final Deque<QuarantinedEnvelope> messages = new ArrayDeque<>();
+
+        PeerQuarantine(long firstQueuedAtEpochMs) {
+            this.firstQueuedAtEpochMs = firstQueuedAtEpochMs;
         }
     }
 
@@ -856,6 +1187,8 @@ public final class SessionManager implements AutoCloseable {
 
     @Override
     public void close() {
+        closing = true;
+        quarantineScheduler.shutdownNow();
         inboundExecutor.shutdown();
         eventExecutor.shutdown();
         try {

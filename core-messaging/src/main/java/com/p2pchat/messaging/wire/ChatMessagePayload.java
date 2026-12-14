@@ -2,6 +2,7 @@ package com.p2pchat.messaging.wire;
 
 import com.p2pchat.messaging.HlcTimestamp;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.UUID;
 
@@ -80,8 +81,22 @@ public record ChatMessagePayload(
         String conversationId,
         String contentType,
         byte[] content,
-        String replyToMessageId
+        String replyToMessageId,
+        byte[] identityBindingSignature
 ) implements ChatWireMessage {
+
+    public static final int IDENTITY_BINDING_SIGNATURE_BYTES = 64;
+
+    public ChatMessagePayload(
+            String messageId,
+            String senderAddress,
+            HlcTimestamp hlcTimestamp,
+            String conversationId,
+            String contentType,
+            byte[] content,
+            String replyToMessageId) {
+        this(messageId, senderAddress, hlcTimestamp, conversationId, contentType, content, replyToMessageId, null);
+    }
 
     public ChatMessagePayload {
         requireUuid(messageId, "messageId");
@@ -93,6 +108,44 @@ public record ChatMessagePayload(
         if (replyToMessageId != null) {
             requireUuid(replyToMessageId, "replyToMessageId");
         }
+        if (identityBindingSignature != null) {
+            if (identityBindingSignature.length != IDENTITY_BINDING_SIGNATURE_BYTES) {
+                throw new IllegalArgumentException("identityBindingSignature must be "
+                        + IDENTITY_BINDING_SIGNATURE_BYTES + " bytes, got " + identityBindingSignature.length);
+            }
+            identityBindingSignature = identityBindingSignature.clone();
+        }
+    }
+
+    @Override
+    public byte[] identityBindingSignature() {
+        return identityBindingSignature != null ? identityBindingSignature.clone() : null;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof ChatMessagePayload other)) {
+            return false;
+        }
+        return Objects.equals(messageId, other.messageId)
+                && Objects.equals(senderAddress, other.senderAddress)
+                && Objects.equals(hlcTimestamp, other.hlcTimestamp)
+                && Objects.equals(conversationId, other.conversationId)
+                && Objects.equals(contentType, other.contentType)
+                && Arrays.equals(content, other.content)
+                && Objects.equals(replyToMessageId, other.replyToMessageId)
+                && Arrays.equals(identityBindingSignature, other.identityBindingSignature);
+    }
+
+    @Override
+    public int hashCode() {
+        int result = Objects.hash(messageId, senderAddress, hlcTimestamp, conversationId, contentType, replyToMessageId);
+        result = 31 * result + Arrays.hashCode(content);
+        result = 31 * result + Arrays.hashCode(identityBindingSignature);
+        return result;
     }
 
     private static void requireNonEmpty(String value, String fieldName) {

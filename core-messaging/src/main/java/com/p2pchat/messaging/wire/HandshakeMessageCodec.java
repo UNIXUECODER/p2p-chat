@@ -1,5 +1,8 @@
 package com.p2pchat.messaging.wire;
 
+import com.p2pchat.model.wire.WireExtension;
+import com.p2pchat.model.wire.WireExtensions;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 import java.util.LinkedHashSet;
@@ -33,7 +36,10 @@ public final class HandshakeMessageCodec {
     private static final byte HANDSHAKE_INIT_MARKER = 0;
     private static final byte HANDSHAKE_RESPONSE_MARKER = 1;
 
-    private static final byte PROTOCOL_VERSION = 1;
+    private static final byte PROTOCOL_VERSION = 2;
+
+    private static final byte NO_IDENTITY_BINDING = 0;
+    private static final byte HAS_IDENTITY_BINDING = 1;
 
     // A generous ceiling against a malicious/corrupt peer forcing a large allocation while
     // decoding untrusted bytes — same discipline as DiscoveryRecordCodec's own MAX_ADDRESSES.
@@ -47,11 +53,17 @@ public final class HandshakeMessageCodec {
     }
 
     public static byte[] encode(HandshakeWireMessage message) {
+        return encode(message, java.util.List.of());
+    }
+
+    public static byte[] encode(HandshakeWireMessage message, java.util.List<WireExtension> extensions) {
         return switch (message) {
-            case HandshakeInitPayload init ->
-                    encodeWithMarker(HANDSHAKE_INIT_MARKER, init.senderAddress(), init.supportedCapabilities());
+            case HandshakeInitPayload init -> encodeWithMarker(
+                    HANDSHAKE_INIT_MARKER, init.senderAddress(), init.supportedCapabilities(),
+                    init.identityBindingSignature(), extensions);
             case HandshakeResponsePayload response -> encodeWithMarker(
-                    HANDSHAKE_RESPONSE_MARKER, response.senderAddress(), response.supportedCapabilities());
+                    HANDSHAKE_RESPONSE_MARKER, response.senderAddress(), response.supportedCapabilities(),
+                    response.identityBindingSignature(), extensions);
         };
     }
 
@@ -70,18 +82,29 @@ public final class HandshakeMessageCodec {
         }
         String senderAddress = getString(buf, MAX_SENDER_ADDRESS_LENGTH);
         Set<String> capabilities = decodeCapabilities(buf);
+        byte[] bindingSig = decodeBindingSignature(buf);
+        WireExtensions.getBlock(buf, Set.of());
+        WireExtensions.ensureExhausted(buf);
         return marker == HANDSHAKE_INIT_MARKER
-                ? new HandshakeInitPayload(senderAddress, capabilities)
-                : new HandshakeResponsePayload(senderAddress, capabilities);
+                ? new HandshakeInitPayload(senderAddress, capabilities, bindingSig)
+                : new HandshakeResponsePayload(senderAddress, capabilities, bindingSig);
     }
 
-    private static byte[] encodeWithMarker(byte marker, String senderAddress, Set<String> capabilities) {
+    private static byte[] encodeWithMarker(byte marker, String senderAddress, Set<String> capabilities,
+                                           byte[] bindingSignature, java.util.List<WireExtension> extensions) {
         byte[] senderAddressBytes = senderAddress.getBytes(StandardCharsets.UTF_8);
         byte[][] capabilityBytes = capabilities.stream()
                 .map(s -> s.getBytes(StandardCharsets.UTF_8))
                 .toArray(byte[][]::new);
+        boolean hasBinding = bindingSignature != null;
+        if (hasBinding && bindingSignature.length != HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES) {
+            throw new IllegalArgumentException("identityBindingSignature must be "
+                    + HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES + " bytes");
+        }
 
-        int size = 1 + 1 + 4 + senderAddressBytes.length + 4;
+        int size = 1 + 1 + 4 + senderAddressBytes.length + 4
+                + 1 + (hasBinding ? HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES : 0)
+                + WireExtensions.encodedSize(extensions);
         for (byte[] bytes : capabilityBytes) {
             size += 4 + bytes.length;
         }
@@ -96,7 +119,32 @@ public final class HandshakeMessageCodec {
             buf.putInt(bytes.length);
             buf.put(bytes);
         }
+        buf.put(hasBinding ? HAS_IDENTITY_BINDING : NO_IDENTITY_BINDING);
+        if (hasBinding) {
+            buf.put(bindingSignature);
+        }
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
+    }
+
+    private static byte[] decodeBindingSignature(ByteBuffer buf) {
+        if (!buf.hasRemaining()) {
+            throw new IllegalArgumentException("Truncated handshake message: missing identity-binding flag");
+        }
+        byte flag = buf.get();
+        if (flag == NO_IDENTITY_BINDING) {
+            return null;
+        }
+        if (flag != HAS_IDENTITY_BINDING) {
+            throw new IllegalArgumentException("Invalid identity-binding flag: " + flag);
+        }
+        if (buf.remaining() < HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES) {
+            throw new IllegalArgumentException(
+                    "Truncated identity-binding signature: remaining=" + buf.remaining());
+        }
+        byte[] sig = new byte[HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES];
+        buf.get(sig);
+        return sig;
     }
 
     /** Same bounds-checked length-prefix read as every other codec in this project, plus a

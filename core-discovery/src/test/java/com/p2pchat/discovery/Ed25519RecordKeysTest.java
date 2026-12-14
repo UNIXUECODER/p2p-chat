@@ -108,6 +108,39 @@ class Ed25519RecordKeysTest {
         assertThat(peerIdA).isNotEqualTo(peerIdB);
     }
 
+    @Test
+    void extractsRawPublicKeyFromPeerIdAndVerifiesIdentityBinding() throws Exception {
+        byte[] specRaw = Arrays.copyOfRange(hex(SPEC_PUBKEY_PROTOBUF_HEX), 4, 36);
+        assertThat(Ed25519RecordKeys.rawPublicKeyFromPeerId(SPEC_EXPECTED_PEER_ID)).isEqualTo(specRaw);
+
+        KeyPair sender = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        KeyPair victim = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] senderPub = Ed25519RecordKeys.rawPublicKeyFromX509(sender.getPublic().getEncoded());
+        String senderPeerId = Ed25519RecordKeys.peerIdFromRawPublicKey(senderPub);
+        String victimPeerId = Ed25519RecordKeys.peerIdFromRawPublicKey(
+                Ed25519RecordKeys.rawPublicKeyFromX509(victim.getPublic().getEncoded()));
+        String recipientPeerId = SPEC_EXPECTED_PEER_ID;
+        byte[] signalIdentityKey = "signal-identity-key-33-bytes-demo".getBytes();
+
+        byte[] signature = Ed25519RecordKeys.signIdentityBinding(
+                rawSeedOf(sender.getPrivate()), senderPeerId, recipientPeerId, signalIdentityKey);
+
+        assertThat(Ed25519RecordKeys.verifyIdentityBinding(
+                senderPeerId, recipientPeerId, signalIdentityKey, signature)).isTrue();
+        // Wrong sender peerId (hostile relay attributing sender's message to victim): fails closed.
+        assertThat(Ed25519RecordKeys.verifyIdentityBinding(
+                victimPeerId, recipientPeerId, signalIdentityKey, signature)).isFalse();
+        // Cross-recipient replay: fails closed.
+        assertThat(Ed25519RecordKeys.verifyIdentityBinding(
+                senderPeerId, victimPeerId, signalIdentityKey, signature)).isFalse();
+        // Different Signal identity key: fails closed.
+        assertThat(Ed25519RecordKeys.verifyIdentityBinding(
+                senderPeerId, recipientPeerId, "other-signal-key".getBytes(), signature)).isFalse();
+        // Non-Ed25519 or garbage peer ID: returns false without throwing.
+        assertThat(Ed25519RecordKeys.verifyIdentityBinding(
+                "not-a-valid-peer-id", recipientPeerId, signalIdentityKey, signature)).isFalse();
+    }
+
     // --- test-only helpers, independent of Ed25519RecordKeys' own extraction logic ---
 
     private static byte[] rawFromEdECPoint(PublicKey publicKey) {

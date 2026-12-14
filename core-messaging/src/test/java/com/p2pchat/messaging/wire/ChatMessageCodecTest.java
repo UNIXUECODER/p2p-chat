@@ -1,10 +1,12 @@
 package com.p2pchat.messaging.wire;
 
 import com.p2pchat.messaging.HlcTimestamp;
+import com.p2pchat.model.wire.WireExtension;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -105,7 +107,7 @@ class ChatMessageCodecTest {
 
     @Test
     void rejectInvalidMarker() {
-        byte[] badWire = new byte[]{0x00, 0x01, 0x02};
+        byte[] badWire = new byte[]{0x00, 0x02, 0x02};
         assertThatThrownBy(() -> ChatMessageCodec.decode(badWire))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unknown chat message marker");
@@ -169,7 +171,7 @@ class ChatMessageCodecTest {
     void rejectOversizedFieldLength() {
         ByteBuffer buf = ByteBuffer.allocate(6);
         buf.put((byte) 2); // CHAT_MESSAGE_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION -- without this, byte 1 of Integer.MAX_VALUE below
+        buf.put((byte) 2); // PROTOCOL_VERSION -- without this, byte 1 of Integer.MAX_VALUE below
                             // gets misread as the version byte instead of exercising the length
                             // check this test is actually about (see B-1's own commit message)
         buf.putInt(Integer.MAX_VALUE); // messageId's claimed length
@@ -182,7 +184,7 @@ class ChatMessageCodecTest {
     void rejectNegativeFieldLength() {
         ByteBuffer buf = ByteBuffer.allocate(6);
         buf.put((byte) 2); // CHAT_MESSAGE_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION -- see rejectOversizedFieldLength's comment
+        buf.put((byte) 2); // PROTOCOL_VERSION -- see rejectOversizedFieldLength's comment
         buf.putInt(-1);
         assertThatThrownBy(() -> ChatMessageCodec.decode(buf.array()))
                 .isInstanceOf(IllegalArgumentException.class)
@@ -207,5 +209,38 @@ class ChatMessageCodecTest {
                 .isInstanceOf(UnsupportedProtocolVersionException.class)
                 .isInstanceOf(IllegalArgumentException.class) // still catchable by existing broad catch sites
                 .hasMessageContaining("99");
+
+        wire[1] = 1; // legacy v1 rejected
+        assertThatThrownBy(() -> ChatMessageCodec.decode(wire))
+                .isInstanceOf(UnsupportedProtocolVersionException.class);
+    }
+
+    @Test
+    void dr7IgnoresUnknownNonCriticalAndRejectsUnknownCriticalExtensions() {
+        ChatMessagePayload msg = new ChatMessagePayload(
+                MESSAGE_ID, SENDER_ADDRESS, HLC, "conv-1", "text/plain",
+                "hi".getBytes(StandardCharsets.UTF_8), null);
+        byte[] nonCritWire = ChatMessageCodec.encode(msg, List.of(new WireExtension(0x0100, new byte[]{7, 8})));
+        ChatMessagePayload decoded = (ChatMessagePayload) ChatMessageCodec.decode(nonCritWire);
+        assertThat(decoded.messageId()).isEqualTo(MESSAGE_ID);
+
+        byte[] critWire = ChatMessageCodec.encode(msg, List.of(new WireExtension(0x9000, new byte[]{1})));
+        assertThatThrownBy(() -> ChatMessageCodec.decode(critWire))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported critical wire extension");
+    }
+
+    @Test
+    void identityBindingSignatureRoundTripsOnChatMessagePayload() {
+        byte[] sig = new byte[64];
+        sig[0] = 0x2A;
+        sig[63] = 0x42;
+        ChatMessagePayload msg = new ChatMessagePayload(
+                MESSAGE_ID, SENDER_ADDRESS, HLC, "conv-1", "text/plain",
+                "hi".getBytes(StandardCharsets.UTF_8), REPLY_TO_ID, sig);
+
+        ChatMessagePayload decoded = (ChatMessagePayload) ChatMessageCodec.decode(ChatMessageCodec.encode(msg));
+        assertThat(decoded.identityBindingSignature()).isEqualTo(sig);
+        assertThat(decoded).isEqualTo(msg);
     }
 }

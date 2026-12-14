@@ -1,5 +1,8 @@
 package com.p2pchat.network;
 
+import com.p2pchat.model.wire.WireExtension;
+import com.p2pchat.model.wire.WireExtensions;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
@@ -36,20 +39,32 @@ public final class RelayFrameCodec {
     private static final byte DELIVER_MARKER = 0x02;
     private static final byte PING_MARKER = 0x03;
     private static final byte PONG_MARKER = 0x04;
+    private static final byte ACK_MARKER = 0x05;
+    private static final byte STORED_MARKER = 0x06;
 
-    private static final byte PROTOCOL_VERSION = 1;
+    private static final byte PROTOCOL_VERSION = 2;
 
     private RelayFrameCodec() {
     }
 
     public static byte[] encode(RelayFrame frame) {
+        return encode(frame, java.util.List.of());
+    }
+
+    public static byte[] encode(RelayFrame frame, java.util.List<WireExtension> extensions) {
         byte[] peerIdBytes = frame.peerId().getBytes(StandardCharsets.UTF_8);
-        ByteBuffer buf = ByteBuffer.allocate(1 + 1 + 4 + peerIdBytes.length + frame.payload().length);
+        byte[] payload = frame.payload();
+        ByteBuffer buf = ByteBuffer.allocate(
+                1 + 1 + Long.BYTES + 4 + peerIdBytes.length + 4 + payload.length
+                        + WireExtensions.encodedSize(extensions));
         buf.put(markerFor(frame.type()));
         buf.put(PROTOCOL_VERSION);
+        buf.putLong(frame.spoolId());
         buf.putInt(peerIdBytes.length);
         buf.put(peerIdBytes);
-        buf.put(frame.payload());
+        buf.putInt(payload.length);
+        buf.put(payload);
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
@@ -64,10 +79,18 @@ public final class RelayFrameCodec {
         if (version != PROTOCOL_VERSION) {
             throw new UnsupportedProtocolVersionException(version, PROTOCOL_VERSION);
         }
+        if (buf.remaining() < Long.BYTES) {
+            throw new IllegalArgumentException("Relay frame truncated before spoolId: " + wire.length + " bytes");
+        }
+        long spoolId = buf.getLong();
+        if (spoolId < 0) {
+            throw new IllegalArgumentException("Relay frame spoolId must not be negative: " + spoolId);
+        }
         byte[] peerIdBytes = getBytes(buf);
-        byte[] payload = new byte[buf.remaining()];
-        buf.get(payload);
-        return new RelayFrame(type, new String(peerIdBytes, StandardCharsets.UTF_8), payload);
+        byte[] payload = getBytes(buf);
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
+        return new RelayFrame(type, new String(peerIdBytes, StandardCharsets.UTF_8), payload, spoolId);
     }
 
     private static byte markerFor(RelayFrameType type) {
@@ -76,6 +99,8 @@ public final class RelayFrameCodec {
             case DELIVER -> DELIVER_MARKER;
             case PING -> PING_MARKER;
             case PONG -> PONG_MARKER;
+            case ACK -> ACK_MARKER;
+            case STORED -> STORED_MARKER;
         };
     }
 
@@ -88,6 +113,10 @@ public final class RelayFrameCodec {
             return RelayFrameType.PING;
         } else if (marker == PONG_MARKER) {
             return RelayFrameType.PONG;
+        } else if (marker == ACK_MARKER) {
+            return RelayFrameType.ACK;
+        } else if (marker == STORED_MARKER) {
+            return RelayFrameType.STORED;
         }
         throw new IllegalArgumentException("Unknown relay frame marker: " + marker);
     }

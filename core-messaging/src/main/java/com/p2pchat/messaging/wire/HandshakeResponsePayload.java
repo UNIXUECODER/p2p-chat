@@ -1,27 +1,27 @@
 package com.p2pchat.messaging.wire;
 
+import java.util.Arrays;
 import java.util.Objects;
 import java.util.Set;
 
 /**
  * The reply to a {@link HandshakeInitPayload} — same shape, same validation, different direction.
- * A separate record rather than reusing {@code HandshakeInitPayload} for both directions: the two
- * marker values ({@code HANDSHAKE_INIT}/{@code HANDSHAKE_RESPONSE}) are already distinct in {@code
- * EnvelopeType}, and keeping them as distinct types here (rather than one payload plus a boolean
- * "is this a response" flag) is what lets {@code ApplicationMessageRouter}'s dispatch and {@code
- * SessionManager}'s handling stay a plain exhaustive {@code switch} on type, the same pattern
- * every other message kind in this project already uses.
  *
- * @param senderAddress          this node's own dialable multiaddr — see {@link
- *                               HandshakeInitPayload}'s own Javadoc for why this field exists.
- *                               Not actually used for a further reply (the handshake is complete
- *                               once a response arrives), but present for symmetry and so a
- *                               future capability re-negotiation has somewhere to send one.
- * @param supportedCapabilities see {@link HandshakeInitPayload}'s own Javadoc — identical
- *                               contract, just describing the responding side's capabilities.
+ * @param senderAddress             this node's own dialable multiaddr — never null or empty.
+ * @param supportedCapabilities     capability strings supported by the responder — never null.
+ * @param identityBindingSignature  optional (nullable) 64-byte Ed25519 signature (F-5) binding the
+ *                                  responder's libp2p identity key to its Signal identity key for
+ *                                  this initiator.
  */
-public record HandshakeResponsePayload(String senderAddress, Set<String> supportedCapabilities)
-        implements HandshakeWireMessage {
+public record HandshakeResponsePayload(
+        String senderAddress,
+        Set<String> supportedCapabilities,
+        byte[] identityBindingSignature
+) implements HandshakeWireMessage {
+
+    public HandshakeResponsePayload(String senderAddress, Set<String> supportedCapabilities) {
+        this(senderAddress, supportedCapabilities, null);
+    }
 
     public HandshakeResponsePayload {
         if (senderAddress == null || senderAddress.isEmpty()) {
@@ -34,5 +34,36 @@ public record HandshakeResponsePayload(String senderAddress, Set<String> support
             }
         }
         supportedCapabilities = Set.copyOf(supportedCapabilities);
+        if (identityBindingSignature != null) {
+            if (identityBindingSignature.length != HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES) {
+                throw new IllegalArgumentException("identityBindingSignature must be "
+                        + HandshakeInitPayload.IDENTITY_BINDING_SIGNATURE_BYTES + " bytes, got "
+                        + identityBindingSignature.length);
+            }
+            identityBindingSignature = identityBindingSignature.clone();
+        }
+    }
+
+    @Override
+    public byte[] identityBindingSignature() {
+        return identityBindingSignature != null ? identityBindingSignature.clone() : null;
+    }
+
+    @Override
+    public boolean equals(Object o) {
+        if (this == o) {
+            return true;
+        }
+        if (!(o instanceof HandshakeResponsePayload other)) {
+            return false;
+        }
+        return senderAddress.equals(other.senderAddress)
+                && supportedCapabilities.equals(other.supportedCapabilities)
+                && Arrays.equals(identityBindingSignature, other.identityBindingSignature);
+    }
+
+    @Override
+    public int hashCode() {
+        return 31 * Objects.hash(senderAddress, supportedCapabilities) + Arrays.hashCode(identityBindingSignature);
     }
 }

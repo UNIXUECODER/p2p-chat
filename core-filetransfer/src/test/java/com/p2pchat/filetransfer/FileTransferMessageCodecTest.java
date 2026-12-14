@@ -6,9 +6,11 @@ import com.p2pchat.filetransfer.wire.FileOfferPayload;
 import com.p2pchat.filetransfer.wire.FileTransferMessage;
 import com.p2pchat.filetransfer.wire.FileTransferMessageCodec;
 import com.p2pchat.filetransfer.wire.UnsupportedProtocolVersionException;
+import com.p2pchat.model.wire.WireExtension;
 import org.junit.jupiter.api.Test;
 
 import java.nio.ByteBuffer;
+import java.util.List;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
@@ -82,7 +84,7 @@ class FileTransferMessageCodecTest {
 
     @Test
     void rejectInvalidMarker() {
-        byte[] badWire = new byte[]{0x00, 0x01, 0x02};
+        byte[] badWire = new byte[]{0x00, 0x02, 0x02};
         assertThatThrownBy(() -> FileTransferMessageCodec.decode(badWire))
                 .isInstanceOf(IllegalArgumentException.class)
                 .hasMessageContaining("Unknown file-transfer message marker");
@@ -95,7 +97,7 @@ class FileTransferMessageCodecTest {
     void rejectOversizedStringLength() {
         ByteBuffer buf = ByteBuffer.allocate(6);
         buf.put((byte) 6); // FILE_OFFER_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION -- without this, byte 1 of Integer.MAX_VALUE below
+        buf.put((byte) 2); // PROTOCOL_VERSION -- without this, byte 1 of Integer.MAX_VALUE below
                             // gets misread as the version byte instead of exercising the length
                             // check this test is actually about (see B-1's own commit message)
         buf.putInt(Integer.MAX_VALUE); // transferId's claimed length
@@ -108,7 +110,7 @@ class FileTransferMessageCodecTest {
     void rejectOversizedChunkIndexCount() {
         ByteBuffer buf = ByteBuffer.allocate(10);
         buf.put((byte) 7); // FILE_CHUNK_REQUEST_MARKER
-        buf.put((byte) 1); // PROTOCOL_VERSION -- see rejectOversizedStringLength's comment
+        buf.put((byte) 2); // PROTOCOL_VERSION -- see rejectOversizedStringLength's comment
         buf.putInt(0); // empty (valid) transferId string
         buf.putInt(Integer.MAX_VALUE); // absurd chunk-index count
         assertThatThrownBy(() -> FileTransferMessageCodec.decode(buf.array()))
@@ -134,5 +136,23 @@ class FileTransferMessageCodecTest {
                 .isInstanceOf(UnsupportedProtocolVersionException.class)
                 .isInstanceOf(IllegalArgumentException.class) // still catchable by existing broad catch sites
                 .hasMessageContaining("99");
+
+        wire[1] = 1; // legacy v1 rejected
+        assertThatThrownBy(() -> FileTransferMessageCodec.decode(wire))
+                .isInstanceOf(UnsupportedProtocolVersionException.class);
+    }
+
+    @Test
+    void dr7IgnoresUnknownNonCriticalAndRejectsUnknownCriticalExtensions() {
+        FileChunkPayload chunk = new FileChunkPayload("transfer-123", 1, new byte[12], "ct".getBytes());
+        byte[] nonCritWire = FileTransferMessageCodec.encode(chunk, List.of(new WireExtension(0x0002, new byte[]{1, 2})));
+        FileChunkPayload decoded = (FileChunkPayload) FileTransferMessageCodec.decode(nonCritWire);
+        assertThat(decoded.transferId()).isEqualTo("transfer-123");
+        assertThat(decoded.ciphertext()).isEqualTo("ct".getBytes());
+
+        byte[] critWire = FileTransferMessageCodec.encode(chunk, List.of(new WireExtension(0x8002, new byte[]{1})));
+        assertThatThrownBy(() -> FileTransferMessageCodec.decode(critWire))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("Unsupported critical wire extension");
     }
 }

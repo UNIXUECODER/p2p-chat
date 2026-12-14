@@ -135,7 +135,8 @@ public class FileSenderMain {
                     List<Integer> chunkIndicesInOrder = new ArrayList<>();
                     for (int chunkIndex : request.missingChunkIndices()) {
                         byte[] plaintextChunk = FileChunker.readChunk(source, chunkIndex, chunkSize);
-                        EncryptedChunk encrypted = ChunkCipher.encrypt(fileKey, chunkIndex, plaintextChunk);
+                        byte[] aad = ChunkCipher.aad(request.transferId(), fileHash, chunkIndex, chunkSize);
+                        EncryptedChunk encrypted = ChunkCipher.encrypt(fileKey, chunkIndex, plaintextChunk, aad);
                         FileChunkPayload chunkPayload = new FileChunkPayload(
                                 request.transferId(), chunkIndex, encrypted.nonce(), encrypted.ciphertext());
                         outgoingFrames.add(sessions.encrypt(remote, FileTransferMessageCodec.encode(chunkPayload)));

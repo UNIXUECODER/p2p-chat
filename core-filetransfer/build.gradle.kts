@@ -1,5 +1,9 @@
 plugins {
-    java
+    id("java-library")
+}
+
+dependencies {
+    api(project(":core-model"))
 }
 
 // core-filetransfer (M4a): zero dependencies, deliberately. Chunking and per-chunk AES-256-GCM

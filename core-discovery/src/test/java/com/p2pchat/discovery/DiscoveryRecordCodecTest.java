@@ -1,6 +1,7 @@
 package com.p2pchat.discovery;
 
 import com.p2pchat.model.PeerId;
+import com.p2pchat.model.wire.WireExtension;
 import org.junit.jupiter.api.Test;
 
 import java.security.KeyPair;
@@ -161,7 +162,7 @@ class DiscoveryRecordCodecTest {
     void rejectsAnImplausiblyLargeAddressCountWithoutAllocating() {
         // Marker byte + an address count claiming far more than MAX_ADDRESSES, then nothing
         // else — must fail fast on the count check, not attempt to read MAX_INT addresses.
-        byte[] wire = new byte[]{0x03, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff};
+        byte[] wire = new byte[]{0x04, 0x7f, (byte) 0xff, (byte) 0xff, (byte) 0xff};
         assertThatThrownBy(() -> DiscoveryRecordCodec.decodeUnverified(wire))
                 .isInstanceOfSatisfying(DiscoveryRecordException.class,
                         e -> assertThat(e.reason()).isEqualTo(DiscoveryRecordException.Reason.MALFORMED));
@@ -203,5 +204,49 @@ class DiscoveryRecordCodecTest {
         DiscoveryRecord decoded = DiscoveryRecordCodec.verifyAndDecode(wire, new PeerId(id.peerId()), now);
         assertThat(decoded.sequence()).isEqualTo(42L);
         assertThat(decoded.issuedAt()).isEqualTo(now);
+    }
+
+    @Test
+    void dr7UnknownNonCriticalExtensionIsSignedAndIgnoredWhileCriticalIsRejected() throws Exception {
+        Identity id = generateIdentity();
+        long now = System.currentTimeMillis();
+        DiscoveryRecord record = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId()),
+                null, null, now + 60_000, 1L, now);
+
+        byte[] wire = DiscoveryRecordCodec.encodeSigned(
+                record, id.rawPublicKey(), id.rawPrivateKeySeed(),
+                List.of(new WireExtension(0x0042, "future-hint".getBytes())));
+        DiscoveryRecord decoded = DiscoveryRecordCodec.verifyAndDecode(wire, new PeerId(id.peerId()), now);
+        assertThat(decoded.sequence()).isEqualTo(1L);
+
+        // Tampering an unknown non-critical extension inside signed bytes invalidates signature.
+        byte[] tamperedExt = wire.clone();
+        int sigTailStart = tamperedExt.length - 4 - 32 - 4 - 64;
+        tamperedExt[sigTailStart - 2] ^= 0x01;
+        assertThatThrownBy(() -> DiscoveryRecordCodec.verifyAndDecode(tamperedExt, new PeerId(id.peerId()), now))
+                .isInstanceOfSatisfying(DiscoveryRecordException.class,
+                        e -> assertThat(e.reason()).isEqualTo(DiscoveryRecordException.Reason.BAD_SIGNATURE));
+
+        // Unknown critical extension (>= 0x8000) must fail closed even when validly signed.
+        byte[] critWire = DiscoveryRecordCodec.encodeSigned(
+                record, id.rawPublicKey(), id.rawPrivateKeySeed(),
+                List.of(new WireExtension(0x8001, new byte[]{1})));
+        assertThatThrownBy(() -> DiscoveryRecordCodec.verifyAndDecode(critWire, new PeerId(id.peerId()), now))
+                .isInstanceOfSatisfying(DiscoveryRecordException.class,
+                        e -> assertThat(e.reason()).isEqualTo(DiscoveryRecordException.Reason.MALFORMED));
+    }
+
+    @Test
+    void rejectsLegacyMarker0x03() throws Exception {
+        Identity id = generateIdentity();
+        DiscoveryRecord record = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId()),
+                null, null, System.currentTimeMillis() + 60_000);
+        byte[] wire = DiscoveryRecordCodec.encodeSigned(record, id.rawPublicKey(), id.rawPrivateKeySeed());
+        wire[0] = 0x03;
+        assertThatThrownBy(() -> DiscoveryRecordCodec.decodeUnverified(wire))
+                .isInstanceOfSatisfying(DiscoveryRecordException.class,
+                        e -> assertThat(e.reason()).isEqualTo(DiscoveryRecordException.Reason.MALFORMED));
     }
 }

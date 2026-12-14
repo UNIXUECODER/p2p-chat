@@ -43,12 +43,14 @@ public class FileTransferDemoMain {
             System.out.println("Original SHA-256: " + originalFileHash);
             System.out.println();
 
+            String demoTransferId = "demo-transfer";
             FileKey fileKey = FileKey.generate();
             List<EncryptedChunk> encryptedChunks = new ArrayList<>();
 
             for (int i = 0; i < totalChunks; i++) {
                 byte[] plaintextChunk = FileChunker.readChunk(tempFile, i, chunkSize);
-                EncryptedChunk encrypted = ChunkCipher.encrypt(fileKey, i, plaintextChunk);
+                byte[] aad = ChunkCipher.aad(demoTransferId, originalFileHash, i, chunkSize);
+                EncryptedChunk encrypted = ChunkCipher.encrypt(fileKey, i, plaintextChunk, aad);
                 encryptedChunks.add(encrypted);
                 System.out.println("Chunk " + i + ": " + plaintextChunk.length + " plaintext bytes -> "
                         + encrypted.ciphertext().length + " ciphertext bytes (nonce: "
@@ -58,7 +60,8 @@ public class FileTransferDemoMain {
 
             ByteArrayOutputStream reassembled = new ByteArrayOutputStream();
             for (EncryptedChunk encrypted : encryptedChunks) {
-                byte[] decrypted = ChunkCipher.decrypt(fileKey, encrypted);
+                byte[] aad = ChunkCipher.aad(demoTransferId, originalFileHash, encrypted.chunkIndex(), chunkSize);
+                byte[] decrypted = ChunkCipher.decrypt(fileKey, encrypted, aad);
                 reassembled.write(decrypted);
             }
 
@@ -84,7 +87,8 @@ public class FileTransferDemoMain {
             EncryptedChunk tampered = new EncryptedChunk(original.chunkIndex(), original.nonce(), tamperedCiphertext);
             boolean tamperDetected;
             try {
-                ChunkCipher.decrypt(fileKey, tampered);
+                byte[] aad = ChunkCipher.aad(demoTransferId, originalFileHash, tampered.chunkIndex(), chunkSize);
+                ChunkCipher.decrypt(fileKey, tampered, aad);
                 tamperDetected = false;
             } catch (RuntimeException e) {
                 tamperDetected = true;

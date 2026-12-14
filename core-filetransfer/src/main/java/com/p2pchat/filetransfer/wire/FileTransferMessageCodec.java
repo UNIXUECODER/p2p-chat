@@ -1,5 +1,8 @@
 package com.p2pchat.filetransfer.wire;
 
+import com.p2pchat.model.wire.WireExtension;
+import com.p2pchat.model.wire.WireExtensions;
+
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
 
@@ -46,7 +49,7 @@ public final class FileTransferMessageCodec {
     private static final byte FILE_CHUNK_REQUEST_MARKER = 7;
     private static final byte FILE_CHUNK_MARKER = 8;
 
-    private static final byte PROTOCOL_VERSION = 1;
+    private static final byte PROTOCOL_VERSION = 2;
 
     private static final int FILE_KEY_LENGTH = 32;
     private static final int NONCE_LENGTH = 12;
@@ -55,10 +58,14 @@ public final class FileTransferMessageCodec {
     }
 
     public static byte[] encode(FileTransferMessage message) {
+        return encode(message, java.util.List.of());
+    }
+
+    public static byte[] encode(FileTransferMessage message, java.util.List<WireExtension> extensions) {
         return switch (message) {
-            case FileOfferPayload offer -> encodeOffer(offer);
-            case FileChunkRequestPayload request -> encodeRequest(request);
-            case FileChunkPayload chunk -> encodeChunk(chunk);
+            case FileOfferPayload offer -> encodeOffer(offer, extensions);
+            case FileChunkRequestPayload request -> encodeRequest(request, extensions);
+            case FileChunkPayload chunk -> encodeChunk(chunk, extensions);
         };
     }
 
@@ -80,7 +87,7 @@ public final class FileTransferMessageCodec {
         };
     }
 
-    private static byte[] encodeOffer(FileOfferPayload offer) {
+    private static byte[] encodeOffer(FileOfferPayload offer, java.util.List<WireExtension> extensions) {
         byte[] transferIdBytes = utf8(offer.transferId());
         byte[] senderAddressBytes = utf8(offer.senderAddress());
         byte[] fileNameBytes = utf8(offer.fileName());
@@ -96,7 +103,8 @@ public final class FileTransferMessageCodec {
                 + 8
                 + 4 + fileHashBytes.length
                 + 4 + 4
-                + FILE_KEY_LENGTH;
+                + FILE_KEY_LENGTH
+                + WireExtensions.encodedSize(extensions);
 
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(FILE_OFFER_MARKER);
@@ -109,6 +117,7 @@ public final class FileTransferMessageCodec {
         buf.putInt(offer.chunkSize());
         buf.putInt(offer.totalChunks());
         buf.put(offer.fileKey());
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
@@ -120,16 +129,22 @@ public final class FileTransferMessageCodec {
         String fileHash = getString(buf);
         int chunkSize = buf.getInt();
         int totalChunks = buf.getInt();
+        if (buf.remaining() < FILE_KEY_LENGTH) {
+            throw new IllegalArgumentException("Truncated fileKey in offer");
+        }
         byte[] fileKey = new byte[FILE_KEY_LENGTH];
         buf.get(fileKey);
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
         return new FileOfferPayload(transferId, senderAddress, fileName, fileSize, fileHash, chunkSize, totalChunks, fileKey);
     }
 
-    private static byte[] encodeRequest(FileChunkRequestPayload request) {
+    private static byte[] encodeRequest(FileChunkRequestPayload request, java.util.List<WireExtension> extensions) {
         byte[] transferIdBytes = utf8(request.transferId());
         int[] indices = request.missingChunkIndices();
 
-        int size = 1 + 1 + 4 + transferIdBytes.length + 4 + (indices.length * 4);
+        int size = 1 + 1 + 4 + transferIdBytes.length + 4 + (indices.length * 4)
+                + WireExtensions.encodedSize(extensions);
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(FILE_CHUNK_REQUEST_MARKER);
         buf.put(PROTOCOL_VERSION);
@@ -138,6 +153,7 @@ public final class FileTransferMessageCodec {
         for (int index : indices) {
             buf.putInt(index);
         }
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
@@ -155,34 +171,53 @@ public final class FileTransferMessageCodec {
         for (int i = 0; i < count; i++) {
             indices[i] = buf.getInt();
         }
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
         return new FileChunkRequestPayload(transferId, indices);
     }
 
-    private static byte[] encodeChunk(FileChunkPayload chunk) {
+    private static byte[] encodeChunk(FileChunkPayload chunk, java.util.List<WireExtension> extensions) {
         byte[] transferIdBytes = utf8(chunk.transferId());
         if (chunk.nonce().length != NONCE_LENGTH) {
             throw new IllegalArgumentException("nonce must be " + NONCE_LENGTH + " bytes, got " + chunk.nonce().length);
         }
 
-        int size = 1 + 1 + 4 + transferIdBytes.length + 4 + NONCE_LENGTH + chunk.ciphertext().length;
+        int size = 1 + 1 + 4 + transferIdBytes.length + 4 + NONCE_LENGTH
+                + 4 + chunk.ciphertext().length + WireExtensions.encodedSize(extensions);
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(FILE_CHUNK_MARKER);
         buf.put(PROTOCOL_VERSION);
         putString(buf, transferIdBytes);
         buf.putInt(chunk.chunkIndex());
         buf.put(chunk.nonce());
-        buf.put(chunk.ciphertext());
+        putString(buf, chunk.ciphertext());
+        WireExtensions.putBlock(buf, extensions);
         return buf.array();
     }
 
     private static FileChunkPayload decodeChunk(ByteBuffer buf) {
         String transferId = getString(buf);
         int chunkIndex = buf.getInt();
+        if (buf.remaining() < NONCE_LENGTH) {
+            throw new IllegalArgumentException("Truncated nonce in file chunk");
+        }
         byte[] nonce = new byte[NONCE_LENGTH];
         buf.get(nonce);
-        byte[] ciphertext = new byte[buf.remaining()];
-        buf.get(ciphertext);
+        byte[] ciphertext = getBytes(buf);
+        WireExtensions.getBlock(buf, java.util.Set.of());
+        WireExtensions.ensureExhausted(buf);
         return new FileChunkPayload(transferId, chunkIndex, nonce, ciphertext);
+    }
+
+    private static byte[] getBytes(ByteBuffer buf) {
+        int length = buf.getInt();
+        if (length < 0 || length > buf.remaining()) {
+            throw new IllegalArgumentException(
+                    "Malformed length-prefixed field: length=" + length + ", remaining=" + buf.remaining());
+        }
+        byte[] bytes = new byte[length];
+        buf.get(bytes);
+        return bytes;
     }
 
     private static byte[] utf8(String s) {

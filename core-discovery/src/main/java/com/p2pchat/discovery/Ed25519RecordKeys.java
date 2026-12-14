@@ -1,13 +1,17 @@
 package com.p2pchat.discovery;
 
+import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.PrivateKey;
 import java.security.PublicKey;
+import java.security.Signature;
 import java.security.spec.EdECPrivateKeySpec;
 import java.security.spec.NamedParameterSpec;
 import java.security.spec.X509EncodedKeySpec;
 import java.util.Arrays;
+import java.util.Objects;
 
 /**
  * Pure-JDK Ed25519 key utilities for discovery records: converting between the raw 32-byte
@@ -47,9 +51,19 @@ public final class Ed25519RecordKeys {
     // and was additionally confirmed empirically constant across freshly JDK-generated keys
     // before being relied on here.
     private static final byte[] X509_ED25519_PREFIX = hex("302a300506032b6570032100");
+    private static final byte[] IDENTITY_BINDING_DOMAIN =
+            "p2p-chat/identity-binding/v1".getBytes(StandardCharsets.UTF_8);
 
     private static final String B58_ALPHABET =
             "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    private static final int[] B58_INDEXES = new int[128];
+
+    static {
+        Arrays.fill(B58_INDEXES, -1);
+        for (int i = 0; i < B58_ALPHABET.length(); i++) {
+            B58_INDEXES[B58_ALPHABET.charAt(i)] = i;
+        }
+    }
 
     /** Reconstructs a usable {@link PublicKey} from the raw 32-byte wire representation. */
     public static PublicKey toPublicKey(byte[] raw32) {
@@ -109,6 +123,108 @@ public final class Ed25519RecordKeys {
     }
 
     /**
+     * Exact inverse of {@link #peerIdFromRawPublicKey(byte[])}: extracts the 32-byte raw Ed25519
+     * public key from a base58btc libp2p peer ID encoded as an identity multihash of {@code
+     * protobuf(PublicKey{Type=Ed25519, Data=raw})}.
+     */
+    public static byte[] rawPublicKeyFromPeerId(String peerId) {
+        if (peerId == null || peerId.isEmpty()) {
+            throw new IllegalArgumentException("peerId must not be null or empty");
+        }
+        byte[] multihash = base58Decode(peerId);
+        // [0x00 identity code][0x24 length 36][0x08 0x01 Ed25519][0x12 0x20 32-byte key][32 bytes]
+        if (multihash.length != 6 + RAW_PUBLIC_KEY_LENGTH
+                || multihash[0] != 0x00
+                || multihash[1] != (byte) 36
+                || multihash[2] != 0x08
+                || multihash[3] != 0x01
+                || multihash[4] != 0x12
+                || multihash[5] != (byte) RAW_PUBLIC_KEY_LENGTH) {
+            throw new IllegalArgumentException("Not a valid Ed25519 identity-multihash peerId: " + peerId);
+        }
+        return Arrays.copyOfRange(multihash, 6, multihash.length);
+    }
+
+    /**
+     * Builds the canonical transcript binding a libp2p {@code senderPeerId} to {@code
+     * senderSignalIdentityKey} for a specific {@code recipientPeerId} (F-5).
+     */
+    public static byte[] identityBindingTranscript(String senderPeerId, String recipientPeerId,
+                                                   byte[] senderSignalIdentityKey) {
+        if (senderPeerId == null || senderPeerId.isEmpty()) {
+            throw new IllegalArgumentException("senderPeerId must not be null or empty");
+        }
+        if (recipientPeerId == null || recipientPeerId.isEmpty()) {
+            throw new IllegalArgumentException("recipientPeerId must not be null or empty");
+        }
+        Objects.requireNonNull(senderSignalIdentityKey, "senderSignalIdentityKey");
+        if (senderSignalIdentityKey.length == 0) {
+            throw new IllegalArgumentException("senderSignalIdentityKey must not be empty");
+        }
+        byte[] senderBytes = senderPeerId.getBytes(StandardCharsets.UTF_8);
+        byte[] recipientBytes = recipientPeerId.getBytes(StandardCharsets.UTF_8);
+        ByteBuffer buf = ByteBuffer.allocate(
+                4 + IDENTITY_BINDING_DOMAIN.length
+                        + 4 + senderBytes.length
+                        + 4 + recipientBytes.length
+                        + 4 + senderSignalIdentityKey.length);
+        buf.putInt(IDENTITY_BINDING_DOMAIN.length);
+        buf.put(IDENTITY_BINDING_DOMAIN);
+        buf.putInt(senderBytes.length);
+        buf.put(senderBytes);
+        buf.putInt(recipientBytes.length);
+        buf.put(recipientBytes);
+        buf.putInt(senderSignalIdentityKey.length);
+        buf.put(senderSignalIdentityKey);
+        return buf.array();
+    }
+
+    /**
+     * Signs an F-5 identity binding proving {@code senderPeerId} owns {@code
+     * senderSignalIdentityKey} for conversations with {@code recipientPeerId}.
+     */
+    public static byte[] signIdentityBinding(byte[] rawPrivateKeySeed,
+                                             String senderPeerId,
+                                             String recipientPeerId,
+                                             byte[] senderSignalIdentityKey) {
+        try {
+            byte[] transcript = identityBindingTranscript(senderPeerId, recipientPeerId, senderSignalIdentityKey);
+            Signature signer = Signature.getInstance(ALGORITHM);
+            signer.initSign(toPrivateKey(rawPrivateKeySeed));
+            signer.update(transcript);
+            return signer.sign();
+        } catch (GeneralSecurityException e) {
+            throw new RuntimeException("Failed to sign F-5 identity binding", e);
+        }
+    }
+
+    /**
+     * Verifies an F-5 identity-binding signature directly against the Ed25519 key embedded in
+     * {@code senderPeerId}. Fails closed ({@code false}) on malformed peer IDs or bad signatures.
+     */
+    public static boolean verifyIdentityBinding(String senderPeerId,
+                                                String recipientPeerId,
+                                                byte[] senderSignalIdentityKey,
+                                                byte[] signature) {
+        if (signature == null || signature.length != SIGNATURE_LENGTH
+                || senderPeerId == null || senderPeerId.isEmpty()
+                || recipientPeerId == null || recipientPeerId.isEmpty()
+                || senderSignalIdentityKey == null || senderSignalIdentityKey.length == 0) {
+            return false;
+        }
+        try {
+            byte[] rawPub = rawPublicKeyFromPeerId(senderPeerId);
+            byte[] transcript = identityBindingTranscript(senderPeerId, recipientPeerId, senderSignalIdentityKey);
+            Signature verifier = Signature.getInstance(ALGORITHM);
+            verifier.initVerify(toPublicKey(rawPub));
+            verifier.update(transcript);
+            return verifier.verify(signature);
+        } catch (RuntimeException | GeneralSecurityException e) {
+            return false;
+        }
+    }
+
+    /**
      * libp2p's {@code crypto.pb} {@code PublicKey{Type=Ed25519(1), Data=raw}} — proto2, two
      * required fields, always the same 4-byte header + 32 raw bytes for an Ed25519 key.
      */
@@ -137,6 +253,38 @@ public final class Ed25519RecordKeys {
         while (outputStart < encoded.length && encoded[outputStart] == B58_ALPHABET.charAt(0)) outputStart++;
         while (--zeros >= 0) encoded[--outputStart] = B58_ALPHABET.charAt(0);
         return new String(encoded, outputStart, encoded.length - outputStart);
+    }
+
+    private static byte[] base58Decode(String input) {
+        if (input.isEmpty()) {
+            return new byte[0];
+        }
+        byte[] input58 = new byte[input.length()];
+        for (int i = 0; i < input.length(); i++) {
+            char c = input.charAt(i);
+            int digit = c < 128 ? B58_INDEXES[c] : -1;
+            if (digit < 0) {
+                throw new IllegalArgumentException("Invalid Base58 character: " + c);
+            }
+            input58[i] = (byte) digit;
+        }
+        int zeros = 0;
+        while (zeros < input58.length && input58[zeros] == 0) {
+            zeros++;
+        }
+        byte[] decoded = new byte[input.length()];
+        int outputStart = decoded.length;
+        int inputStart = zeros;
+        while (inputStart < input58.length) {
+            decoded[--outputStart] = (byte) divmod(input58, inputStart, 58, 256);
+            if (input58[inputStart] == 0) {
+                inputStart++;
+            }
+        }
+        while (outputStart < decoded.length && decoded[outputStart] == 0) {
+            outputStart++;
+        }
+        return Arrays.copyOfRange(decoded, outputStart - zeros, decoded.length);
     }
 
     private static int divmod(byte[] number, int firstDigit, int base, int divisor) {

@@ -13,6 +13,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.function.Consumer;
 
 /**
  * pre-m6h-hardening-plan.md, Track A / A-1: a relay connection this session owns for its whole
@@ -83,6 +84,7 @@ public final class RelaySession implements AutoCloseable {
     private final RelayEventHandler internalHandler = new InternalHandler();
 
     private final AtomicReference<RelayController> controllerRef = new AtomicReference<>();
+    private volatile Consumer<RelayFrame> storedAckHandler;
     private final AtomicInteger reconnectAttempts = new AtomicInteger(0);
     private final AtomicLong nonceGenerator = new AtomicLong(0);
     private final AtomicLong outstandingPingNonce = new AtomicLong(NO_PING_OUTSTANDING);
@@ -184,17 +186,48 @@ public final class RelaySession implements AutoCloseable {
     }
 
     public boolean send(String targetPeerId, byte[] payload) {
+        return send(targetPeerId, payload, RelayFrame.LIVE_DELIVERY_SPOOL_ID);
+    }
+
+    /** Sends a FORWARD frame with an optional client tracking ID echoed in {@code STORED} (DR-10). */
+    public boolean send(String targetPeerId, byte[] payload, long trackingId) {
         RelayController current = controllerRef.get();
         if (current == null) {
             return false;
         }
         try {
-            current.send(new RelayFrame(true, targetPeerId, payload));
+            current.send(new RelayFrame(RelayFrameType.FORWARD, targetPeerId, payload, trackingId));
             return true;
         } catch (Exception e) {
             handleDisconnect(current);
             return false;
         }
+    }
+
+    /**
+     * F-8c: acknowledges terminal processing of a spooled {@code DELIVER} frame so the relay may
+     * delete row {@code spoolId}. No-op (returns {@code false}) if {@code spoolId <= 0} or offline.
+     */
+    public boolean sendAck(long spoolId) {
+        if (spoolId <= 0) {
+            return false;
+        }
+        RelayController current = controllerRef.get();
+        if (current == null) {
+            return false;
+        }
+        try {
+            current.send(RelayFrame.ack(spoolId));
+            return true;
+        } catch (Exception e) {
+            handleDisconnect(current);
+            return false;
+        }
+    }
+
+    /** Registers a callback invoked when the relay sends a {@code STORED} ack (DR-10). */
+    public void setStoredAckHandler(Consumer<RelayFrame> storedAckHandler) {
+        this.storedAckHandler = storedAckHandler;
     }
 
     public boolean isConnected() {
@@ -381,6 +414,17 @@ public final class RelaySession implements AutoCloseable {
             if (frame.type() == RelayFrameType.PONG) {
                 long nonce = decodeNonce(frame.payload());
                 outstandingPingNonce.compareAndSet(nonce, NO_PING_OUTSTANDING);
+                return;
+            }
+            if (frame.type() == RelayFrameType.STORED) {
+                Consumer<RelayFrame> handler = storedAckHandler;
+                if (handler != null) {
+                    try {
+                        handler.accept(frame);
+                    } catch (Exception e) {
+                        System.err.println("[relay-session] storedAckHandler threw: " + e);
+                    }
+                }
                 return;
             }
             downstreamHandler.onFrame(sender, frame);

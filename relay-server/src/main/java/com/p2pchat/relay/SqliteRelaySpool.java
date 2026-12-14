@@ -50,6 +50,7 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
 
     /** Track A-3 Decision 1's hard backstop — see {@link RelaySpool#enqueue}'s own Javadoc. */
     public static final int DEFAULT_MAX_FRAME_SIZE_BYTES = 64 * 1024;
+    public static final int DEFAULT_MAX_REDELIVERIES = RelaySpool.DEFAULT_MAX_REDELIVERIES;
 
     private final Connection connection;
     private final ScheduledExecutorService spoolExecutor;
@@ -57,10 +58,11 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
     private final int maxMessagesPerPeer;
     private final long maxBytesPerPeer;
     private final int maxFrameSizeBytes;
+    private final int maxRedeliveries;
 
     public SqliteRelaySpool(Connection connection) {
         this(connection, DEFAULT_TTL, DEFAULT_MAX_MESSAGES_PER_PEER, DEFAULT_MAX_BYTES_PER_PEER,
-                DEFAULT_MAX_FRAME_SIZE_BYTES);
+                DEFAULT_MAX_FRAME_SIZE_BYTES, DEFAULT_MAX_REDELIVERIES);
     }
 
     /**
@@ -73,11 +75,17 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
      */
     public SqliteRelaySpool(Connection connection, Duration ttl, int maxMessagesPerPeer,
                              long maxBytesPerPeer, int maxFrameSizeBytes) {
+        this(connection, ttl, maxMessagesPerPeer, maxBytesPerPeer, maxFrameSizeBytes, DEFAULT_MAX_REDELIVERIES);
+    }
+
+    public SqliteRelaySpool(Connection connection, Duration ttl, int maxMessagesPerPeer,
+                             long maxBytesPerPeer, int maxFrameSizeBytes, int maxRedeliveries) {
         this.connection = connection;
         this.ttl = ttl;
         this.maxMessagesPerPeer = maxMessagesPerPeer;
         this.maxBytesPerPeer = maxBytesPerPeer;
         this.maxFrameSizeBytes = maxFrameSizeBytes;
+        this.maxRedeliveries = Math.max(1, maxRedeliveries);
         this.spoolExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "relay-spool");
             thread.setDaemon(true);
@@ -87,11 +95,16 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
 
     @Override
     public CompletableFuture<EnqueueResult> enqueue(String targetPeerId, String senderPeerId, byte[] payload) {
+        return enqueueWithId(targetPeerId, senderPeerId, payload).thenApply(EnqueueOutcome::result);
+    }
+
+    @Override
+    public CompletableFuture<EnqueueOutcome> enqueueWithId(String targetPeerId, String senderPeerId, byte[] payload) {
         Objects.requireNonNull(targetPeerId, "targetPeerId must not be null");
         Objects.requireNonNull(senderPeerId, "senderPeerId must not be null");
         Objects.requireNonNull(payload, "payload must not be null");
         if (payload.length > maxFrameSizeBytes) {
-            return CompletableFuture.completedFuture(EnqueueResult.REJECTED_MESSAGE_TOO_LARGE);
+            return CompletableFuture.completedFuture(new EnqueueOutcome(EnqueueResult.REJECTED_MESSAGE_TOO_LARGE, 0L));
         }
         byte[] payloadCopy = payload.clone();
         return CompletableFuture.supplyAsync(() -> {
@@ -100,18 +113,24 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
                 long currentCount = usage[0];
                 long currentBytes = usage[1];
                 if (currentCount >= maxMessagesPerPeer || currentBytes + payloadCopy.length > maxBytesPerPeer) {
-                    return EnqueueResult.REJECTED_QUOTA_EXCEEDED;
+                    return new EnqueueOutcome(EnqueueResult.REJECTED_QUOTA_EXCEEDED, 0L);
                 }
+                long insertedId;
                 try (PreparedStatement statement = connection.prepareStatement(
-                        "INSERT INTO spooled_messages (target_peer_id, sender_peer_id, payload, enqueued_at) " +
-                                "VALUES (?, ?, ?, ?)")) {
+                        "INSERT INTO spooled_messages (target_peer_id, sender_peer_id, payload, enqueued_at, redelivery_count) " +
+                                "VALUES (?, ?, ?, ?, 0)")) {
                     statement.setString(1, targetPeerId);
                     statement.setString(2, senderPeerId);
                     statement.setBytes(3, payloadCopy);
                     statement.setLong(4, System.currentTimeMillis());
                     statement.executeUpdate();
                 }
-                return EnqueueResult.ACCEPTED;
+                try (PreparedStatement idQuery = connection.prepareStatement("SELECT last_insert_rowid()");
+                     ResultSet rs = idQuery.executeQuery()) {
+                    rs.next();
+                    insertedId = rs.getLong(1);
+                }
+                return new EnqueueOutcome(EnqueueResult.ACCEPTED, insertedId);
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to enqueue spooled message for " + targetPeerId, e);
             }
@@ -136,25 +155,64 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
     @Override
     public CompletableFuture<List<SpooledMessage>> fetchForTarget(String targetPeerId) {
         Objects.requireNonNull(targetPeerId, "targetPeerId must not be null");
+        return CompletableFuture.supplyAsync(() -> queryMessagesFor(targetPeerId, false), spoolExecutor);
+    }
+
+    @Override
+    public CompletableFuture<List<SpooledMessage>> fetchEligibleForDelivery(String targetPeerId) {
+        Objects.requireNonNull(targetPeerId, "targetPeerId must not be null");
         return CompletableFuture.supplyAsync(() -> {
-            List<SpooledMessage> results = new ArrayList<>();
-            try (PreparedStatement statement = connection.prepareStatement(
-                    "SELECT id, sender_peer_id, payload, enqueued_at FROM spooled_messages " +
-                            "WHERE target_peer_id = ? ORDER BY id ASC")) {
-                statement.setString(1, targetPeerId);
-                try (ResultSet resultSet = statement.executeQuery()) {
-                    while (resultSet.next()) {
-                        results.add(new SpooledMessage(
-                                resultSet.getLong("id"),
-                                resultSet.getString("sender_peer_id"),
-                                resultSet.getBytes("payload"),
-                                Instant.ofEpochMilli(resultSet.getLong("enqueued_at"))));
-                    }
-                }
+            // Prune poisoned/unacked entries that already hit the redelivery cap before fetching.
+            try (PreparedStatement prune = connection.prepareStatement(
+                    "DELETE FROM spooled_messages WHERE target_peer_id = ? AND redelivery_count >= ?")) {
+                prune.setString(1, targetPeerId);
+                prune.setInt(2, maxRedeliveries);
+                prune.executeUpdate();
             } catch (SQLException e) {
-                throw new RuntimeException("Failed to fetch spooled messages for " + targetPeerId, e);
+                throw new RuntimeException("Failed to prune exhausted spooled messages for " + targetPeerId, e);
             }
-            return results;
+            return queryMessagesFor(targetPeerId, true);
+        }, spoolExecutor);
+    }
+
+    private List<SpooledMessage> queryMessagesFor(String targetPeerId, boolean enforceCap) {
+        List<SpooledMessage> results = new ArrayList<>();
+        String sql = enforceCap
+                ? "SELECT id, sender_peer_id, payload, enqueued_at, redelivery_count FROM spooled_messages "
+                        + "WHERE target_peer_id = ? AND redelivery_count < ? ORDER BY id ASC"
+                : "SELECT id, sender_peer_id, payload, enqueued_at, redelivery_count FROM spooled_messages "
+                        + "WHERE target_peer_id = ? ORDER BY id ASC";
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            statement.setString(1, targetPeerId);
+            if (enforceCap) {
+                statement.setInt(2, maxRedeliveries);
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    results.add(new SpooledMessage(
+                            resultSet.getLong("id"),
+                            resultSet.getString("sender_peer_id"),
+                            resultSet.getBytes("payload"),
+                            Instant.ofEpochMilli(resultSet.getLong("enqueued_at")),
+                            resultSet.getInt("redelivery_count")));
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to fetch spooled messages for " + targetPeerId, e);
+        }
+        return results;
+    }
+
+    @Override
+    public CompletableFuture<Void> recordDeliveryAttempt(long id) {
+        return CompletableFuture.runAsync(() -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "UPDATE spooled_messages SET redelivery_count = redelivery_count + 1 WHERE id = ?")) {
+                statement.setLong(1, id);
+                statement.executeUpdate();
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to increment redelivery_count for spooled message " + id, e);
+            }
         }, spoolExecutor);
     }
 
@@ -167,6 +225,21 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
                 statement.executeUpdate();
             } catch (SQLException e) {
                 throw new RuntimeException("Failed to delete spooled message " + id, e);
+            }
+        }, spoolExecutor);
+    }
+
+    @Override
+    public CompletableFuture<Boolean> deleteIfTarget(long id, String targetPeerId) {
+        Objects.requireNonNull(targetPeerId, "targetPeerId must not be null");
+        return CompletableFuture.supplyAsync(() -> {
+            try (PreparedStatement statement = connection.prepareStatement(
+                    "DELETE FROM spooled_messages WHERE id = ? AND target_peer_id = ?")) {
+                statement.setLong(1, id);
+                statement.setString(2, targetPeerId);
+                return statement.executeUpdate() > 0;
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to acknowledge/delete spooled message " + id, e);
             }
         }, spoolExecutor);
     }

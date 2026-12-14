@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Consumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /**
  * End-to-end tests for {@link DefaultFileTransferHandler} — two fully independent instances
@@ -748,8 +749,9 @@ class DefaultFileTransferHandlerTest {
         // will: a sender that was never told about this transfer can't answer for it.
         FileKey key = FileKey.generate();
         String transferId = UUID.randomUUID().toString();
+        String fileHash = FileChunker.sha256HexOfFile(sourceFile);
         FileOfferPayload offer = new FileOfferPayload(transferId, "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value(),
-                "source.bin", 500, FileChunker.sha256HexOfFile(sourceFile), 1024, 1, key.bytes());
+                "source.bin", 500, fileHash, 1024, 1, key.bytes());
         h.receiverHandler.onFileOffer(h.senderId, offer);
 
         h.receiverHandler.acceptFileTransfer(transferId, saveFile);
@@ -757,7 +759,8 @@ class DefaultFileTransferHandlerTest {
 
         for (int badIndex : new int[] {-1, 1, 100}) {
             byte[] plaintext = new byte[10];
-            var encrypted = ChunkCipher.encrypt(key, badIndex, plaintext);
+            var encrypted = ChunkCipher.encrypt(key, badIndex, plaintext,
+                    ChunkCipher.aad(transferId, fileHash, badIndex, 1024));
             FileChunkPayload badChunk = new FileChunkPayload(transferId, badIndex, encrypted.nonce(), encrypted.ciphertext());
 
             h.receiverHandler.onFileChunk(h.senderId, badChunk);
@@ -779,15 +782,17 @@ class DefaultFileTransferHandlerTest {
         // constructed directly rather than via h.offer().
         FileKey key = FileKey.generate();
         String transferId = UUID.randomUUID().toString();
+        String fileHash = FileChunker.sha256HexOfFile(sourceFile);
         FileOfferPayload offer = new FileOfferPayload(transferId, "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value(),
-                "source.bin", 500, FileChunker.sha256HexOfFile(sourceFile), 1024, 1, key.bytes());
+                "source.bin", 500, fileHash, 1024, 1, key.bytes());
         h.receiverHandler.onFileOffer(h.senderId, offer);
 
         h.receiverHandler.acceptFileTransfer(transferId, saveFile);
         assertThat(h.receiverStorage.missingChunks(transferId, 1)).containsExactly(0); // confirms nothing came back
 
         byte[] oversizedPlaintext = new byte[1024 + 1]; // one byte over chunkSize
-        var encrypted = ChunkCipher.encrypt(key, 0, oversizedPlaintext); // correct key: decrypts fine, so the length check is what's actually under test
+        var encrypted = ChunkCipher.encrypt(key, 0, oversizedPlaintext,
+                ChunkCipher.aad(transferId, fileHash, 0, 1024)); // correct key & AAD: decrypts fine, so the length check is what's actually under test
         FileChunkPayload oversizedChunk = new FileChunkPayload(transferId, 0, encrypted.nonce(), encrypted.ciphertext());
 
         h.receiverHandler.onFileChunk(h.senderId, oversizedChunk);
@@ -925,6 +930,34 @@ class DefaultFileTransferHandlerTest {
                 .hasSize(1);
     }
 
+    @Test
+    void chunkEncryptedUnderDifferentTransferOrAadMetadataFailsAuthentication(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("source.bin", 500);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        String fileHash = FileChunker.sha256HexOfFile(sourceFile);
+
+        FileKey key = FileKey.generate();
+        String transferId = UUID.randomUUID().toString();
+        FileOfferPayload offer = new FileOfferPayload(transferId, "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value(),
+                "source.bin", 500, fileHash, 1024, 1, key.bytes());
+        h.receiverHandler.onFileOffer(h.senderId, offer);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        byte[] payload = "spliced chunk".getBytes();
+        var wrongTransfer = ChunkCipher.encrypt(key, 0, payload, ChunkCipher.aad("other-transfer", fileHash, 0, 1024));
+        var wrongHash = ChunkCipher.encrypt(key, 0, payload, ChunkCipher.aad(transferId, "b".repeat(64), 0, 1024));
+        var wrongChunkSize = ChunkCipher.encrypt(key, 0, payload, ChunkCipher.aad(transferId, fileHash, 0, 512));
+
+        for (var crafted : List.of(wrongTransfer, wrongHash, wrongChunkSize)) {
+            assertThatThrownBy(() -> h.receiverHandler.onFileChunk(h.senderId,
+                    new FileChunkPayload(transferId, 0, crafted.nonce(), crafted.ciphertext())))
+                    .isInstanceOf(RuntimeException.class)
+                    .hasMessageContaining("failed authentication");
+        }
+        assertThat(h.receiverStorage.missingChunks(transferId, 1)).containsExactly(0);
+    }
+
 
     /** Wires two independent DefaultFileTransferHandler instances together via a fake transport. */
     private class Harness {
@@ -1023,7 +1056,7 @@ class DefaultFileTransferHandlerTest {
             FileKey fileKey = FileKey.generate();
             String transferId = UUID.randomUUID().toString();
 
-            senderHandler.registerOutgoingTransfer(transferId, sourceFile, fileKey, chunkSize,
+            senderHandler.registerOutgoingTransfer(transferId, sourceFile, fileKey, fileHash, chunkSize,
                     receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + receiverId.value(), null);
 
             FileOfferPayload offer = new FileOfferPayload(transferId, claimedSenderAddress,

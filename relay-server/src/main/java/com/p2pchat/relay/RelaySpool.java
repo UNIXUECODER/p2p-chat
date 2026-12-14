@@ -63,7 +63,21 @@ public interface RelaySpool {
      *
      * @throws NullPointerException if any argument is null
      */
+    int DEFAULT_MAX_REDELIVERIES = 20;
+
+    record EnqueueOutcome(EnqueueResult result, long spoolId) {
+    }
+
     CompletableFuture<EnqueueResult> enqueue(String targetPeerId, String senderPeerId, byte[] payload);
+
+    /**
+     * F-8c / DR-10 variant returning both the {@link EnqueueResult} and the assigned spool row ID
+     * (0 when rejected), so the relay can echo it in a {@code STORED} acknowledgment.
+     */
+    default CompletableFuture<EnqueueOutcome> enqueueWithId(String targetPeerId, String senderPeerId, byte[] payload) {
+        return enqueue(targetPeerId, senderPeerId, payload)
+                .thenApply(res -> new EnqueueOutcome(res, 0L));
+    }
 
     /**
      * Every currently-spooled message for {@code targetPeerId}, oldest first. Does not delete
@@ -75,10 +89,30 @@ public interface RelaySpool {
     CompletableFuture<List<SpooledMessage>> fetchForTarget(String targetPeerId);
 
     /**
-     * Removes one spooled message by id, once a caller has done whatever it needed to with it
-     * (typically: attempted delivery via {@link RelayController#send}).
+     * F-8c: returns eligible unacknowledged spooled messages for delivery and purges any rows whose
+     * {@code redelivery_count} has already reached the cap.
+     */
+    default CompletableFuture<List<SpooledMessage>> fetchEligibleForDelivery(String targetPeerId) {
+        return fetchForTarget(targetPeerId);
+    }
+
+    /** F-8c: records one attempted wire delivery for {@code id}. */
+    default CompletableFuture<Void> recordDeliveryAttempt(long id) {
+        return CompletableFuture.completedFuture(null);
+    }
+
+    /**
+     * Removes one spooled message by id, once a caller has done whatever it needed to with it.
      */
     CompletableFuture<Void> delete(long id);
+
+    /**
+     * F-8c / R-3: removes {@code id} ONLY if it belongs to {@code targetPeerId}, preventing one peer
+     * from acknowledging and deleting another peer's spooled messages.
+     */
+    default CompletableFuture<Boolean> deleteIfTarget(long id, String targetPeerId) {
+        return delete(id).thenApply(v -> true);
+    }
 
     /**
      * Permanently removes every message older than this implementation's TTL, as measured from

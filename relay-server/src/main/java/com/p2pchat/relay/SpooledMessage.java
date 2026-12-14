@@ -11,7 +11,11 @@ import java.util.Objects;
  * the specific sender each individual message actually came from, not whichever peer happens to
  * be online and fetching or forwarding it.
  */
-public record SpooledMessage(long id, String senderPeerId, byte[] payload, Instant enqueuedAt) {
+public record SpooledMessage(long id, String senderPeerId, byte[] payload, Instant enqueuedAt, int redeliveryCount) {
+
+    public SpooledMessage(long id, String senderPeerId, byte[] payload, Instant enqueuedAt) {
+        this(id, senderPeerId, payload, enqueuedAt, 0);
+    }
 
     public SpooledMessage {
         Objects.requireNonNull(senderPeerId, "senderPeerId must not be null");
@@ -24,6 +28,7 @@ public record SpooledMessage(long id, String senderPeerId, byte[] payload, Insta
         if (this == o) return true;
         if (!(o instanceof SpooledMessage other)) return false;
         return id == other.id
+                && redeliveryCount == other.redeliveryCount
                 && senderPeerId.equals(other.senderPeerId)
                 && Arrays.equals(payload, other.payload)
                 && enqueuedAt.equals(other.enqueuedAt);
@@ -31,7 +36,7 @@ public record SpooledMessage(long id, String senderPeerId, byte[] payload, Insta
 
     @Override
     public int hashCode() {
-        int result = Objects.hash(id, senderPeerId, enqueuedAt);
+        int result = Objects.hash(id, senderPeerId, enqueuedAt, redeliveryCount);
         result = 31 * result + Arrays.hashCode(payload);
         return result;
     }

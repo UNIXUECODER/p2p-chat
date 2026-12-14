@@ -206,6 +206,15 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
     @Override
     public void registerOutgoingTransfer(String transferId, Path sourceFile, FileKey fileKey, int chunkSize,
                                           PeerId targetPeerId, String targetDirectMultiaddr, String targetRelayMultiaddr) {
+        String computedHash = FileChunker.sha256HexOfFile(sourceFile);
+        registerOutgoingTransfer(transferId, sourceFile, fileKey, computedHash, chunkSize,
+                targetPeerId, targetDirectMultiaddr, targetRelayMultiaddr);
+    }
+
+    @Override
+    public void registerOutgoingTransfer(String transferId, Path sourceFile, FileKey fileKey, String fileHash,
+                                          int chunkSize, PeerId targetPeerId, String targetDirectMultiaddr,
+                                          String targetRelayMultiaddr) {
         evictExpiredOutgoingTransfers();
         // totalChunks computed from the real, local source file's actual size -- not trusted from
         // any caller-supplied value -- specifically so onFileChunkRequest below has something
@@ -219,7 +228,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
         int totalChunks = FileChunker.chunkCount(sourceFileSize, chunkSize);
         outgoingTransfers.put(transferId, new OutgoingTransfer(
-                sourceFile, fileKey, chunkSize, totalChunks, targetPeerId, targetDirectMultiaddr, targetRelayMultiaddr));
+                sourceFile, fileKey, fileHash, chunkSize, totalChunks, targetPeerId, targetDirectMultiaddr, targetRelayMultiaddr));
     }
 
     private void evictExpiredOutgoingTransfers() {
@@ -524,7 +533,8 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             }
             chain = chain.thenCompose(ignored -> {
                 byte[] plaintextChunk = FileChunker.readChunk(transfer.sourceFile, chunkIndex, transfer.chunkSize);
-                EncryptedChunk encrypted = ChunkCipher.encrypt(transfer.fileKey, chunkIndex, plaintextChunk);
+                byte[] aad = ChunkCipher.aad(request.transferId(), transfer.fileHash, chunkIndex, transfer.chunkSize);
+                EncryptedChunk encrypted = ChunkCipher.encrypt(transfer.fileKey, chunkIndex, plaintextChunk, aad);
                 FileChunkPayload chunkPayload = new FileChunkPayload(
                         request.transferId(), chunkIndex, encrypted.nonce(), encrypted.ciphertext());
                 System.out.println("[file] sending chunk " + chunkIndex);
@@ -616,7 +626,8 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
 
         EncryptedChunk encrypted = new EncryptedChunk(chunk.chunkIndex(), chunk.nonce(), chunk.ciphertext());
-        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted); // throws (unchecked) on tamper -- caught by SessionManager's own outer catch, same as any other malformed inbound data
+        byte[] aad = ChunkCipher.aad(chunk.transferId(), transfer.fileHash, chunk.chunkIndex(), transfer.chunkSize);
+        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted, aad); // throws (unchecked) on tamper -- caught by SessionManager's own outer catch, same as any other malformed inbound data
 
         // The other half of C-3: a chunk whose plaintext is longer than chunkSize would, without
         // this check, have overwritten the start of the *next* chunk's region on disk --
@@ -784,6 +795,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
     private static final class OutgoingTransfer {
         final Path sourceFile;
         final FileKey fileKey;
+        final String fileHash;
         final int chunkSize;
         final int totalChunks; // computed from the real source file's size -- see registerOutgoingTransfer
         final PeerId targetPeerId;
@@ -793,10 +805,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         volatile long lastActivityEpochMs;
         final Set<Integer> sentChunkIndices = Collections.synchronizedSet(new HashSet<>());
 
-        OutgoingTransfer(Path sourceFile, FileKey fileKey, int chunkSize, int totalChunks, PeerId targetPeerId,
-                          String targetDirectMultiaddr, String targetRelayMultiaddr) {
+        OutgoingTransfer(Path sourceFile, FileKey fileKey, String fileHash, int chunkSize, int totalChunks,
+                          PeerId targetPeerId, String targetDirectMultiaddr, String targetRelayMultiaddr) {
             this.sourceFile = sourceFile;
             this.fileKey = fileKey;
+            this.fileHash = fileHash;
             this.chunkSize = chunkSize;
             this.totalChunks = totalChunks;
             this.targetPeerId = targetPeerId;
