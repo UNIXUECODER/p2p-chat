@@ -1,4 +1,4 @@
-import { contextBridge, ipcRenderer } from 'electron';
+import { contextBridge, ipcRenderer, webUtils } from 'electron';
 import type {
   ConnectionStatus,
   DaemonConnectionProfile,
@@ -28,6 +28,18 @@ const bridge: P2pBridgeApi = {
   pickFileToSend: () => ipcRenderer.invoke('p2p:pickFileToSend') as Promise<SelectedFileResult>,
   pickSaveDestination: (defaultFileName: string) =>
     ipcRenderer.invoke('p2p:pickSaveDestination', defaultFileName) as Promise<SaveFileResult>,
+  getDroppedFilePath: (file: File) => {
+    try {
+      if (typeof webUtils?.getPathForFile === 'function') {
+        const resolved = webUtils.getPathForFile(file);
+        return resolved ? resolved : null;
+      }
+      const legacy = (file as File & { path?: string }).path;
+      return legacy ? legacy : null;
+    } catch {
+      return null;
+    }
+  },
   copyText: (text: string) => ipcRenderer.invoke('p2p:copyText', text) as Promise<void>,
   onConnectionStatus: (listener: (status: ConnectionStatus) => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, status: ConnectionStatus) => listener(status);

@@ -1,4 +1,10 @@
-import type { ContactDto, ConversationDto, DeliveryState, MessageDto } from './types';
+import type {
+  ContactDto,
+  ConversationDto,
+  DeliveryState,
+  MessageDto,
+  MessagesHistoryPageDto
+} from './types';
 
 export interface ChatThreadItem {
   conversationId: string;
@@ -8,6 +14,7 @@ export interface ChatThreadItem {
   verified: boolean;
   hasHistory: boolean;
   sortKeyMs: number;
+  lastMessagePreview?: string;
 }
 
 const DELIVERY_RANK: Record<DeliveryState, number> = {
@@ -50,14 +57,25 @@ export function resolveDirectPeerId(conversationId: string, ownPeerId: string): 
   return null;
 }
 
+export function hlcPhysicalMs(hlcTimestamp: string | null | undefined): number | null {
+  if (!hlcTimestamp) {
+    return null;
+  }
+  const dash = hlcTimestamp.indexOf('-');
+  const prefix = dash > 0 ? hlcTimestamp.slice(0, dash) : hlcTimestamp.slice(0, 19);
+  const parsed = Number.parseInt(prefix, 10);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
 /**
- * ContactService.addContact saves contacts and peer_routes, while Conversation rows are created
- * lazily upon the first message. Merging both lists lets newly added contacts be clicked at once.
+ * Merges persisted conversations and contacts into unified sidebar thread items,
+ * prioritizing real message activity when loaded or falling back to creation timestamps.
  */
 export function mergeChatThreads(
   ownPeerId: string | null,
   conversations: ConversationDto[],
-  contacts: ContactDto[]
+  contacts: ContactDto[],
+  messagesByConv?: Record<string, MessageDto[]>
 ): ChatThreadItem[] {
   const byId = new Map<string, ChatThreadItem>();
   const contactsByPeer = new Map<string, ContactDto>();
@@ -66,18 +84,40 @@ export function mergeChatThreads(
   }
 
   for (const conv of conversations) {
-    const peerId = ownPeerId && conv.type === 'DIRECT'
-      ? resolveDirectPeerId(conv.conversationId, ownPeerId)
-      : null;
+    let peerId: string | null = null;
+    if (conv.type === 'DIRECT') {
+      if (ownPeerId) {
+        peerId = resolveDirectPeerId(conv.conversationId, ownPeerId);
+      }
+      if (!peerId && conv.name && conv.name !== ownPeerId) {
+        peerId = conv.name;
+      }
+    }
     const contact = peerId ? contactsByPeer.get(peerId) : undefined;
+    const loadedMsgs = messagesByConv?.[conv.conversationId];
+    const lastMsg = loadedMsgs && loadedMsgs.length > 0 ? loadedMsgs[loadedMsgs.length - 1] : undefined;
+    const lastMsgMs = lastMsg ? hlcPhysicalMs(lastMsg.hlcTimestamp) : null;
+    // F-11b creates empty conversation rows at contacts.add time with name === peerId.
+    // If messagesByConv has an explicit empty array loaded, reflect hasHistory accurately;
+    // when messagesByConv wasn't passed (e.g. unit tests), preserve legacy hasHistory=true for existing conversations.
+    const hasLoadedState = messagesByConv !== undefined && conv.conversationId in messagesByConv;
+    const hasHistory = hasLoadedState ? Boolean(lastMsg) : true;
+
+    const title =
+      contact?.displayName ||
+      (conv.name && conv.name !== peerId ? conv.name : null) ||
+      peerId ||
+      conv.conversationId;
+
     byId.set(conv.conversationId, {
       conversationId: conv.conversationId,
       peerId,
-      title: contact?.displayName || conv.name || peerId || conv.conversationId,
+      title,
       type: conv.type,
       verified: contact?.verified ?? false,
-      hasHistory: true,
-      sortKeyMs: conv.createdAt
+      hasHistory,
+      sortKeyMs: lastMsgMs ?? conv.createdAt,
+      lastMessagePreview: lastMsg?.content
     });
   }
 
@@ -87,14 +127,18 @@ export function mergeChatThreads(
       if (byId.has(conversationId)) {
         continue;
       }
+      const loadedMsgs = messagesByConv?.[conversationId];
+      const lastMsg = loadedMsgs && loadedMsgs.length > 0 ? loadedMsgs[loadedMsgs.length - 1] : undefined;
+      const lastMsgMs = lastMsg ? hlcPhysicalMs(lastMsg.hlcTimestamp) : null;
       byId.set(conversationId, {
         conversationId,
         peerId: contact.peerId,
         title: contact.displayName || contact.peerId,
         type: 'DIRECT',
         verified: contact.verified,
-        hasHistory: false,
-        sortKeyMs: contact.addedAt
+        hasHistory: Boolean(lastMsg),
+        sortKeyMs: lastMsgMs ?? contact.addedAt,
+        lastMessagePreview: lastMsg?.content
       });
     }
   }
@@ -107,15 +151,30 @@ export function mergeChatThreads(
   });
 }
 
+/** Normalizes both the F-11c `{ messages, nextBefore }` envelope and legacy array responses. */
+export function normalizeHistoryResponse(raw: unknown): MessagesHistoryPageDto {
+  if (Array.isArray(raw)) {
+    return { messages: raw as MessageDto[], nextBefore: null };
+  }
+  if (raw && typeof raw === 'object') {
+    const obj = raw as { messages?: unknown; nextBefore?: unknown };
+    const messages = Array.isArray(obj.messages) ? (obj.messages as MessageDto[]) : [];
+    const nextBefore = typeof obj.nextBefore === 'string' && obj.nextBefore.length > 0 ? obj.nextBefore : null;
+    return { messages, nextBefore };
+  }
+  return { messages: [], nextBefore: null };
+}
+
 export function deliveryStateRank(state: DeliveryState): number {
   return DELIVERY_RANK[state] ?? -1;
 }
 
-/** Monotonic update matching SqliteStorageService#updateDeliveryState. */
+/** Monotonic update matching SqliteStorageService#updateDeliveryState, preserving failureReason updates. */
 export function applyDeliveryStateUpdate(
   messages: MessageDto[],
   messageId: string,
-  newState: DeliveryState
+  newState: DeliveryState,
+  failureReason?: string
 ): MessageDto[] {
   const targetRank = deliveryStateRank(newState);
   let changed = false;
@@ -123,11 +182,20 @@ export function applyDeliveryStateUpdate(
     if (msg.messageId !== messageId) {
       return msg;
     }
-    if (deliveryStateRank(msg.state) >= targetRank) {
+    const currentRank = deliveryStateRank(msg.state);
+    if (currentRank > targetRank) {
+      return msg;
+    }
+    if (currentRank === targetRank) {
+      if (newState === 'FAILED' && failureReason && msg.failureReason !== failureReason) {
+        changed = true;
+        return { ...msg, failureReason };
+      }
       return msg;
     }
     changed = true;
-    return { ...msg, state: newState };
+    const nextReason = newState === 'FAILED' ? failureReason ?? msg.failureReason : undefined;
+    return { ...msg, state: newState, failureReason: nextReason };
   });
   return changed ? next : messages;
 }
@@ -140,8 +208,10 @@ export function upsertOrderedMessage(messages: MessageDto[], incoming: MessageDt
       deliveryStateRank(incoming.state) >= deliveryStateRank(existing.state)
         ? incoming.state
         : existing.state;
+    const mergedReason =
+      bestState === 'FAILED' ? incoming.failureReason ?? existing.failureReason : undefined;
     const copy = [...messages];
-    copy[existingIdx] = { ...incoming, state: bestState };
+    copy[existingIdx] = { ...incoming, state: bestState, failureReason: mergedReason };
     return copy;
   }
 
@@ -171,6 +241,51 @@ export function formatBytes(bytes: number): string {
     unitIndex++;
   }
   return `${value.toFixed(value >= 10 ? 1 : 2)} ${units[unitIndex]}`;
+}
+
+export function describeFailureReason(reason?: string): string {
+  switch (reason) {
+    case 'RELAY_MISMATCH':
+      return 'Different relay server — direct connection failed';
+    case 'UNTRUSTED_IDENTITY':
+      return 'Safety number / identity key changed — verification required';
+    case 'NO_SESSION_NO_BUNDLE':
+    case 'NO_SESSION':
+      return 'No pre-key bundle cached yet — refresh contact route';
+    case 'ENCRYPT_FAILED':
+      return 'Encryption error';
+    case 'STORAGE':
+      return 'Local database write error';
+    case 'EXPIRED':
+      return 'Expired after 7 days in outbox';
+    case 'UNREACHABLE':
+      return 'Peer offline — queued in outbox for automatic retry';
+    default:
+      return reason ? `Delivery failed (${reason})` : 'Queued for retry';
+  }
+}
+
+export function avatarInitials(label: string): string {
+  const clean = label.trim();
+  if (!clean) {
+    return '?';
+  }
+  if (clean.startsWith('12D3KooW') && clean.length > 10) {
+    return clean.slice(-2).toUpperCase();
+  }
+  const parts = clean.split(/\s+/).filter(Boolean);
+  if (parts.length >= 2) {
+    return (Array.from(parts[0])[0] + Array.from(parts[1])[0]).toUpperCase();
+  }
+  return Array.from(clean).slice(0, 2).join('').toUpperCase();
+}
+
+export function avatarHue(seed: string): number {
+  let hash = 0;
+  for (let i = 0; i < seed.length; i++) {
+    hash = (hash * 31 + seed.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash) % 360;
 }
 
 export interface DecodedInvitePreview {

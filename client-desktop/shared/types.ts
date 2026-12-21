@@ -1,6 +1,21 @@
 export type DeliveryState = 'SENDING' | 'FAILED' | 'SENT' | 'DELIVERED' | 'READ';
 
-export type TransferState = 'OFFERED' | 'IN_PROGRESS' | 'COMPLETED' | 'FAILED' | 'CANCELLED';
+export type TransferState =
+  | 'OFFERED'
+  | 'ACCEPTED'
+  | 'IN_PROGRESS'
+  | 'COMPLETED'
+  | 'FAILED'
+  | 'CANCELLED';
+
+export type DaemonLifecycleState = 'UNINITIALIZED' | 'READY';
+
+export type RelayLifecycleState =
+  | 'UNINITIALIZED'
+  | 'NONE_CONFIGURED'
+  | 'CONNECTING'
+  | 'CONNECTED'
+  | 'FAILED_OVER';
 
 export interface IdentityDto {
   peerId: string;
@@ -14,6 +29,19 @@ export interface ContactDto {
   displayName: string | null;
   verified: boolean;
   addedAt: number;
+}
+
+export interface ContactAddResponseDto extends ContactDto {
+  conversationId?: string;
+  warnings?: string[];
+}
+
+export interface SafetyNumberDto {
+  peerId: string;
+  verified: boolean;
+  signalIdentityBound: boolean;
+  safetyNumber: string;
+  groups: string[];
 }
 
 export interface ConversationDto {
@@ -32,14 +60,35 @@ export interface MessageDto {
   contentType: string;
   content: string;
   state: DeliveryState;
+  failureReason?: string;
+}
+
+export interface MessagesHistoryPageDto {
+  messages: MessageDto[];
+  nextBefore: string | null;
+}
+
+export interface SendMessageResponseDto {
+  messageId: string;
+  state: DeliveryState;
+  failureReason?: string;
+}
+
+export interface SendFileResponseDto {
+  transferId: string;
+  failureReason?: string;
 }
 
 export interface NetworkStatusDto {
-  peerId: string;
+  state?: DaemonLifecycleState;
+  peerId: string | null;
   displayName: string | null;
   listenAddresses: string[];
   relayConnected: boolean;
   connectedPeerCount: number;
+  relayState?: RelayLifecycleState | string;
+  activeRelay?: string | null;
+  lastDiscoveryPublishAt?: number | null;
 }
 
 export interface ConnectedPeerDto {
@@ -47,6 +96,8 @@ export interface ConnectedPeerDto {
   displayName: string | null;
   lastSeen: number;
   hasSession: boolean;
+  pathStatus?: 'DIRECT' | 'RELAYED' | 'UNKNOWN' | 'UNREACHABLE' | string;
+  connected?: boolean;
 }
 
 export interface FileOfferDto {
@@ -71,6 +122,7 @@ export interface OutgoingTransferDto {
   totalChunks: number;
   state: TransferState;
   startedAt: number;
+  failureReason?: string;
 }
 
 export interface DaemonConnectionProfile {
@@ -91,9 +143,23 @@ export interface ConnectionStatus {
 
 export type DaemonEvent =
   | { event: 'message.received'; payload: MessageDto }
-  | { event: 'message.deliveryStateChanged'; payload: { messageId: string; state: DeliveryState } }
-  | { event: 'file.offerReceived'; payload: { transferId: string; senderPeerId: string; fileName: string; fileSize: number } }
-  | { event: 'transfer.progress'; payload: { transferId: string; chunksReceived: number; totalChunks: number; state: TransferState } }
+  | {
+      event: 'message.deliveryStateChanged';
+      payload: { messageId: string; state: DeliveryState; failureReason?: string };
+    }
+  | {
+      event: 'file.offerReceived';
+      payload: { transferId: string; senderPeerId: string; fileName: string; fileSize: number };
+    }
+  | {
+      event: 'transfer.progress';
+      payload: {
+        transferId: string;
+        chunksReceived: number;
+        totalChunks: number;
+        state: TransferState;
+      };
+    }
   | { event: 'network.statusChanged'; payload: NetworkStatusDto };
 
 export interface SelectedFileResult {
@@ -114,6 +180,7 @@ export interface P2pBridgeApi {
   callRpc: <T = unknown>(method: string, params?: Record<string, unknown>) => Promise<T>;
   pickFileToSend: () => Promise<SelectedFileResult>;
   pickSaveDestination: (defaultFileName: string) => Promise<SaveFileResult>;
+  getDroppedFilePath: (file: File) => string | null;
   copyText: (text: string) => Promise<void>;
   onConnectionStatus: (listener: (status: ConnectionStatus) => void) => () => void;
   onDaemonEvent: (listener: (event: DaemonEvent) => void) => () => void;

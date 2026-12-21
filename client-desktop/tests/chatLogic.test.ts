@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest';
 import {
   applyDeliveryStateUpdate,
   decodeInvitePayload,
+  describeFailureReason,
   directConversationId,
   mergeChatThreads,
+  normalizeHistoryResponse,
   resolveDirectPeerId,
   upsertOrderedMessage
 } from '../shared/chatLogic';
@@ -81,6 +83,31 @@ describe('monotonic delivery state updates & HLC ordering', () => {
     // Re-upserting an older state snapshot from history should not regress DELIVERED -> SENT.
     list = upsertOrderedMessage(list, { ...baseMsg, state: 'SENT' });
     expect(list[1].state).toBe('DELIVERED');
+  });
+
+  it('tracks failureReason on FAILED and clears it when retried to SENT', () => {
+    const sending: MessageDto = { ...baseMsg, state: 'SENDING' };
+    const failed = applyDeliveryStateUpdate([sending], 'm1', 'FAILED', 'RELAY_MISMATCH');
+    expect(failed[0].state).toBe('FAILED');
+    expect(failed[0].failureReason).toBe('RELAY_MISMATCH');
+    expect(describeFailureReason(failed[0].failureReason)).toContain('Different relay');
+
+    const retried = applyDeliveryStateUpdate(failed, 'm1', 'SENT');
+    expect(retried[0].state).toBe('SENT');
+    expect(retried[0].failureReason).toBeUndefined();
+  });
+
+  it('normalizes F-11c paginated history responses and legacy arrays', () => {
+    const page = normalizeHistoryResponse({
+      messages: [baseMsg],
+      nextBefore: '0000001700000000002-0000000000-a'
+    });
+    expect(page.messages).toHaveLength(1);
+    expect(page.nextBefore).toBe('0000001700000000002-0000000000-a');
+
+    const legacy = normalizeHistoryResponse([baseMsg]);
+    expect(legacy.messages).toHaveLength(1);
+    expect(legacy.nextBefore).toBeNull();
   });
 });
 

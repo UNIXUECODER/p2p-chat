@@ -249,7 +249,8 @@ export function parseDaemonEvent(method: string, params: Record<string, unknown>
         event: 'message.deliveryStateChanged',
         payload: {
           messageId: String(params.messageId),
-          state: String(params.state) as DeliveryState
+          state: String(params.state) as DeliveryState,
+          failureReason: typeof params.failureReason === 'string' ? params.failureReason : undefined
         }
       };
     case 'event.file.offerReceived':

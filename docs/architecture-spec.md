@@ -390,17 +390,19 @@ The Electron app connects to `ws://127.0.0.1:<port>/v1` on launch. Requests/resp
 |---|---|---|---|
 | `identity.create` | `{ displayName }` | `Identity` | M6g-4 |
 | `identity.get` | `{}` | `Identity` | M6g-4 |
-| `contacts.add` | `{ inviteCode }` | `Contact` | M6g-2 / M6g-4 |
+| `contacts.add` | `{ inviteCode }` | `Contact` + `{ conversationId, warnings? }` | M6g-2 / M6g-4 / F-11b |
 | `contacts.list` | `{}` | `Contact[]` | M6g-1 / M6g-4 |
 | `conversations.list` | `{}` | `Conversation[]` | M6g-1 / M6g-4 |
 | `conversations.createGroup` | `{ name, memberIds[] }` | `Conversation` | **M8** (CRDT + sender-key) |
-| `messages.send` | `{ conversationId, contentType, content }` | `{ messageId }` | M6g-2 / M6g-4 |
-| `messages.history` | `{ conversationId, cursor, limit }` | `Message[]` | M6g-4 |
-| `files.send` | `{ conversationId, filePath }` | `{ transferId }` | M6g-3 / M6g-4 |
+| `messages.send` | `{ conversationId, contentType, content }` | `{ messageId, state, failureReason? }` | M6g-2 / M6g-4 / F-8a / F-11f |
+| `messages.retry` | `{ messageId }` | `{ messageId, state, failureReason? }` | F-8b |
+| `messages.markRead` | `{ conversationId, upToHlcTimestamp? }` | `{ markedCount, hlcTimestamp }` | F-4 / F-11f |
+| `messages.history` | `{ conversationId, before?, limit? }` | `{ messages: Message[], nextBefore }` | M6g-4 / F-11c |
+| `files.send` | `{ conversationId, filePath }` | `{ transferId, failureReason? }` | M6g-3 / M6g-4 / F-11f |
 | `files.accept` | `{ transferId, savePath }` | `{}` | M6g-3 / M6g-4 |
-| `files.cancel` | `{ transferId }` | `{}` | **M7** (needs UI-driven interruption) |
-| `network.status` | `{}` | `NetworkStatus` | M6g-4 |
-| `network.connectedPeers` | `{}` | `PeerInfo[]` | M6g-2 / M6g-4 |
+| `files.cancel` | `{ transferId }` | `{}` | F-11f |
+| `network.status` | `{}` | `NetworkStatus` (`state`: `UNINITIALIZED`\|`READY`, ...) | M6g-4 / A-4f / F-11a |
+| `network.connectedPeers` | `{}` | `PeerInfo[]` (`pathStatus`, `connected`, ...) | M6g-2 / M6g-4 / F-11e |
 
 **Invite code format (resolved post-M6f):** `contacts.add`'s `inviteCode` parameter is a base64url-encoded JSON payload: `{ "p": "<libp2p peer ID>", "d": "<discovery/relay multiaddr>", "n": "<display name>" }`. Only `p` is required. The code does *not* contain a pre-key bundle — bundle exchange happens via signed discovery records (M6f), not the invite code itself. See `docs/M6g-gap-analysis-and-plan.md §2.1` for the full resolution flow.
 

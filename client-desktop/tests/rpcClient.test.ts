@@ -112,9 +112,19 @@ describe('DaemonRpcClient', () => {
       params: { transferId: 't1', senderPeerId: 'b', fileName: 'photo.png', fileSize: 2048 }
     });
 
-    expect(events).toHaveLength(2);
+    socket.triggerMessage({
+      jsonrpc: '2.0',
+      method: 'event.message.deliveryStateChanged',
+      params: { messageId: 'm2', state: 'FAILED', failureReason: 'RELAY_MISMATCH' }
+    });
+
+    expect(events).toHaveLength(3);
     expect(events[0]).toMatchObject({ event: 'message.received', payload: { messageId: 'm1', content: 'hello' } });
     expect(events[1]).toMatchObject({ event: 'file.offerReceived', payload: { transferId: 't1', fileName: 'photo.png' } });
+    expect(events[2]).toMatchObject({
+      event: 'message.deliveryStateChanged',
+      payload: { messageId: 'm2', state: 'FAILED', failureReason: 'RELAY_MISMATCH' }
+    });
 
     socket.triggerDrop(1006, 'connection lost');
     expect(disconnects).toHaveLength(1);

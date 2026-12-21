@@ -52,20 +52,26 @@ Only the first entry of `relays` is used for now.
 ## Drive it from the command line
 
 ```
+./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/a init Alice"
+./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/b init Bob"
 ./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/b invite"
 ./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/a add <invite-code-from-b>"
 ./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/a send <b-peer-id> hello there"
+./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/a safety <b-peer-id>"
 ./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/b history <a-peer-id>"
 ./gradlew -q :node-daemon:rpc -Prpcargs="--data-dir C:/p2p/b --watch 60 listen"     # live events
 ```
 
-Commands: `status identity invite contacts convs add send history sendfile accept listen raw`.
+Commands: `status init identity invite contacts convs add verify safety send retry history sendfile accept cancel listen raw`.
 `--port` selects the daemon (default 9400); the token is read from `<data-dir>/rpc-token`.
 Paths given to the Gradle `-P` properties must not contain spaces.
 
-## Known limitations & notes
+## Deploying a cross-network cloud relay
 
-- First run auto-creates the identity; the "create it over RPC" flow is plan item F-11a.
-- An invite's own discovery address (`d`) is currently ignored by `DaemonMain` lookups, which query the daemon's configured relay (A-4b / A-4d item 1).
-- Logging is plain `System.out`; JSON-RPC handlers run on the WebSocket I/O thread (F-12).
-- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V006` and relay spool schema `V002` (`ADR-0002`): restart `relay-server` and all `node-daemon` processes on the same build together.
+See [`docs/relay-deployment.md`](relay-deployment.md) for one-command Docker Compose (`Dockerfile` + `docker-compose.yml`) and bare-metal VPS instructions using `--public-host` / `P2PCHAT_RELAY_PUBLIC_HOST`.
+
+## Architecture & protocol notes
+
+- Fresh data directories boot in `UNINITIALIZED` mode until `identity.create` is invoked via the Desktop UI onboarding modal or `DaemonRpcCli init <displayName>` (`F-11a`).
+- Multi-relay failover (`RelayManager`) and per-invite discovery lookups (`DiscoveryClientPool`) are active (`A-4b`, `A-4d`), and JSON-RPC handlers run on an isolated Netty `DefaultEventExecutorGroup` (`F-12`) with Logback token scrubbing (`F-11d`).
+- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V007` and relay spool schema `V003` (`ADR-0002`): restart `relay-server` and all `node-daemon` processes on the same build together.

@@ -1,11 +1,12 @@
 import React from 'react';
-import { formatBytes, shortPeerId } from '../../shared/chatLogic';
+import { describeFailureReason, formatBytes, shortPeerId } from '../../shared/chatLogic';
 import type { FileOfferDto, OutgoingTransferDto, TransferState } from '../../shared/types';
 
 interface TransferTrayProps {
   incoming: FileOfferDto[];
   outgoing: OutgoingTransferDto[];
   onAccept: (offer: FileOfferDto) => Promise<void>;
+  onCancel: (transferId: string) => Promise<void>;
   onDismiss: (transferId: string) => void;
 }
 
@@ -16,10 +17,15 @@ function renderProgress(chunks: number, total: number, state: TransferState): nu
   return total > 0 ? Math.min(100, Math.round((chunks / total) * 100)) : 0;
 }
 
+function isTerminal(state: TransferState): boolean {
+  return state === 'COMPLETED' || state === 'FAILED' || state === 'CANCELLED';
+}
+
 export const TransferTray: React.FC<TransferTrayProps> = ({
   incoming,
   outgoing,
   onAccept,
+  onCancel,
   onDismiss
 }) => {
   if (incoming.length === 0 && outgoing.length === 0) {
@@ -31,58 +37,87 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
       {incoming.map((offer) => {
         const pct = renderProgress(offer.chunksReceived, offer.totalChunks, offer.state);
         const canAccept = offer.state === 'OFFERED';
-        const isDone = offer.state === 'COMPLETED' || offer.state === 'FAILED' || offer.state === 'CANCELLED';
+        const done = isTerminal(offer.state);
 
         return (
           <div key={offer.transferId} className="transfer-card">
             <div className="transfer-info">
               <div className="transfer-header-row">
-                <div className="transfer-name">
-                  Incoming: {offer.fileName} ({formatBytes(offer.fileSize)})
+                <div className="transfer-name" title={offer.fileName}>
+                  ↓ {offer.fileName} <span className="transfer-size">({formatBytes(offer.fileSize)})</span>
                 </div>
                 <span className={`transfer-badge ${offer.state}`}>{offer.state}</span>
               </div>
               <div className="transfer-sub">
                 From {shortPeerId(offer.senderPeerId)}
-                {offer.totalChunks > 0 ? ` • ${offer.chunksReceived}/${offer.totalChunks} chunks` : ''}
+                {offer.totalChunks > 0
+                  ? ` • ${offer.chunksReceived}/${offer.totalChunks} chunks (${pct}%)`
+                  : ''}
+                {offer.savePath && offer.state === 'COMPLETED' ? ` • Saved to ${offer.savePath}` : ''}
               </div>
-              {offer.state === 'IN_PROGRESS' && (
+              {(offer.state === 'IN_PROGRESS' || offer.state === 'ACCEPTED') && (
                 <div className="progress-bar">
                   <div className="progress-fill" style={{ width: `${pct}%` }} />
                 </div>
               )}
             </div>
-            {canAccept && (
-              <button type="button" className="primary" onClick={() => void onAccept(offer)}>
-                Accept & Save...
-              </button>
-            )}
-            {isDone && (
-              <button type="button" onClick={() => onDismiss(offer.transferId)}>
-                Dismiss
-              </button>
-            )}
+            <div className="transfer-actions">
+              {canAccept && (
+                <>
+                  <button type="button" className="primary" onClick={() => void onAccept(offer)}>
+                    Accept & Save…
+                  </button>
+                  <button
+                    type="button"
+                    className="btn-danger-ghost"
+                    onClick={() => void onCancel(offer.transferId)}
+                  >
+                    Decline
+                  </button>
+                </>
+              )}
+              {!canAccept && !done && (
+                <button
+                  type="button"
+                  className="btn-danger-ghost"
+                  onClick={() => void onCancel(offer.transferId)}
+                >
+                  Cancel
+                </button>
+              )}
+              {done && (
+                <button type="button" onClick={() => onDismiss(offer.transferId)}>
+                  Dismiss
+                </button>
+              )}
+            </div>
           </div>
         );
       })}
 
       {outgoing.map((tx) => {
         const pct = renderProgress(tx.chunksReceived, tx.totalChunks, tx.state);
-        const canDismiss = tx.state === 'OFFERED' || tx.state === 'COMPLETED' || tx.state === 'FAILED' || tx.state === 'CANCELLED';
+        const done = isTerminal(tx.state);
 
         return (
           <div key={tx.transferId} className="transfer-card">
             <div className="transfer-info">
               <div className="transfer-header-row">
-                <div className="transfer-name">Sending: {tx.fileName}</div>
-                <span className={`transfer-badge ${tx.state}`}>{tx.state}</span>
+                <div className="transfer-name" title={tx.filePath}>
+                  ↑ {tx.fileName}
+                </div>
+                <span className={`transfer-badge ${tx.failureReason ? 'FAILED' : tx.state}`}>
+                  {tx.failureReason ? 'OFFER UNDELIVERED' : tx.state}
+                </span>
               </div>
               <div className="transfer-sub">
-                {tx.state === 'OFFERED'
-                  ? 'Waiting for peer to accept...'
-                  : tx.totalChunks > 0
-                    ? `${tx.chunksReceived}/${tx.totalChunks} chunks sent`
-                    : tx.state}
+                {tx.failureReason
+                  ? describeFailureReason(tx.failureReason)
+                  : tx.state === 'OFFERED'
+                    ? 'Encrypted offer sent — waiting for peer to accept…'
+                    : tx.totalChunks > 0
+                      ? `${tx.chunksReceived}/${tx.totalChunks} chunks encrypted & sent (${pct}%)`
+                      : tx.state}
               </div>
               {tx.state === 'IN_PROGRESS' && (
                 <div className="progress-bar">
@@ -90,11 +125,22 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
                 </div>
               )}
             </div>
-            {canDismiss && (
-              <button type="button" onClick={() => onDismiss(tx.transferId)}>
-                Dismiss
-              </button>
-            )}
+            <div className="transfer-actions">
+              {!done && (
+                <button
+                  type="button"
+                  className="btn-danger-ghost"
+                  onClick={() => void onCancel(tx.transferId)}
+                >
+                  Cancel
+                </button>
+              )}
+              {done && (
+                <button type="button" onClick={() => onDismiss(tx.transferId)}>
+                  Dismiss
+                </button>
+              )}
+            </div>
           </div>
         );
       })}
