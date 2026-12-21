@@ -301,7 +301,12 @@ public final class DaemonMain {
             Deque<AutoCloseable> resources,
             Object resourcesLock,
             Logger logger) throws Exception {
-        byte[] identitySeed = new JavaIdentityService(dataDir, vaultMasterKey).rawPrivateKeySeed();
+        int initialResourceCount;
+        synchronized (resourcesLock) {
+            initialResourceCount = resources.size();
+        }
+        try {
+            byte[] identitySeed = new JavaIdentityService(dataDir, vaultMasterKey).rawPrivateKeySeed();
         byte[] rawPublicKey = Ed25519RecordKeys.rawPublicKeyFromX509(identity.publicKey());
 
         SignalIdentity signalIdentity = SignalIdentityVault.loadOrCreate(dataDir, vaultMasterKey);
@@ -463,6 +468,18 @@ public final class DaemonMain {
                 : "relay: none (direct-only)", initialRelay);
         logger.info("invite code: {}", inviteCode);
         return sessions.localPeerId();
+        } catch (Exception e) {
+            synchronized (resourcesLock) {
+                while (resources.size() > initialResourceCount) {
+                    try {
+                        resources.pop().close();
+                    } catch (Exception closeEx) {
+                        logger.warn("error while rolling back daemon resource after failed startup", closeEx);
+                    }
+                }
+            }
+            throw e;
+        }
     }
 
     private static void pushResource(Deque<AutoCloseable> resources, Object lock, AutoCloseable closeable) {

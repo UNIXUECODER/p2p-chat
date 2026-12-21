@@ -1168,7 +1168,7 @@ public final class SessionManager implements AutoCloseable {
                 SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
                 // F-6: prefer verified discovery route over peer-supplied init.senderAddress().
                 String replyDirect = preferredInboundDialAddress(sender, init.senderAddress(), "handshake reply");
-                sendHandshakeHello(remote, sender.value(), replyDirect, null,
+                sendHandshakeHello(remote, sender.value(), replyDirect, lookupRelayMultiaddr(sender),
                         new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(sender)));
             }
             case HandshakeResponsePayload response -> {
@@ -1262,7 +1262,8 @@ public final class SessionManager implements AutoCloseable {
             }
             // F-6: prefer verified discovery route over message-embedded senderAddress().
             String receiptAddress = preferredInboundDialAddress(sender, chat.senderAddress(), "delivery receipt");
-            sendOutbound(sender, receiptAddress, null, EncryptedFrameCodec.encode(receiptFrame), "delivery receipt");
+            sendOutbound(sender, receiptAddress, lookupRelayMultiaddr(sender),
+                    EncryptedFrameCodec.encode(receiptFrame), "delivery receipt");
         } catch (Exception e) {
             log.warn("failed to send delivery receipt to {}", sender, e);
         }
@@ -1454,7 +1455,12 @@ public final class SessionManager implements AutoCloseable {
             PeerId targetPeerId, String directMultiaddr, String relayMultiaddr,
             byte[] wire, String purpose, long trackingId) {
         String allowedDirect = dialPolicy.filterRoute(targetPeerId, directMultiaddr, purpose);
-        if (isRelayMismatch(relayMultiaddr)) {
+        boolean useForeignPool = isRelayMismatch(relayMultiaddr)
+                || (this.foreignRelayPool != null
+                        && activeRelayMultiaddr() == null
+                        && relayMultiaddr != null
+                        && !relayMultiaddr.isBlank());
+        if (useForeignPool) {
             ForeignRelayPool pool = this.foreignRelayPool;
             if (pool == null) {
                 return outbound.sendDirectOnly(allowedDirect, targetPeerId.value(), wire);
@@ -1489,6 +1495,26 @@ public final class SessionManager implements AutoCloseable {
                 verifiedRoute != null ? verifiedRoute.directMultiaddr() : null,
                 embeddedAddress,
                 purpose);
+    }
+
+    private String lookupRelayMultiaddr(PeerId peer) {
+        if (peer == null) {
+            return null;
+        }
+        Function<PeerId, PeerRoute> lookup = routeLookup;
+        if (lookup != null) {
+            PeerRoute route = lookup.apply(peer);
+            if (route != null && route.relayMultiaddr() != null && !route.relayMultiaddr().isBlank()) {
+                return route.relayMultiaddr();
+            }
+        }
+        if (storage != null) {
+            PeerRoute stored = storage.getPeerRoute(peer);
+            if (stored != null && stored.relayMultiaddr() != null && !stored.relayMultiaddr().isBlank()) {
+                return stored.relayMultiaddr();
+            }
+        }
+        return null;
     }
 
     private boolean isRelayMismatch(String contactRelayMultiaddr) {

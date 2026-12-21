@@ -23,6 +23,7 @@ import com.p2pchat.daemon.ws.WebSocketTextHandler;
 import com.p2pchat.crypto.PreKeyBundleCodec;
 import com.p2pchat.discovery.DiscoveryHandles;
 import com.p2pchat.discovery.Ed25519RecordKeys;
+import com.p2pchat.messaging.wire.ChatMessagePayload;
 import com.p2pchat.identity.Identity;
 import com.p2pchat.identity.IdentityService;
 import com.p2pchat.identity.IdentityNotFoundException;
@@ -51,6 +52,7 @@ import org.signal.libsignal.protocol.state.PreKeyBundle;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.SecureRandom;
 import java.time.Duration;
@@ -492,6 +494,8 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 }
                 this.lifecycleState = DaemonLifecycleState.READY;
             } catch (Exception e) {
+                this.activeVaultMasterKey = null;
+                rollbackIdentityFiles();
                 return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
                         request.id(), JsonRpcError.internalError("failed to initialize daemon after identity creation: " + e.getMessage())));
             }
@@ -499,6 +503,21 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         onNetworkStatusChanged();
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
                 request.id(), RpcJsonMapper.identityJson(identity, canonicalPeerId)));
+    }
+
+    private void rollbackIdentityFiles() {
+        if (dataDir == null) {
+            return;
+        }
+        for (String name : List.of(
+                "identity.pub", "identity.key", "identity.meta",
+                "signal-identity.key", "signal-identity.reg", "vault.master")) {
+            try {
+                Files.deleteIfExists(dataDir.resolve(name));
+            } catch (Exception deleteEx) {
+                log.warn("failed to remove partial identity file {} during rollback", name, deleteEx);
+            }
+        }
     }
 
     private CompletableFuture<JsonRpcResponse> handleVaultStatus(JsonRpcRequest request) {
@@ -653,26 +672,37 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         }
 
         String activeDiscovery = inviteDiscoveryAddressSupplier.get();
-        CompletableFuture<Boolean> availabilityCheck;
         if (activeDiscovery != null && !activeDiscovery.isBlank() && contactService != null) {
-            availabilityCheck = contactService.resolveHandle(normalized, activeDiscovery)
-                    .handle((resolved, err) -> resolved == null || resolved.peerId().equals(ownPeerId));
-        } else {
-            availabilityCheck = CompletableFuture.completedFuture(true);
+            return contactService.resolveHandle(normalized, activeDiscovery)
+                    .handle((resolved, err) -> {
+                        if (err != null) {
+                            Throwable cause = err instanceof CompletionException && err.getCause() != null
+                                    ? err.getCause() : err;
+                            DaemonErrorCode code = cause instanceof ContactService.RouteVerificationException
+                                    ? DaemonErrorCode.MALFORMED_RECORD
+                                    : DaemonErrorCode.RELAY_UNAVAILABLE;
+                            return (JsonRpcResponse) new JsonRpcResponse.Error(
+                                    request.id(),
+                                    JsonRpcError.of(code,
+                                            cause.getMessage() != null ? cause.getMessage() : "handle lookup failed"));
+                        }
+                        if (resolved != null && !resolved.peerId().equals(ownPeerId)) {
+                            return (JsonRpcResponse) new JsonRpcResponse.Error(
+                                    request.id(),
+                                    JsonRpcError.of(DaemonErrorCode.HANDLE_TAKEN,
+                                            "handle @" + normalized + " is already claimed on the active discovery server"));
+                        }
+                        storage.setDaemonState("identity.handle", normalized);
+                        discoveryRepublishTrigger.run();
+                        return new JsonRpcResponse.Success(
+                                request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized));
+                    });
         }
 
-        return availabilityCheck.thenApply(available -> {
-            if (!Boolean.TRUE.equals(available)) {
-                return (JsonRpcResponse) new JsonRpcResponse.Error(
-                        request.id(),
-                        JsonRpcError.of(DaemonErrorCode.HANDLE_TAKEN,
-                                "handle @" + normalized + " is already claimed on the active discovery server"));
-            }
-            storage.setDaemonState("identity.handle", normalized);
-            discoveryRepublishTrigger.run();
-            return new JsonRpcResponse.Success(
-                    request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized));
-        });
+        storage.setDaemonState("identity.handle", normalized);
+        discoveryRepublishTrigger.run();
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized)));
     }
 
     private PeerId resolveCanonicalPeerId(Identity identity) {
@@ -821,6 +851,18 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         PeerId peerId = parsePeerIdParam(request, "peerId");
         boolean verified = request.optionalBoolean("verified", true);
         if (!storage.setContactVerified(peerId, verified)) {
+            if (storage.getContact(peerId) == null) {
+                PeerRoute route = routingTable != null ? routingTable.get(peerId) : null;
+                boolean knownInbound = route != null || (sessionManager != null && sessionManager.hasSession(peerId));
+                if (knownInbound) {
+                    String name = (route != null && route.displayName() != null && !route.displayName().isBlank())
+                            ? route.displayName()
+                            : peerId.value();
+                    storage.saveContact(new Contact(peerId, name, verified, clock.getAsLong()));
+                    return CompletableFuture.completedFuture(
+                            new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactJson(storage.getContact(peerId))));
+                }
+            }
             return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
                     request.id(),
                     JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
@@ -972,6 +1014,10 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             // See class Javadoc's "contentType is currently rejected" note.
             throw new JsonRpcParamException(
                     "\"contentType\" must currently be \"text/plain\" -- SessionManager does not yet support other content types");
+        }
+        if (content.getBytes(java.nio.charset.StandardCharsets.UTF_8).length > ChatMessagePayload.MAX_CONTENT_BYTES) {
+            throw new JsonRpcParamException(
+                    "\"content\" exceeds maximum size of " + ChatMessagePayload.MAX_CONTENT_BYTES + " bytes");
         }
 
         PeerId targetPeerId = resolveOtherPartyOfDirectConversation(conversationId);

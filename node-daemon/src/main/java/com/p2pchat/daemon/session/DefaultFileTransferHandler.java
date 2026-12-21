@@ -474,8 +474,9 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                         route != null ? route.directMultiaddr() : null,
                         transfer.senderAddress,
                         "zero-byte file completion ack");
+                String relayAddress = route != null ? route.relayMultiaddr() : null;
                 encryptAndSend.encryptAndSend(
-                        transfer.senderPeerId, dialAddress, null, new FileChunkRequestPayload(transferId, new int[0]));
+                        transfer.senderPeerId, dialAddress, relayAddress, new FileChunkRequestPayload(transferId, new int[0]));
             }
             completeTransfer(transferId, transfer);
             return;
@@ -576,7 +577,8 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                         route != null ? route.directMultiaddr() : null,
                         transfer.senderAddress,
                         "file chunk request");
-                encryptAndSend.encryptAndSend(transfer.senderPeerId, dialAddress, null, request);
+                String relayAddress = route != null ? route.relayMultiaddr() : null;
+                encryptAndSend.encryptAndSend(transfer.senderPeerId, dialAddress, relayAddress, request);
             } finally {
                 synchronized (transfer) {
                     transfer.dispatchingWindow = false;
@@ -634,8 +636,9 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                         route != null ? route.directMultiaddr() : null,
                         transfer.senderAddress,
                         "file chunk window retry");
+                String relayAddress = route != null ? route.relayMultiaddr() : null;
                 encryptAndSend.encryptAndSend(
-                        transfer.senderPeerId, dialAddress, null, new FileChunkRequestPayload(transferId, toRetry));
+                        transfer.senderPeerId, dialAddress, relayAddress, new FileChunkRequestPayload(transferId, toRetry));
                 retried++;
             }
         }
@@ -762,11 +765,15 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                         if (storage != null) {
                             storage.updateTransferState(request.transferId(), TransferState.COMPLETED);
                         }
-                    } else if (storage != null) {
-                        storage.updateTransferState(request.transferId(), TransferState.IN_PROGRESS);
+                        eventListener.onFileTransferProgress(
+                                request.transferId(), transfer.totalChunks, transfer.totalChunks, TransferState.COMPLETED);
+                    } else {
+                        if (storage != null) {
+                            storage.updateTransferState(request.transferId(), TransferState.IN_PROGRESS);
+                        }
+                        eventListener.onFileTransferProgress(
+                                request.transferId(), current, transfer.totalChunks, TransferState.IN_PROGRESS);
                     }
-                    eventListener.onFileTransferProgress(
-                            request.transferId(), transfer.totalChunks, transfer.totalChunks, TransferState.COMPLETED);
                 } else if (storage != null) {
                     storage.updateTransferState(request.transferId(), TransferState.IN_PROGRESS);
                 }

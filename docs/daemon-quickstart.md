@@ -1,7 +1,7 @@
 # Running the daemon (`DaemonMain`)
 
 `DaemonMain` is the real entry point: no positional arguments, everything from a config file.
-The milestone demo `Main` classes still exist and are unchanged.
+The historical milestone demo `Main` classes now live in the `:tools-demos` module.
 
 ## Start a relay (once, on a machine both peers can reach)
 
@@ -18,9 +18,11 @@ the relay machine's real address (e.g. `/ip4/192.168.1.20/tcp/9100/p2p/<relay-pe
 ./gradlew :node-daemon:runDaemon -Pdaemonargs="--relay /ip4/192.168.1.20/tcp/9100/p2p/<relay-peer-id>"
 ```
 
-First run creates `~/.p2p-chat/config.json` (Windows: `%USERPROFILE%\.p2p-chat\`) with defaults,
-creates an identity (display name from `identity.displayName`, default `anonymous`), and prints:
-peer id, listen address, RPC URL, token file, and **your invite code**.
+First run creates `~/.p2p-chat/config.json` (Windows: `%USERPROFILE%\.p2p-chat\`) with defaults and
+boots in `UNINITIALIZED` mode until `identity.create` is called (via the Desktop UI onboarding modal
+or `DaemonRpcCli init <displayName>`). If a vault passphrase is set, subsequent runs boot in `LOCKED`
+mode until unlocked via `vault.unlock` (or `--vault-passphrase` / `P2PCHAT_VAULT_PASSPHRASE`). Once
+`READY`, the daemon prints peer id, listen address, RPC URL, token file, and **your invite code**.
 
 Two daemons on one machine need separate data dirs and ports, and, if the machine has no LAN
 address, `-PallowLoopback=true`:
@@ -47,7 +49,8 @@ address, `-PallowLoopback=true`:
 
 Precedence: command-line flag > environment (`P2PCHAT_CONFIG`, `P2PCHAT_DATA_DIR`) > file > default.
 Unknown keys are ignored with a warning; a newer `configVersion` is refused; every error names the key.
-Only the first entry of `relays` is used for now.
+Multi-relay failover is handled by `RelayManager` (persisting the active relay in `daemon_state`), and
+outbound cross-relay delivery to contacts homed on other relays is handled via `ForeignRelayPool`.
 
 ## Drive it from the command line
 
@@ -74,4 +77,4 @@ See [`docs/relay-deployment.md`](relay-deployment.md) for one-command Docker Com
 
 - Fresh data directories boot in `UNINITIALIZED` mode until `identity.create` is invoked via the Desktop UI onboarding modal or `DaemonRpcCli init <displayName>` (`F-11a`).
 - Multi-relay failover (`RelayManager`) and per-invite discovery lookups (`DiscoveryClientPool`) are active (`A-4b`, `A-4d`), and JSON-RPC handlers run on an isolated Netty `DefaultEventExecutorGroup` (`F-12`) with Logback token scrubbing (`F-11d`).
-- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V007` and relay spool schema `V003` (`ADR-0002`): restart `relay-server` and all `node-daemon` processes on the same build together.
+- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V008` and relay spool schema `V003` (`ADR-0002`): restart `relay-server` and all `node-daemon` processes on the same build together.

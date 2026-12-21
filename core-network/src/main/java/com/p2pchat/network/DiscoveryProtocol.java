@@ -65,7 +65,11 @@ public class DiscoveryProtocol extends ProtocolHandler<DiscoveryController> {
 
     private static class Initiator implements ProtocolMessageHandler<ByteBuf>, DiscoveryController {
         final CompletableFuture<DiscoveryController> activeFuture = new CompletableFuture<>();
-        private final ScheduledExecutorService timeoutScheduler = Executors.newSingleThreadScheduledExecutor();
+        private final ScheduledExecutorService timeoutScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
+            Thread t = new Thread(r, "discovery-lookup-timeout");
+            t.setDaemon(true);
+            return t;
+        });
         private Stream stream;
         // AtomicReference rather than a plain volatile field: onMessage (a Netty I/O
         // thread) and the timeout scheduler (a separate thread) both need to

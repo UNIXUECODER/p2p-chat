@@ -682,6 +682,83 @@ class JsonRpcRouterTest {
         assertThat(storage.getContact(bobId).verified()).isTrue();
     }
 
+    @Test
+    void contactsVerifyCreatesVerifiedContactForKnownInboundPeerAndRejectsUnknownPeer() {
+        PeerId inboundPeer = new PeerId("12D3KooWInboundRouteOnly111111111111111111111111");
+        routingTable.upsert(new PeerRoute(
+                inboundPeer, "/ip4/192.168.1.44/tcp/9300/p2p/" + inboundPeer.value(),
+                null, "Inbound Alice", null, 2_000L));
+        assertThat(storage.getContact(inboundPeer)).isNull();
+
+        String verifyInbound = send("{\"jsonrpc\":\"2.0\",\"id\":20,\"method\":\"contacts.verify\",\"params\":"
+                + "{\"peerId\":\"" + inboundPeer.value() + "\",\"verified\":true}}");
+        assertThat(verifyInbound).doesNotContain("\"error\"")
+                .contains("\"verified\":true")
+                .contains("\"displayName\":\"Inbound Alice\"");
+        assertThat(storage.getContact(inboundPeer)).isNotNull();
+        assertThat(storage.getContact(inboundPeer).verified()).isTrue();
+
+        PeerId unknownPeer = new PeerId("12D3KooWCompletelyUnknown11111111111111111111111");
+        String verifyUnknown = send("{\"jsonrpc\":\"2.0\",\"id\":21,\"method\":\"contacts.verify\",\"params\":"
+                + "{\"peerId\":\"" + unknownPeer.value() + "\",\"verified\":true}}");
+        assertThat(verifyUnknown).contains("\"code\":-32007");
+    }
+
+    @Test
+    void identitySetHandleReturnsRelayUnavailableWhenLookupFailsWithoutPersistingHandle() {
+        identityService.createIdentity("Alice");
+        router.setInviteDiscoveryAddressSupplier(() -> "/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWRelayDown");
+        discoveryLookup = (addr, target) -> CompletableFuture.failedFuture(new java.io.IOException("relay unreachable"));
+
+        String resp = send("{\"jsonrpc\":\"2.0\",\"id\":22,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@alice\"}}");
+        assertThat(resp).contains("\"error\"").contains("\"code\":-32001");
+        assertThat(storage.getDaemonState("identity.handle")).isNull();
+    }
+
+    @Test
+    void messagesSendRejectsContentExceedingMaxContentBytes() {
+        PeerId bobId = new PeerId("12D3KooWBobLargeMsg1111111111111111111111111111");
+        String conversationId = "direct-" + bobId.value() + "-" + OWN_PEER_ID;
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobId.value(), 1L));
+        String oversized = "a".repeat(com.p2pchat.messaging.wire.ChatMessagePayload.MAX_CONTENT_BYTES + 1);
+
+        String resp = send("{\"jsonrpc\":\"2.0\",\"id\":23,\"method\":\"messages.send\",\"params\":"
+                + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"" + oversized + "\"}}");
+        assertThat(resp).contains("\"error\"").contains("\"code\":-32602");
+        assertThat(storage.queryMessagesBefore(conversationId, null, 10).messages()).isEmpty();
+    }
+
+    @Test
+    void identityCreateRollsBackPartialIdentityFilesWhenInitializerFails() throws Exception {
+        Path freshDir = java.nio.file.Files.createDirectory(tempDir.resolve("rollback-init"));
+        var realIdentity = new com.p2pchat.identity.JavaIdentityService(freshDir);
+        AtomicInteger attempts = new AtomicInteger();
+        JsonRpcRouter uninitRouter = JsonRpcRouter.uninitialized(realIdentity, freshDir, identity -> {
+            if (attempts.incrementAndGet() == 1) {
+                throw new java.io.IOException("port 9300 already in use");
+            }
+            byte[] raw = Ed25519RecordKeys.rawPublicKeyFromX509(identity.publicKey());
+            return PeerId.of(Ed25519RecordKeys.peerIdFromRawPublicKey(raw));
+        });
+
+        String firstAttempt = uninitRouter.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":30,\"method\":\"identity.create\",\"params\":{\"displayName\":\"Alice\"}}").join();
+        assertThat(firstAttempt).contains("\"error\"").contains("port 9300 already in use");
+        assertThat(realIdentity.hasIdentity()).isFalse();
+        assertThat(java.nio.file.Files.exists(freshDir.resolve("identity.pub"))).isFalse();
+        assertThat(java.nio.file.Files.exists(freshDir.resolve("identity.key"))).isFalse();
+        assertThat(java.nio.file.Files.exists(freshDir.resolve("identity.meta"))).isFalse();
+        assertThat(java.nio.file.Files.exists(freshDir.resolve("vault.master"))).isFalse();
+        assertThat(uninitRouter.lifecycleState()).isEqualTo(DaemonLifecycleState.UNINITIALIZED);
+
+        String secondAttempt = uninitRouter.handle(
+                "{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"identity.create\",\"params\":{\"displayName\":\"Alice\"}}").join();
+        assertThat(secondAttempt).doesNotContain("\"error\"").contains("\"displayName\":\"Alice\"");
+        assertThat(realIdentity.hasIdentity()).isTrue();
+        assertThat(uninitRouter.lifecycleState()).isEqualTo(DaemonLifecycleState.READY);
+    }
+
     // ==================================================================== test doubles
 
     private static final class FakeIdentityService implements IdentityService {

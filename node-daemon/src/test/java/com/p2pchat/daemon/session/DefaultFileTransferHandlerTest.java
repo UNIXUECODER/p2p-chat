@@ -844,6 +844,46 @@ class DefaultFileTransferHandlerTest {
     }
 
     @Test
+    void partialWindowChunkRequestEmitsInProgressNotCompleted(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("multi-window.bin", 40 * 1024); // 40 chunks (> 32 window size)
+        FileKey key = FileKey.generate();
+        String transferId = UUID.randomUUID().toString();
+
+        List<int[]> emittedProgress = new CopyOnWriteArrayList<>();
+        List<TransferState> emittedStates = new CopyOnWriteArrayList<>();
+        DefaultFileTransferHandler sender = new DefaultFileTransferHandler(h.senderStorage, new DaemonEventListener() {
+            @Override
+            public void onFileTransferProgress(String id, int chunksReceived, int totalChunks, TransferState state) {
+                emittedProgress.add(new int[]{chunksReceived, totalChunks});
+                emittedStates.add(state);
+            }
+        });
+        sender.attach((target, direct, relay, msg) -> CompletableFuture.completedFuture(ConnectivityStatus.DIRECT),
+                h.senderId, "/ip4/10.0.0.1/tcp/9000/p2p/" + h.senderId.value());
+        sender.registerOutgoingTransfer(transferId, sourceFile, key, 1024,
+                h.receiverId, "/ip4/10.0.0.2/tcp/9000/p2p/" + h.receiverId.value(), null);
+
+        // Request 2 chunks (< default 32-chunk window): must stay IN_PROGRESS, never COMPLETED.
+        sender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, new int[]{0, 1}));
+        assertThat(emittedStates).doesNotContain(TransferState.COMPLETED);
+        assertThat(emittedStates.get(emittedStates.size() - 1)).isEqualTo(TransferState.IN_PROGRESS);
+        assertThat(emittedProgress.get(emittedProgress.size() - 1)).containsExactly(2, 40);
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.IN_PROGRESS);
+
+        // Serve remaining chunks in two batches: 2..33 (32 chunks) and 34..39 (6 chunks).
+        int[] window1 = java.util.stream.IntStream.rangeClosed(2, 33).toArray();
+        sender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, window1));
+        assertThat(emittedStates).doesNotContain(TransferState.COMPLETED);
+
+        int[] window2 = java.util.stream.IntStream.rangeClosed(34, 39).toArray();
+        sender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, window2));
+        assertThat(emittedStates.get(emittedStates.size() - 1)).isEqualTo(TransferState.COMPLETED);
+        assertThat(emittedProgress.get(emittedProgress.size() - 1)).containsExactly(40, 40);
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+    }
+
+    @Test
     void senderEmitsFailedWhenChunkSendIsUnreachable(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);
         Path sourceFile = h.writeRandomFile("unreachable.bin", 500);

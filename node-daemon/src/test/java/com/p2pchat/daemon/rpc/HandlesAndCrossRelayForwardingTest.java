@@ -132,6 +132,96 @@ class HandlesAndCrossRelayForwardingTest {
                 == DeliveryState.DELIVERED);
     }
 
+    @Test
+    void crossRelayFileTransferRoutesChunkRequestsViaForeignRelayAfterSenderForeignPoolCloses() throws Exception {
+        String relayAAddr = "/ip4/198.51.100.30/tcp/9100/p2p/12D3KooWRelayFileA";
+        String relayBAddr = "/ip4/198.51.100.40/tcp/9100/p2p/12D3KooWRelayFileB";
+        InMemoryRelayHub relayA = new InMemoryRelayHub(relayAAddr, PeerId.of("12D3KooWRelayFileA"));
+        InMemoryRelayHub relayB = new InMemoryRelayHub(relayBAddr, PeerId.of("12D3KooWRelayFileB"));
+        relays.put(relayAAddr, relayA);
+        relays.put(relayBAddr, relayB);
+        cleanup.add(relayA.discovery::close);
+        cleanup.add(relayB.discovery::close);
+
+        NatIsolatedDaemon alice = new NatIsolatedDaemon("ft-alice", "Alice", relayAAddr);
+        NatIsolatedDaemon bob = new NatIsolatedDaemon("ft-bob", "Bob", relayBAddr);
+        alice.rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@alice\"}}");
+        bob.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@bob\"}}");
+
+        String addBob = alice.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"contacts.add\",\"params\":{\"inviteCode\":\"@bob@"
+                        + relayBAddr + "\"}}");
+        assertThat(addBob).contains("\"displayName\":\"Bob\"");
+        String addAlice = bob.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"contacts.add\",\"params\":{\"inviteCode\":\"@alice@"
+                        + relayAAddr + "\"}}");
+        assertThat(addAlice).contains("\"displayName\":\"Alice\"");
+
+        Path sourceFile = tempDir.resolve("cross-relay.bin");
+        byte[] content = "Cross-relay file transfer payload verified end-to-end!".getBytes(StandardCharsets.UTF_8);
+        java.nio.file.Files.write(sourceFile, content);
+
+        String convId = ConversationIds.direct(alice.peerId, bob.peerId);
+        String sendFileResp = alice.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"files.send\",\"params\":{\"conversationId\":\""
+                        + convId + "\",\"filePath\":\"" + sourceFile.toString().replace("\\", "\\\\") + "\"}}");
+        assertThat(sendFileResp).doesNotContain("\"error\"").contains("\"transferId\"");
+        String transferId = com.p2pchat.daemon.json.JsonCodec.parse(sendFileResp)
+                .asObject().get("result").asObject().get("transferId").asString();
+
+        awaitCondition(() -> bob.storage.getTransferState(transferId)
+                == com.p2pchat.storage.model.TransferState.OFFERED);
+
+        // Simulate idle eviction of Alice's foreign relay stream before Bob accepts the offer.
+        alice.foreignRelayPool.close();
+        alice.foreignRelayPool = new ForeignRelayPool(
+                alice.net, alice.sessionManager::handleStoredAck, alice.sessionManager::handleForeignRelayDeliveredFrame);
+        alice.sessionManager.setForeignRelayPool(alice.foreignRelayPool);
+        cleanup.add(alice.foreignRelayPool);
+
+        Path savePath = tempDir.resolve("bob-received.bin");
+        String acceptResp = bob.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":6,\"method\":\"files.accept\",\"params\":{\"transferId\":\""
+                        + transferId + "\",\"savePath\":\"" + savePath.toString().replace("\\", "\\\\") + "\"}}");
+        assertThat(acceptResp).doesNotContain("\"error\"");
+
+        awaitCondition(() -> bob.storage.getTransferState(transferId)
+                == com.p2pchat.storage.model.TransferState.COMPLETED);
+        assertThat(java.nio.file.Files.readAllBytes(savePath)).isEqualTo(content);
+    }
+
+    @Test
+    void daemonWithoutHomeRelayForwardsToForeignRelayViaForeignRelayPool() throws Exception {
+        String relayBAddr = "/ip4/198.51.100.50/tcp/9100/p2p/12D3KooWRelayOnlyB";
+        InMemoryRelayHub relayB = new InMemoryRelayHub(relayBAddr, PeerId.of("12D3KooWRelayOnlyB"));
+        relays.put(relayBAddr, relayB);
+        cleanup.add(relayB.discovery::close);
+
+        NatIsolatedDaemon aliceNoHome = new NatIsolatedDaemon("nohome-alice", "Alice", null);
+        NatIsolatedDaemon bob = new NatIsolatedDaemon("nohome-bob", "Bob", relayBAddr);
+        bob.rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@bob\"}}");
+
+        String addBob = aliceNoHome.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"contacts.add\",\"params\":{\"inviteCode\":\"@bob@"
+                        + relayBAddr + "\"}}");
+        assertThat(addBob).contains("\"displayName\":\"Bob\"");
+
+        String convId = ConversationIds.direct(aliceNoHome.peerId, bob.peerId);
+        String send1 = aliceNoHome.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"messages.send\",\"params\":{\"conversationId\":\""
+                        + convId + "\",\"content\":\"First via foreign pool\"}}");
+        String send2 = aliceNoHome.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"messages.send\",\"params\":{\"conversationId\":\""
+                        + convId + "\",\"content\":\"Second reuses pool\"}}");
+        assertThat(send1).contains("\"state\":\"SENT\"");
+        assertThat(send2).contains("\"state\":\"SENT\"");
+
+        awaitCondition(() -> bob.storage.queryMessagesBefore(convId, null, 10).messages().size() == 2);
+        assertThat(aliceNoHome.relayDialCount.get())
+                .as("both sends must reuse the single pooled ForeignRelayPool stream instead of leaking per-send dials")
+                .isEqualTo(1);
+    }
+
     /** Offline spooling is out of scope here: both peers stay online, so nothing is ever queued. */
     private static final class NoopRelaySpool implements RelaySpool {
         @Override
@@ -181,9 +271,11 @@ class HandlesAndCrossRelayForwardingTest {
         final PeerRoutingTable routing;
         final SynchronizedSignalProtocolStore signalStore;
         final PreKeyManager preKeyManager;
+        final PeerNetworkService net;
         final SessionManager sessionManager;
-        final ForeignRelayPool foreignRelayPool;
+        ForeignRelayPool foreignRelayPool;
         final JsonRpcRouter router;
+        final java.util.concurrent.atomic.AtomicInteger relayDialCount = new java.util.concurrent.atomic.AtomicInteger();
 
         NatIsolatedDaemon(String folder, String displayName, String homeRelayAddr) throws Exception {
             this.dir = tempDir.resolve(folder);
@@ -203,7 +295,7 @@ class HandlesAndCrossRelayForwardingTest {
                     new SqliteSignalProtocolStore(db, IdentityKeyPair.generate(), 3001));
             this.preKeyManager = new PreKeyManager(signalStore);
 
-            PeerNetworkService net = new PeerNetworkService() {
+            this.net = new PeerNetworkService() {
                 @Override
                 public void start(int listenPort, byte[] ed25519Seed32Bytes, OnEnvelopeMessage handler) {
                 }
@@ -245,6 +337,7 @@ class HandlesAndCrossRelayForwardingTest {
 
                 @Override
                 public RelayController connectToRelay(String relayMultiaddr, RelayEventHandler clientHandler) {
+                    relayDialCount.incrementAndGet();
                     InMemoryRelayHub hub = relays.get(relayMultiaddr);
                     if (hub == null) {
                         throw new IllegalStateException("Unknown relay: " + relayMultiaddr);
@@ -287,7 +380,11 @@ class HandlesAndCrossRelayForwardingTest {
             ForwardingDaemonEventListener listener = new ForwardingDaemonEventListener();
             DefaultFileTransferHandler ft = new DefaultFileTransferHandler(storage, listener);
             this.sessionManager = new SessionManager(net, storage, signalStore, ft, listener);
-            this.sessionManager.start(0, seed, homeRelayAddr);
+            if (homeRelayAddr != null) {
+                this.sessionManager.start(0, seed, homeRelayAddr);
+            } else {
+                this.sessionManager.start(0, seed);
+            }
             this.sessionManager.setRouteLookup(routing::get);
             cleanup.add(sessionManager::close);
 
@@ -322,8 +419,10 @@ class HandlesAndCrossRelayForwardingTest {
             this.router.setDiscoveryRepublishTrigger(this::publishRecordToHomeRelay);
             listener.setDelegate(router);
 
-            awaitCondition(sessionManager::isRelayConnected);
-            publishRecordToHomeRelay();
+            if (homeRelayAddr != null) {
+                awaitCondition(sessionManager::isRelayConnected);
+                publishRecordToHomeRelay();
+            }
         }
 
         void publishRecordToHomeRelay() {

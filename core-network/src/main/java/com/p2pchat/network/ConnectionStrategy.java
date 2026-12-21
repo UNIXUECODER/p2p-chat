@@ -146,7 +146,11 @@ public class ConnectionStrategy {
                     public void onDisconnected(PeerId peerId, RelayController controller) {
                     }
                 });
-                relay.send(new RelayFrame(RelayFrameType.FORWARD, targetPeerId, data, trackingId));
+                try {
+                    relay.send(new RelayFrame(RelayFrameType.FORWARD, targetPeerId, data, trackingId));
+                } finally {
+                    relay.close();
+                }
                 return ConnectivityStatus.RELAYED;
             } catch (Exception relayFailure) {
                 return ConnectivityStatus.UNREACHABLE;

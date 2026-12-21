@@ -86,6 +86,8 @@ public record ChatMessagePayload(
 ) implements ChatWireMessage {
 
     public static final int IDENTITY_BINDING_SIGNATURE_BYTES = 64;
+    /** Maximum content payload size (1 MiB), keeping encrypted chat frames below the 2 MiB stream cap. */
+    public static final int MAX_CONTENT_BYTES = 1024 * 1024;
 
     public ChatMessagePayload(
             String messageId,
@@ -105,6 +107,10 @@ public record ChatMessagePayload(
         requireNonEmpty(conversationId, "conversationId");
         requireNonEmpty(contentType, "contentType");
         Objects.requireNonNull(content, "content");
+        if (content.length > MAX_CONTENT_BYTES) {
+            throw new IllegalArgumentException(
+                    "content exceeds MAX_CONTENT_BYTES (" + content.length + " > " + MAX_CONTENT_BYTES + ")");
+        }
         if (replyToMessageId != null) {
             requireUuid(replyToMessageId, "replyToMessageId");
         }
