@@ -7,6 +7,8 @@ import com.p2pchat.model.PeerId;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.Message;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.util.List;
 import java.util.function.BiConsumer;
@@ -29,6 +31,8 @@ import java.util.function.BiConsumer;
  * caller routes to its event executor.
  */
 final class ReceiptProcessor {
+
+    private static final Logger log = LoggerFactory.getLogger(ReceiptProcessor.class);
 
     private final StorageService storage;
     private final PeerId ownPeerId;
@@ -86,6 +90,6 @@ final class ReceiptProcessor {
     }
 
     private static void drop(PeerId sender, String what) {
-        System.err.println("[session-manager] ignoring " + what + " from " + sender);
+        log.warn("ignoring {} from {}", what, sender);
     }
 }

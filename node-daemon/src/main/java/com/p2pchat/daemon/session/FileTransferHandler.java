@@ -7,9 +7,11 @@ import com.p2pchat.filetransfer.wire.FileOfferPayload;
 import com.p2pchat.filetransfer.wire.FileTransferMessage;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectivityStatus;
+import com.p2pchat.storage.model.PeerRoute;
 
 import java.nio.file.Path;
 import java.util.concurrent.CompletableFuture;
+import java.util.function.Function;
 
 /**
  * M6e-2: what {@link SessionManager} calls when a decrypted, dispatched message turns out to be
@@ -82,6 +84,13 @@ public interface FileTransferHandler {
     }
 
     /**
+     * F-6: optional lookup for verified discovery routes ({@code peer_routes}), preferred over
+     * message-embedded {@code senderAddress} values when choosing a direct dial address.
+     */
+    default void setRouteLookup(Function<PeerId, PeerRoute> routeLookup) {
+    }
+
+    /**
      * Called by {@link SessionManager#sendFile} right after a file offer is sent, so that a
      * {@link FileChunkRequestPayload} arriving later for {@code transferId} can be answered — a
      * real implementation needs {@code sourceFile}/{@code fileKey}/{@code chunkSize} to read and
@@ -111,6 +120,11 @@ public interface FileTransferHandler {
      * for "acting on an id that may not exist" (see {@code StorageService.updateDeliveryState}).
      */
     default void acceptFileTransfer(String transferId, Path savePath) {
+    }
+
+    /** F-11f: cancels an active/offered incoming or outgoing transfer, cleaning up state. Returns true if known. */
+    default boolean cancelFileTransfer(String transferId) {
+        return false;
     }
 
     default void onFileOffer(PeerId sender, FileOfferPayload offer) {

@@ -1,0 +1,482 @@
+package com.p2pchat.daemon.session;
+
+import com.p2pchat.crypto.EncryptedFrameCodec;
+import com.p2pchat.crypto.LibsignalSecureSessionService;
+import com.p2pchat.daemon.crypto.PreKeyManager;
+import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
+import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
+import com.p2pchat.daemon.routing.PeerRoutingTable;
+import com.p2pchat.discovery.Ed25519RecordKeys;
+import com.p2pchat.messaging.HybridLogicalClock;
+import com.p2pchat.model.ConversationIds;
+import com.p2pchat.model.DeviceId;
+import com.p2pchat.model.PeerId;
+import com.p2pchat.network.ConnectivityStatus;
+import com.p2pchat.network.DiscoveryController;
+import com.p2pchat.network.DiscoveryRequestHandler;
+import com.p2pchat.network.OnEnvelopeMessage;
+import com.p2pchat.network.PeerNetworkService;
+import com.p2pchat.network.RelayController;
+import com.p2pchat.network.RelayEventHandler;
+import com.p2pchat.network.RelayFrame;
+import com.p2pchat.network.RelayFrameType;
+import com.p2pchat.network.RelaySession;
+import com.p2pchat.storage.SqliteDatabase;
+import com.p2pchat.storage.SqliteStorageService;
+import com.p2pchat.storage.StorageService;
+import com.p2pchat.storage.model.Conversation;
+import com.p2pchat.storage.model.ConversationType;
+import com.p2pchat.storage.model.DeliveryState;
+import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.OutboxEntry;
+import com.p2pchat.storage.model.PeerRoute;
+import org.junit.jupiter.api.AfterEach;
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+import org.signal.libsignal.protocol.IdentityKeyPair;
+import org.signal.libsignal.protocol.SignalProtocolAddress;
+import org.signal.libsignal.protocol.state.PreKeyBundle;
+
+import java.lang.reflect.Proxy;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
+import java.time.Duration;
+import java.util.Arrays;
+import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.Supplier;
+
+import static org.assertj.core.api.Assertions.assertThat;
+
+/**
+ * Verifies F-8a (persist-before-send + typed failures) and F-8b (outbox recovery, backoff,
+ * 7-day expiry, DR-3 fresh ciphertext, and DR-10 STORED correlation).
+ */
+class OutboxAndFailureTest {
+
+    private static final String RELAY_ADDR =
+            "/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWOutboxRelay11111111111111111111111";
+
+    @TempDir
+    Path tempDir;
+
+    private final List<AutoCloseable> closeables = new CopyOnWriteArrayList<>();
+
+    @AfterEach
+    void tearDown() throws Exception {
+        for (int i = closeables.size() - 1; i >= 0; i--) {
+            closeables.get(i).close();
+        }
+    }
+
+    @Test
+    void f8aTypedFailuresPersistBeforeSendEmitEventsAndPinUntrustedIdentity() throws Exception {
+        NodeFixture alice = createNode("alice-f8a");
+        NodeFixture bobFirst = createNode("bob-f8a-1");
+        NodeFixture bobSecond = createNode("bob-f8a-2");
+
+        String conv = ConversationIds.direct(alice.peerId, bobFirst.peerId);
+
+        // 1. NO_SESSION_NO_BUNDLE: no session and null bundle -> persists FAILED + outbox, emits typed event.
+        ChatSendResult noBundle = alice.sessions.sendChatMessage(
+                bobFirst.peerId, bobFirst.directAddr, null, null, conv, "hello?").get(5, TimeUnit.SECONDS);
+
+        assertThat(noBundle.status()).isEqualTo(ConnectivityStatus.UNREACHABLE);
+        assertThat(noBundle.failureReason()).isEqualTo(SendFailureReason.NO_SESSION_NO_BUNDLE.name());
+        assertThat(alice.storage.getMessage(noBundle.messageId()).state()).isEqualTo(DeliveryState.FAILED);
+        OutboxEntry noBundleOutbox = alice.storage.getOutboxEntry(noBundle.messageId());
+        assertThat(noBundleOutbox).isNotNull();
+        assertThat(noBundleOutbox.lastError()).isEqualTo(SendFailureReason.NO_SESSION_NO_BUNDLE.name());
+        assertThat(noBundleOutbox.nextAttemptAt()).isLessThan(Long.MAX_VALUE);
+        awaitCondition(() -> alice.deliveryEvents.contains(noBundle.messageId() + ":FAILED:NO_SESSION_NO_BUNDLE"));
+
+        // Pin Bob's initial identity key via real PreKeyBundle + send (creates session + identity row).
+        PreKeyBundle bobBundle1 = bobFirst.firstBundle();
+        ChatSendResult pinned = alice.sessions.sendChatMessage(
+                bobFirst.peerId, bobFirst.directAddr, null, bobBundle1, conv, "pinned").get(5, TimeUnit.SECONDS);
+        assertThat(pinned.status()).isEqualTo(ConnectivityStatus.DIRECT);
+        assertThat(alice.storage.getMessage(pinned.messageId()).state()).isEqualTo(DeliveryState.SENT);
+
+        // Simulate identity mismatch on another node presenting the same peerId but a different Signal identity key:
+        // replace Alice's session (not identity) so establishSession(remote, bobSecondBundle) runs and throws UntrustedIdentityException.
+        alice.signalStore.deleteSession(new SignalProtocolAddress(bobFirst.peerId.value(), 1));
+        PreKeyBundle mismatchedBundle = bobSecond.firstBundle();
+
+        ChatSendResult untrusted = alice.sessions.sendChatMessage(
+                bobFirst.peerId, bobFirst.directAddr, null, mismatchedBundle, conv, "impostor?").get(5, TimeUnit.SECONDS);
+
+        assertThat(untrusted.status()).isEqualTo(ConnectivityStatus.UNREACHABLE);
+        assertThat(untrusted.failureReason()).isEqualTo(SendFailureReason.UNTRUSTED_IDENTITY.name());
+        assertThat(alice.storage.getMessage(untrusted.messageId()).state()).isEqualTo(DeliveryState.FAILED);
+        OutboxEntry untrustedOutbox = alice.storage.getOutboxEntry(untrusted.messageId());
+        assertThat(untrustedOutbox).isNotNull();
+        assertThat(untrustedOutbox.lastError()).isEqualTo(SendFailureReason.UNTRUSTED_IDENTITY.name());
+        assertThat(untrustedOutbox.nextAttemptAt()).isEqualTo(Long.MAX_VALUE);
+        awaitCondition(() -> alice.deliveryEvents.contains(untrusted.messageId() + ":FAILED:UNTRUSTED_IDENTITY"));
+
+        // Remove the NO_SESSION_NO_BUNDLE entry so only UNTRUSTED_IDENTITY stays in outbox,
+        // and verify automatic outbox sweeps NEVER retry UNTRUSTED_IDENTITY even on relay reconnect reschedule.
+        alice.storage.deleteOutboxEntry(noBundle.messageId());
+        alice.storage.rescheduleRetryableFailures(System.currentTimeMillis() + 1_000_000L);
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis() + 1_000_000L);
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofSeconds(10), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                3, clock::get, msg -> { });
+        closeables.add(worker);
+        assertThat(worker.processDueOnce()).isZero();
+        assertThat(alice.storage.getOutboxEntry(untrusted.messageId()).attempts()).isEqualTo(1);
+    }
+
+    @Test
+    void f8aStorageFailureLogsEmitsStorageReasonWithoutThrowing() throws Exception {
+        NodeFixture alice = createNode("alice-storage-fail");
+        PeerId bobId = PeerId.of("12D3KooWStorageTarget1111111111111111111111");
+        StorageService failingStorage = (StorageService) Proxy.newProxyInstance(
+                StorageService.class.getClassLoader(),
+                new Class<?>[]{StorageService.class},
+                (proxy, method, args) -> {
+                    if ("runInTransaction".equals(method.getName())) {
+                        throw new RuntimeException("simulated sqlite write failure");
+                    }
+                    return method.invoke(alice.storage, args);
+                });
+        List<String> events = new CopyOnWriteArrayList<>();
+        DaemonEventListener eventListener = new DaemonEventListener() {
+            @Override
+            public void onDeliveryStateChanged(String messageId, DeliveryState newState, String failureReason) {
+                events.add(messageId + ":" + newState + ":" + failureReason);
+            }
+        };
+        SessionManager failingSm = new SessionManager(
+                alice.network, failingStorage, alice.signalStore, new FileTransferHandler() { }, eventListener);
+        failingSm.initializeForTesting(alice.peerId, alice.directAddr,
+                new HybridLogicalClock(alice.peerId.value()),
+                new LibsignalSecureSessionService(alice.signalStore, new SignalProtocolAddress(alice.peerId.value(), 1)),
+                alice.seed);
+        closeables.add(failingSm);
+
+        ChatSendResult result = failingSm.sendChatMessage(
+                bobId, "/ip4/127.0.0.1/tcp/9399/p2p/" + bobId.value(), null, null,
+                ConversationIds.direct(alice.peerId, bobId), "should fail storage").get(5, TimeUnit.SECONDS);
+
+        assertThat(result.status()).isEqualTo(ConnectivityStatus.UNREACHABLE);
+        assertThat(result.failureReason()).isEqualTo(SendFailureReason.STORAGE.name());
+        awaitCondition(() -> events.contains(result.messageId() + ":FAILED:STORAGE"));
+    }
+
+    @Test
+    void f8bRecoversSendingCrashAndFollowsExponentialBackoffAndSevenDayExpiry() throws Exception {
+        NodeFixture alice = createNode("alice-backoff");
+        NodeFixture bob = createNode("bob-backoff");
+
+        // Establish session cleanly first, then make network fail all direct sends.
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, bob.directAddr, null, "Bob", null, 10L));
+        alice.sessions.sendChatMessage(
+                bob.peerId, bob.directAddr, null, bob.firstBundle(), conv, "seed-session").get(5, TimeUnit.SECONDS);
+
+        alice.network.failDirect.set(true);
+
+        long t0 = 1_000_000_000L;
+        String crashedMsgId = java.util.UUID.randomUUID().toString();
+        alice.storage.saveConversation(new Conversation(conv, ConversationType.DIRECT, bob.peerId.value(), t0));
+        alice.storage.saveMessage(new Message(
+                crashedMsgId, conv, alice.peerId, DeviceId.DEFAULT,
+                new HybridLogicalClock(alice.peerId.value()).now().toString(),
+                "text/plain", "crashed-mid-send".getBytes(StandardCharsets.UTF_8), DeliveryState.SENDING, t0));
+        // Future nextAttemptAt would delay recovery unless startup reschedules SENDING rows immediately.
+        alice.storage.saveOutboxEntry(new OutboxEntry(crashedMsgId, bob.peerId, 0, t0 + 999_999L, null, false, 0, t0));
+
+        AtomicLong clock = new AtomicLong(t0);
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                3, clock::get, msg -> { });
+        closeables.add(worker);
+        worker.start();
+
+        // Startup reschedules SENDING immediately -> first attempt runs and fails -> 5 s backoff.
+        awaitCondition(() -> {
+            Message m = alice.storage.getMessage(crashedMsgId);
+            OutboxEntry o = alice.storage.getOutboxEntry(crashedMsgId);
+            return m != null && m.state() == DeliveryState.FAILED && o != null && o.attempts() == 1;
+        });
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId).nextAttemptAt()).isEqualTo(t0 + 5_000L);
+
+        // Before 5 s -> not retried yet.
+        clock.set(t0 + 4_999L);
+        assertThat(worker.processDueOnce()).isZero();
+
+        // At +5 s -> attempt 2 -> +30 s backoff.
+        clock.set(t0 + 5_000L);
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId).nextAttemptAt()).isEqualTo(clock.get() + 30_000L);
+
+        // At +30 s -> attempt 3 -> +2 min backoff.
+        clock.addAndGet(30_000L);
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId).nextAttemptAt()).isEqualTo(clock.get() + 120_000L);
+
+        // At +2 min -> attempt 4 -> +10 min cap.
+        clock.addAndGet(120_000L);
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId).nextAttemptAt()).isEqualTo(clock.get() + 600_000L);
+
+        // At +10 min -> attempt 5 -> still +10 min cap.
+        clock.addAndGet(600_000L);
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId).nextAttemptAt()).isEqualTo(clock.get() + 600_000L);
+
+        // Past 7 days -> expired outbox row deleted, message stays FAILED, zero sends performed.
+        clock.set(t0 + Duration.ofDays(7).toMillis());
+        assertThat(worker.processDueOnce()).isZero();
+        assertThat(alice.storage.getOutboxEntry(crashedMsgId)).isNull();
+        assertThat(alice.storage.getMessage(crashedMsgId).state()).isEqualTo(DeliveryState.FAILED);
+    }
+
+    @Test
+    void f8bDr3ReEncryptsFreshCiphertextWithPreservedMessageIdAndHlcAndDedupesOnReceiver() throws Exception {
+        NodeFixture alice = createNode("alice-dr3");
+        NodeFixture bob = createNode("bob-dr3");
+
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, bob.directAddr, null, "Bob", null, 10L));
+
+        // Establish session cleanly on attempt 0.
+        alice.sessions.sendChatMessage(
+                bob.peerId, bob.directAddr, null, bob.firstBundle(), conv, "warmup").get(5, TimeUnit.SECONDS);
+        byte[] warmupWire = alice.network.directWires.get(alice.network.directWires.size() - 1);
+        bob.sessions.submitInboundEnvelopeForTesting(alice.peerId, warmupWire).get(5, TimeUnit.SECONDS);
+
+        // Next send fails transport once, capturing its initial encrypted wire frame.
+        alice.network.failDirect.set(true);
+        ChatSendResult failed = alice.sessions.sendChatMessage(
+                bob.peerId, bob.directAddr, null, null, conv, "retry-me").get(5, TimeUnit.SECONDS);
+        assertThat(failed.status()).isEqualTo(ConnectivityStatus.UNREACHABLE);
+        Message persistedBeforeRetry = alice.storage.getMessage(failed.messageId());
+        assertThat(persistedBeforeRetry.state()).isEqualTo(DeliveryState.FAILED);
+        assertThat(alice.network.attemptedFailedDirectWires).hasSize(1);
+        byte[] firstCipherWire = alice.network.attemptedFailedDirectWires.get(0);
+
+        // Transport recovers; OutboxWorker retries and produces fresh Signal ciphertext.
+        alice.network.failDirect.set(false);
+        alice.sessions.resetDirectBackoffForTesting(bob.peerId);
+        AtomicLong clock = new AtomicLong(System.currentTimeMillis() + 10_000L);
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                3, clock::get, msg -> { });
+        closeables.add(worker);
+
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getMessage(failed.messageId()).state()).isEqualTo(DeliveryState.SENT);
+        byte[] retryCipherWire = alice.network.directWires.get(alice.network.directWires.size() - 1);
+        assertThat(Arrays.equals(
+                EncryptedFrameCodec.decode(firstCipherWire).ciphertext(),
+                EncryptedFrameCodec.decode(retryCipherWire).ciphertext())).isFalse();
+
+        // Bob decrypts BOTH the retried wire AND the belatedly arriving initial wire:
+        // both must decrypt cleanly, persist ONCE with original HLC/messageId, and fire 1 UI event.
+        bob.sessions.submitInboundEnvelopeForTesting(alice.peerId, retryCipherWire).get(5, TimeUnit.SECONDS);
+        bob.sessions.submitInboundEnvelopeForTesting(alice.peerId, firstCipherWire).get(5, TimeUnit.SECONDS);
+
+        awaitCondition(() -> bob.storage.getMessage(failed.messageId()) != null);
+        Message receivedOnBob = bob.storage.getMessage(failed.messageId());
+        assertThat(receivedOnBob.hlcTimestamp()).isEqualTo(persistedBeforeRetry.hlcTimestamp());
+        assertThat(bob.receivedMessageIds.stream().filter(id -> id.equals(failed.messageId())).count()).isEqualTo(1L);
+    }
+
+    @Test
+    void f8bDr10RelayStoredStopsResendsWhileUnconfirmedSentCapsAtThreeResendsAndReceiptDeletesOutbox() throws Exception {
+        NodeFixture alice = createNode("alice-dr10");
+        NodeFixture bob = createNode("bob-dr10");
+
+        alice.network.relayEchoStored.set(true);
+        RelaySession relaySession = new RelaySession(alice.network, RELAY_ADDR);
+        relaySession.connect();
+        alice.sessions.setRelaySessionForTesting(relaySession);
+        closeables.add(relaySession);
+
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+
+        // 1. Send via relay with STORED echo enabled -> relayStored=true -> 0 resends over 7 days.
+        ChatSendResult storedSend = alice.sessions.sendChatMessage(
+                bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "stored-by-relay").get(5, TimeUnit.SECONDS);
+        assertThat(storedSend.status()).isEqualTo(ConnectivityStatus.RELAYED);
+        alice.sessions.awaitPendingInboundAndAckTasksForTesting();
+
+        OutboxEntry storedOutbox = alice.storage.getOutboxEntry(storedSend.messageId());
+        assertThat(storedOutbox).isNotNull();
+        assertThat(storedOutbox.relayStored()).isTrue();
+        int initialRelayCount = alice.network.relayedFrames.size();
+
+        AtomicLong clock = new AtomicLong(storedOutbox.createdAt());
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                3, clock::get, msg -> { });
+        closeables.add(worker);
+
+        clock.addAndGet(Duration.ofHours(1).toMillis());
+        assertThat(worker.processDueOnce()).isZero();
+        clock.addAndGet(Duration.ofHours(2).toMillis());
+        assertThat(worker.processDueOnce()).isZero();
+        assertThat(alice.network.relayedFrames).hasSize(initialRelayCount);
+
+        // Receipt settling DELIVERED removes the outbox row immediately.
+        alice.storage.updateDeliveryState(storedSend.messageId(), DeliveryState.DELIVERED);
+        assertThat(alice.storage.getOutboxEntry(storedSend.messageId())).isNull();
+
+        // 2. Unconfirmed SENT (no STORED echo): max 3 resends spaced >= 1 hour, then stops.
+        alice.network.relayEchoStored.set(false);
+        ChatSendResult unconfirmedSend = alice.sessions.sendChatMessage(
+                bob.peerId, null, RELAY_ADDR, null, conv, "no-stored-ack").get(5, TimeUnit.SECONDS);
+        assertThat(unconfirmedSend.status()).isEqualTo(ConnectivityStatus.RELAYED);
+        int countAfterInitial = alice.network.relayedFrames.size();
+        clock.set(alice.storage.getOutboxEntry(unconfirmedSend.messageId()).createdAt());
+
+        for (int i = 0; i < 5; i++) {
+            clock.addAndGet(Duration.ofHours(1).toMillis());
+            worker.processDueOnce();
+        }
+        assertThat(alice.network.relayedFrames).hasSize(countAfterInitial + 3);
+        assertThat(alice.storage.getOutboxEntry(unconfirmedSend.messageId()).sentResends()).isEqualTo(3);
+    }
+
+    private NodeFixture createNode(String dirName) throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());
+        byte[] pkcs8 = kp.getPrivate().getEncoded();
+        byte[] seed = Arrays.copyOfRange(pkcs8, pkcs8.length - 32, pkcs8.length);
+        PeerId peerId = PeerId.of(Ed25519RecordKeys.peerIdFromRawPublicKey(rawPub));
+        String directAddr = "/ip4/127.0.0.1/tcp/9355/p2p/" + peerId.value();
+
+        Path dir = tempDir.resolve(dirName);
+        SqliteDatabase db = SqliteDatabase.openOrCreate(dir);
+        closeables.add(db);
+        SqliteStorageService storage = new SqliteStorageService(db);
+        PeerRoutingTable routingTable = new PeerRoutingTable(storage);
+        IdentityKeyPair signalIdentity = IdentityKeyPair.generate();
+        SynchronizedSignalProtocolStore signalStore = new SynchronizedSignalProtocolStore(
+                new SqliteSignalProtocolStore(db, signalIdentity, Math.abs(peerId.value().hashCode()) % 10000 + 1));
+
+        List<String> deliveryEvents = new CopyOnWriteArrayList<>();
+        List<String> receivedIds = new CopyOnWriteArrayList<>();
+        DaemonEventListener listener = new DaemonEventListener() {
+            @Override
+            public void onMessageReceived(Message message) {
+                receivedIds.add(message.messageId());
+            }
+
+            @Override
+            public void onDeliveryStateChanged(String messageId, DeliveryState newState, String failureReason) {
+                deliveryEvents.add(messageId + ":" + newState + ":" + failureReason);
+            }
+        };
+
+        MockNetwork network = new MockNetwork(directAddr, peerId);
+        SessionManager sessions = new SessionManager(network, storage, signalStore, new FileTransferHandler() { }, listener);
+        LibsignalSecureSessionService crypto = new LibsignalSecureSessionService(
+                signalStore, new SignalProtocolAddress(peerId.value(), 1));
+        sessions.initializeForTesting(peerId, directAddr, new HybridLogicalClock(peerId.value()), crypto, seed);
+        closeables.add(sessions);
+
+        return new NodeFixture(peerId, directAddr, seed, storage, signalStore, routingTable, network, sessions,
+                listener, deliveryEvents, receivedIds);
+    }
+
+    private static void awaitCondition(Supplier<Boolean> predicate) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + 5_000L;
+        while (!predicate.get()) {
+            if (System.currentTimeMillis() >= deadline) {
+                throw new AssertionError("Condition timed out");
+            }
+            Thread.sleep(15);
+        }
+    }
+
+    private record NodeFixture(
+            PeerId peerId,
+            String directAddr,
+            byte[] seed,
+            SqliteStorageService storage,
+            SynchronizedSignalProtocolStore signalStore,
+            PeerRoutingTable routingTable,
+            MockNetwork network,
+            SessionManager sessions,
+            DaemonEventListener listener,
+            List<String> deliveryEvents,
+            List<String> receivedMessageIds) {
+
+        PreKeyBundle firstBundle() throws Exception {
+            PreKeyManager pm = new PreKeyManager(signalStore);
+            byte[] encoded = pm.ensurePoolReadyAndEncode();
+            return com.p2pchat.crypto.PreKeyBundleCodec.decode(encoded, new java.util.Random(7));
+        }
+    }
+
+    private static final class MockNetwork implements PeerNetworkService {
+        private final String directAddr;
+        private final PeerId localPeerId;
+        final AtomicBoolean failDirect = new AtomicBoolean(false);
+        final AtomicBoolean relayEchoStored = new AtomicBoolean(false);
+        final List<byte[]> directWires = new CopyOnWriteArrayList<>();
+        final List<byte[]> attemptedFailedDirectWires = new CopyOnWriteArrayList<>();
+        final List<RelayFrame> relayedFrames = new CopyOnWriteArrayList<>();
+
+        MockNetwork(String directAddr, PeerId localPeerId) {
+            this.directAddr = directAddr;
+            this.localPeerId = localPeerId;
+        }
+
+        @Override
+        public void sendEnvelope(String multiaddr, byte[] data, long timeoutMillis) {
+            if (failDirect.get()) {
+                attemptedFailedDirectWires.add(data.clone());
+                throw new RuntimeException("simulated offline peer");
+            }
+            directWires.add(data.clone());
+        }
+
+        @Override
+        public void sendEnvelope(String multiaddr, byte[] data) {
+            sendEnvelope(multiaddr, data, 5_000L);
+        }
+
+        @Override
+        public RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent) {
+            RelayController ctrl = new RelayController() {
+                @Override
+                public void send(RelayFrame frame) {
+                    if (frame.type() == RelayFrameType.FORWARD) {
+                        relayedFrames.add(frame);
+                        if (relayEchoStored.get()) {
+                            onEvent.onFrame(localPeerId, RelayFrame.stored(frame.peerId(), 42L, frame.spoolId()));
+                        }
+                    }
+                }
+
+                @Override
+                public void close() {
+                }
+            };
+            onEvent.onConnected(PeerId.of(RELAY_ADDR.substring(RELAY_ADDR.lastIndexOf("/p2p/") + 5)), ctrl);
+            return ctrl;
+        }
+
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage) { }
+        @Override public void stop() { }
+        @Override public String[] listenAddresses() { return new String[]{directAddr}; }
+        @Override public long pingPeer(String multiaddr) { return 0; }
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage, RelayEventHandler relayEventHandler) { }
+        @Override public DiscoveryController connectToDiscovery(String discoveryMultiaddr) { throw new UnsupportedOperationException(); }
+        @Override public void start(int listenPort, byte[] identityKeySeed, OnEnvelopeMessage onEnvelopeMessage, RelayEventHandler relayEventHandler, DiscoveryRequestHandler discoveryRequestHandler) { }
+    }
+}

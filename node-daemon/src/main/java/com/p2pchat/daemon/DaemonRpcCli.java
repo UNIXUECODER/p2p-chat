@@ -109,22 +109,49 @@ public final class DaemonRpcCli {
         switch (command) {
             case "status":
                 return call("network.status", JsonObject.of());
+            case "init": {
+                JsonObject.Builder params = JsonObject.builder();
+                if (!a.isEmpty()) {
+                    params.put("displayName", String.join(" ", a));
+                }
+                return call("identity.create", params.build());
+            }
             case "identity":
                 return call("identity.get", JsonObject.of());
             case "invite":
                 return call("identity.inviteCode", JsonObject.of());
             case "contacts":
                 return call("contacts.list", JsonObject.of());
+            case "verify": {
+                need(a, 1, "verify <peerId> [true|false]");
+                boolean verified = a.size() < 2 || Boolean.parseBoolean(a.get(1));
+                return call("contacts.verify", JsonObject.builder()
+                        .put("peerId", a.get(0))
+                        .put("verified", verified)
+                        .build());
+            }
+            case "safety":
+                need(a, 1, "safety <peerId>");
+                return call("contacts.safetyNumber", JsonObject.builder().put("peerId", a.get(0)).build());
             case "convs":
                 return call("conversations.list", JsonObject.of());
             case "add":
-                need(a, 1, "add <inviteCode>");
-                return call("contacts.add", JsonObject.builder().put("inviteCode", a.get(0)).build());
+                need(a, 1, "add <inviteCode> [--refresh]");
+                return call("contacts.add", JsonObject.builder()
+                        .put("inviteCode", a.get(0))
+                        .put("refresh", a.size() > 1 && a.get(1).equals("--refresh"))
+                        .build());
             case "send":
                 need(a, 2, "send <peerId> <text...>");
                 return call("messages.send", JsonObject.builder()
                         .put("conversationId", conversationWith(a.get(0)))
                         .put("content", String.join(" ", a.subList(1, a.size()))).build());
+            case "retry":
+                need(a, 1, "retry <messageId>");
+                return call("messages.retry", JsonObject.builder().put("messageId", a.get(0)).build());
+            case "cancel":
+                need(a, 1, "cancel <transferId>");
+                return call("files.cancel", JsonObject.builder().put("transferId", a.get(0)).build());
             case "history": {
                 need(a, 1, "history <peerId> [limit]");
                 JsonObject.Builder params = JsonObject.builder().put("conversationId", conversationWith(a.get(0)));
@@ -285,10 +312,10 @@ public final class DaemonRpcCli {
         System.err.println("""
                 Usage: DaemonRpcCli [--port 9400] [--data-dir <dir> | --token-file <file> | --token <t>] [--watch SECONDS] <command>
 
-                  status | identity | invite | contacts | convs
-                  add <inviteCode>
-                  send <peerId> <text...>        history <peerId> [limit]
-                  sendfile <peerId> <path>       accept <transferId> <savePath>
+                  status | init [displayName] | identity | invite | contacts | convs
+                  add <inviteCode> [--refresh]   verify <peerId> [true|false]   safety <peerId>
+                  send <peerId> <text...>        retry <messageId>              history <peerId> [limit]
+                  sendfile <peerId> <path>       accept <transferId> <savePath> cancel <transferId>
                   listen                         print push events (default 60 s; or use --watch)
                   raw <method> [jsonParams]
 

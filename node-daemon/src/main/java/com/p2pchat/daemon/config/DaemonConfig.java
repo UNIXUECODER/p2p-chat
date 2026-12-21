@@ -25,6 +25,8 @@ import java.util.Set;
  * @param maxAcceptedFileSizeBytes largest incoming file this daemon will accept
  * @param recordTtlHours           lifetime of this node's published discovery record
  * @param refreshHours             how often the record is republished; always &lt; the TTL
+ * @param failoverAfterSeconds     how long the active relay may stay continuously unreachable
+ *                                 before failing over to another configured relay (A-4b)
  */
 public record DaemonConfig(
         int configVersion,
@@ -37,7 +39,8 @@ public record DaemonConfig(
         Set<String> allowedOrigins,
         long maxAcceptedFileSizeBytes,
         int recordTtlHours,
-        int refreshHours) {
+        int refreshHours,
+        int failoverAfterSeconds) {
 
     /** The newest {@code configVersion} this build understands. */
     public static final int CURRENT_CONFIG_VERSION = 1;
@@ -48,6 +51,23 @@ public record DaemonConfig(
     public static final long DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES = 2L * 1024 * 1024 * 1024;
     public static final int DEFAULT_RECORD_TTL_HOURS = 24;
     public static final int DEFAULT_REFRESH_HOURS = 6;
+    public static final int DEFAULT_FAILOVER_AFTER_SECONDS = 180;
+
+    public DaemonConfig(
+            int configVersion,
+            Path dataDir,
+            String displayName,
+            int listenPort,
+            List<String> relays,
+            int rpcPort,
+            Path tokenFile,
+            Set<String> allowedOrigins,
+            long maxAcceptedFileSizeBytes,
+            int recordTtlHours,
+            int refreshHours) {
+        this(configVersion, dataDir, displayName, listenPort, relays, rpcPort, tokenFile, allowedOrigins,
+                maxAcceptedFileSizeBytes, recordTtlHours, refreshHours, DEFAULT_FAILOVER_AFTER_SECONDS);
+    }
 
     public DaemonConfig {
         relays = List.copyOf(relays);

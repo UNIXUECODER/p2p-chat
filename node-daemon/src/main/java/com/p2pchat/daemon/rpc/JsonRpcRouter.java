@@ -4,34 +4,52 @@ import com.p2pchat.daemon.contact.ContactAddResult;
 import com.p2pchat.daemon.contact.ContactService;
 import com.p2pchat.daemon.contact.InviteCode;
 import com.p2pchat.daemon.contact.InviteCodeCodec;
+import com.p2pchat.daemon.crypto.SafetyNumberGenerator;
 import com.p2pchat.daemon.json.JsonArray;
 import com.p2pchat.daemon.json.JsonCodec;
 import com.p2pchat.daemon.json.JsonObject;
 import com.p2pchat.daemon.json.JsonValue;
+import com.p2pchat.daemon.relay.RelayManager;
+import com.p2pchat.daemon.relay.RelayState;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.daemon.session.ChatSendResult;
 import com.p2pchat.daemon.session.DaemonEventListener;
 import com.p2pchat.daemon.session.FileSendResult;
+import com.p2pchat.daemon.session.OutboxWorker;
 import com.p2pchat.daemon.session.SessionManager;
+import com.p2pchat.network.ConnectivityStatus;
 import com.p2pchat.daemon.ws.WebSocketSession;
 import com.p2pchat.daemon.ws.WebSocketTextHandler;
 import com.p2pchat.crypto.PreKeyBundleCodec;
+import com.p2pchat.discovery.DiscoveryHandles;
+import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.identity.Identity;
 import com.p2pchat.identity.IdentityService;
 import com.p2pchat.identity.IdentityNotFoundException;
+import com.p2pchat.identity.JavaIdentityService;
 import com.p2pchat.crypto.SignalIdentityVault;
+import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.PeerId;
+import com.p2pchat.model.security.KeyVaultCipher;
+import com.p2pchat.model.security.VaultKeyManager;
+import com.p2pchat.model.security.VaultLockedException;
 import com.p2pchat.network.PeerNetworkService;
+import com.p2pchat.network.PeerPathTracker;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.Contact;
+import com.p2pchat.storage.model.Conversation;
+import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
+import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.Message;
-import com.p2pchat.storage.model.Pagination;
+import com.p2pchat.storage.model.MessageHistoryPage;
 import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
 
 import org.signal.libsignal.protocol.InvalidKeyException;
 import org.signal.libsignal.protocol.state.PreKeyBundle;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.file.Path;
 import java.security.SecureRandom;
@@ -40,81 +58,53 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.function.Function;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
- * M6g-4: the JSON-RPC 2.0 router {@code docs/architecture-spec.md §7} describes and {@code
- * docs/M6g-gap-analysis-and-plan.md §3} scopes — the piece M6g-1 through M6g-3 existed to make
- * buildable. Implements {@link WebSocketTextHandler} (parses incoming requests, dispatches to the
- * right backend call, sends responses back) and {@link DaemonEventListener} (translates {@code
- * SessionManager}'s callbacks into {@code event.*} push notifications), per that plan's own §2.5
- * design decision — one router, both directions, not two separate objects that would need to
- * coordinate which {@code WebSocketSession}s exist.
+ * JSON-RPC 2.0 v1 request router and {@link DaemonEventListener} push-notification bridge.
  *
- * <p><b>Construction-order assumption, stated explicitly.</b> This router is built to be wired
- * into an already-started daemon (M6h's future {@code DaemonMain} composition root) — every
- * constructor dependency below is expected to already be fully initialized, in particular {@code
- * sessionManager}, which must already have had {@link SessionManager#start} called (this class
- * calls {@link SessionManager#localPeerId()} freely, which throws if that hasn't happened). This
- * is not this router's own bootstrap sequencing to own — first-run identity/network bring-up is
- * M6h's job. One real consequence of this assumption, named rather than silently hit later: by
- * the time this router can answer any call, an identity necessarily already exists (starting
- * {@code SessionManager} requires one), so {@code identity.create}'s success path — while
- * genuinely correct and unit-testable in isolation — is not reachable through a normally-composed
- * running daemon. See {@link #handleIdentityCreate}'s own Javadoc.
- *
- * <p><b>{@link #attachEventBroadcaster} exists for the identical reason {@code
- * PrintingDaemonEventListener.attachSessionManager} does</b> (see that class's own Javadoc): this
- * router must be constructed before {@code DaemonWebSocketServer} (which needs it as a {@link
- * WebSocketTextHandler}), but this router needs a way to push events out to every connected
- * session, so that capability is threaded through after both exist, not at construction — a real
- * ordering constraint, not a design preference. Depends on {@link EventBroadcaster} — a single-
- * method abstraction over {@code DaemonWebSocketServer.broadcast(String)} — rather than that
- * class directly, discovered to be necessary while writing this router's own tests: {@code
- * DaemonWebSocketServer} is {@code final} and directly owns a real Netty event-loop/channel
- * internally (confirmed by reading its real implementation), so nothing could stand in for it in
- * a unit test without this seam. {@code server::broadcast} already satisfies {@link
- * EventBroadcaster} exactly, so real wiring (M6h's future {@code DaemonMain}) costs nothing beyond
- * a method reference; a test supplies a capturing lambda instead. Matches this project's
- * established pattern for exactly this situation — {@code ContactService.DiscoveryLookup} exists
- * for the identical reason, decoupling from a concrete network-touching dependency its own tests
- * can't construct for real.
- *
- * <p><b>{@code contentType} is currently rejected unless {@code "text/plain"}</b> — {@code
- * SessionManager.sendChatMessage} hardcodes {@code "text/plain"} for every outgoing {@code
- * ChatMessagePayload} internally (confirmed by reading the real implementation), so honoring a
- * caller's stated {@code contentType} without it actually taking effect would silently
- * misrepresent what was sent. Named as a real, tracked backend gap in the README's M6g-4 section,
- * not solved here — redesigning {@code ChatMessagePayload}'s wire shape is out of this router's
- * own scope.
- *
- * <p><b>No live end-to-end test in this milestone.</b> Matching {@code docs/M6g-gap-analysis-and-
- * plan.md §3}'s own "Deferred to M6h: live end-to-end test with a real WebSocket client" —
- * verification here is unit tests against a real, fully-started {@code SessionManager} (real
- * SQLite, real {@code SqliteSignalProtocolStore}, a fake {@code PeerNetworkService} — see {@code
- * JsonRpcRouterTest}'s own setup), calling the package-private {@link #handle} directly rather
- * than {@link #onMessage} (see that method's own Javadoc for why {@code WebSocketSession}
- * couldn't be constructed in a test at all), and a capturing {@link EventBroadcaster} lambda in
- * place of a real {@code DaemonWebSocketServer}. The same testable-seam discipline this project
- * has applied at every milestone boundary since M6b. A real {@code DaemonWebSocketServer} + real
- * WebSocket client + this router, wired together and run for real, is M6h's own checkpoint to
- * prove — the same "prove the seam in isolation, then prove the live wiring separately" pattern
- * the M6g-3 real-hardware checkpoint (see README) already established works for this project.
+ * <p>Enforces daemon lifecycle gating across {@link DaemonLifecycleState#UNINITIALIZED},
+ * {@link DaemonLifecycleState#LOCKED}, and {@link DaemonLifecycleState#READY}, dispatching
+ * {@code identity.*}, {@code vault.*}, {@code contacts.*}, {@code conversations.*},
+ * {@code messages.*}, {@code files.*}, and {@code network.*} methods and broadcasting
+ * {@code event.*} notifications to authenticated WebSocket clients.
  */
 public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventListener {
 
+    private static final Logger log = LoggerFactory.getLogger(JsonRpcRouter.class);
+
     public static final Duration DEFAULT_BUNDLE_REFRESH_AGE = Duration.ofMinutes(10);
+
+    /** Callback triggered once on {@code identity.create} when starting from {@link DaemonLifecycleState#UNINITIALIZED}. */
+    @FunctionalInterface
+    public interface IdentityInitializer {
+        PeerId initializeDaemon(Identity identity) throws Exception;
+    }
+
+    /** Callback triggered once on {@code vault.unlock} when starting from {@link DaemonLifecycleState#LOCKED}. */
+    @FunctionalInterface
+    public interface VaultUnlocker {
+        PeerId unlockDaemon(byte[] vaultMasterKey) throws Exception;
+    }
 
     private final IdentityService identityService;
     private final Path dataDir;
-    private final SessionManager sessionManager;
-    private final PeerNetworkService network;
-    private final StorageService storage;
-    private final PeerRoutingTable routingTable;
-    private final ContactService contactService;
+    private volatile SessionManager sessionManager;
+    private volatile PeerNetworkService network;
+    private volatile StorageService storage;
+    private volatile PeerRoutingTable routingTable;
+    private volatile ContactService contactService;
     private final LongSupplier clock;
     private final Duration bundleRefreshAge;
     private final Random bundleSelectionRandom = new SecureRandom();
+    private final Object lifecycleLock = new Object();
+    private volatile DaemonLifecycleState lifecycleState;
+    private volatile IdentityInitializer identityInitializer;
+    private volatile VaultUnlocker vaultUnlocker;
+    private volatile byte[] activeVaultMasterKey;
+    private volatile int vaultPbkdf2Iterations = KeyVaultCipher.DEFAULT_PBKDF2_ITERATIONS;
 
     /**
      * The single capability this router needs from whatever transport is actually pushing bytes
@@ -130,11 +120,15 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     /**
      * Where an invite code produced by {@code identity.inviteCode} tells the recipient to look this
-     * node up (the {@code d} field); {@code null} omits the field. Set once by the composition root
-     * after construction, for the same ordering reason as {@link #attachEventBroadcaster}; the
-     * constructor is unchanged so existing callers and tests are unaffected.
+     * node up (the {@code d} field); {@code null} omits the field. Backed by a supplier so active
+     * relay failover updates generated invites dynamically.
      */
-    private volatile String inviteDiscoveryAddress;
+    private volatile Supplier<String> inviteDiscoveryAddressSupplier = () -> null;
+    private volatile Supplier<RelayManager.Status> relayStatusSupplier;
+    private volatile LongSupplier lastDiscoveryPublishMillisSupplier = () -> 0L;
+    private volatile Runnable discoveryRepublishTrigger = () -> { };
+    private volatile OutboxWorker outboxWorker;
+    private volatile String configuredDefaultDisplayName;
 
     public JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
                           PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
@@ -146,6 +140,14 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     public JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
                           PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
                           ContactService contactService, LongSupplier clock, Duration bundleRefreshAge) {
+        this(identityService, dataDir, sessionManager, network, storage, routingTable, contactService,
+                clock, bundleRefreshAge, DaemonLifecycleState.READY, null);
+    }
+
+    private JsonRpcRouter(IdentityService identityService, Path dataDir, SessionManager sessionManager,
+                          PeerNetworkService network, StorageService storage, PeerRoutingTable routingTable,
+                          ContactService contactService, LongSupplier clock, Duration bundleRefreshAge,
+                          DaemonLifecycleState initialState, IdentityInitializer identityInitializer) {
         this.identityService = identityService;
         this.dataDir = dataDir;
         this.sessionManager = sessionManager;
@@ -153,13 +155,105 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         this.storage = storage;
         this.routingTable = routingTable;
         this.contactService = contactService;
-        this.clock = clock;
-        this.bundleRefreshAge = bundleRefreshAge;
+        this.clock = clock != null ? clock : System::currentTimeMillis;
+        this.bundleRefreshAge = bundleRefreshAge != null ? bundleRefreshAge : DEFAULT_BUNDLE_REFRESH_AGE;
+        this.lifecycleState = initialState;
+        this.identityInitializer = identityInitializer;
+    }
+
+    /** F-11a: constructs a router starting in {@link DaemonLifecycleState#UNINITIALIZED} before network bring-up. */
+    public static JsonRpcRouter uninitialized(IdentityService identityService, Path dataDir,
+                                              IdentityInitializer identityInitializer) {
+        return new JsonRpcRouter(identityService, dataDir, null, null, null, null, null,
+                System::currentTimeMillis, DEFAULT_BUNDLE_REFRESH_AGE,
+                DaemonLifecycleState.UNINITIALIZED, identityInitializer);
+    }
+
+    /** Constructs a router starting in {@link DaemonLifecycleState#LOCKED} awaiting {@code vault.unlock}. */
+    public static JsonRpcRouter locked(IdentityService identityService, Path dataDir,
+                                       VaultUnlocker vaultUnlocker) {
+        JsonRpcRouter router = new JsonRpcRouter(identityService, dataDir, null, null, null, null, null,
+                System::currentTimeMillis, DEFAULT_BUNDLE_REFRESH_AGE,
+                DaemonLifecycleState.LOCKED, null);
+        router.vaultUnlocker = vaultUnlocker;
+        return router;
+    }
+
+    /** Supplies the currently unlocked 32-byte vault master key so runtime passphrase rotation works seamlessly. */
+    public void setActiveVaultMasterKey(byte[] vaultMasterKey) {
+        this.activeVaultMasterKey = vaultMasterKey != null ? vaultMasterKey.clone() : null;
+    }
+
+    /** Test seam allowing faster PBKDF2 iteration counts (>= 10,000) in unit tests; production uses 600,000. */
+    public void setVaultPbkdf2Iterations(int iterations) {
+        if (iterations < KeyVaultCipher.MIN_PBKDF2_ITERATIONS) {
+            throw new IllegalArgumentException("iterations must be >= " + KeyVaultCipher.MIN_PBKDF2_ITERATIONS);
+        }
+        this.vaultPbkdf2Iterations = iterations;
+    }
+
+    /** F-11a: attaches the started node services after {@code identity.create} initializes the runtime. */
+    public void completeInitialization(SessionManager sessionManager, PeerNetworkService network,
+                                         StorageService storage, PeerRoutingTable routingTable,
+                                         ContactService contactService, OutboxWorker outboxWorker) {
+        this.sessionManager = sessionManager;
+        this.network = network;
+        this.storage = storage;
+        this.routingTable = routingTable;
+        this.contactService = contactService;
+        this.outboxWorker = outboxWorker;
+        this.lifecycleState = DaemonLifecycleState.READY;
+    }
+
+    public DaemonLifecycleState lifecycleState() {
+        return lifecycleState;
     }
 
     /** See class Javadoc — must be called once a real broadcaster exists, before any push event needs to go out. */
     public void setInviteDiscoveryAddress(String discoveryMultiaddr) {
-        this.inviteDiscoveryAddress = discoveryMultiaddr;
+        this.inviteDiscoveryAddressSupplier = () -> discoveryMultiaddr;
+    }
+
+    /** A-4b: supplies the current active relay multiaddr for generated invite codes. */
+    public void setInviteDiscoveryAddressSupplier(Supplier<String> supplier) {
+        this.inviteDiscoveryAddressSupplier = supplier != null ? supplier : () -> null;
+    }
+
+    /** A-4f: supplies live relay lifecycle status from {@link RelayManager}. */
+    public void setRelayStatusSupplier(Supplier<RelayManager.Status> supplier) {
+        this.relayStatusSupplier = supplier;
+    }
+
+    /** A-4f: supplies the last successful discovery record publication timestamp (epoch ms, 0 if none). */
+    public void setLastDiscoveryPublishMillisSupplier(LongSupplier supplier) {
+        this.lastDiscoveryPublishMillisSupplier = supplier != null ? supplier : () -> 0L;
+    }
+
+    /** Triggers an immediate discovery record republication when identity metadata (e.g. {@code @handle}) changes. */
+    public void setDiscoveryRepublishTrigger(Runnable trigger) {
+        this.discoveryRepublishTrigger = trigger != null ? trigger : () -> { };
+    }
+
+    /** Sets an optional default display name from {@code config.json} used when {@code identity.create} omits {@code displayName}. */
+    public void setConfiguredDefaultDisplayName(String displayName) {
+        this.configuredDefaultDisplayName = (displayName != null && !displayName.isBlank()) ? displayName : null;
+    }
+
+    /** F-8b: injects the running outbox worker used by {@code messages.retry}. */
+    public void setOutboxWorker(OutboxWorker outboxWorker) {
+        this.outboxWorker = outboxWorker;
+    }
+
+    private OutboxWorker resolveOutboxWorker() {
+        OutboxWorker worker = this.outboxWorker;
+        if (worker != null) {
+            return worker;
+        }
+        OutboxWorker fallback = new OutboxWorker(
+                storage, sessionManager, routingTable, this, contactService::refreshRoute,
+                msg -> log.info("{}", msg));
+        this.outboxWorker = fallback;
+        return fallback;
     }
 
     public void attachEventBroadcaster(EventBroadcaster eventBroadcaster) {
@@ -253,26 +347,67 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     private CompletableFuture<JsonRpcResponse> dispatchMethod(JsonRpcRequest request) {
         try {
+            if (lifecycleState == DaemonLifecycleState.UNINITIALIZED) {
+                return switch (request.method()) {
+                    case "identity.create" -> handleIdentityCreate(request);
+                    case "identity.get" -> handleIdentityGet(request);
+                    case "network.status" -> handleNetworkStatus(request);
+                    case "vault.status" -> handleVaultStatus(request);
+                    default -> CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                            request.id(),
+                            JsonRpcError.of(DaemonErrorCode.NOT_INITIALIZED,
+                                    "daemon is UNINITIALIZED; call identity.create first")));
+                };
+            }
+            if (lifecycleState == DaemonLifecycleState.LOCKED) {
+                return switch (request.method()) {
+                    case "vault.status" -> handleVaultStatus(request);
+                    case "vault.unlock" -> handleVaultUnlock(request);
+                    case "identity.get" -> handleIdentityGet(request);
+                    case "network.status" -> handleNetworkStatus(request);
+                    default -> CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                            request.id(),
+                            JsonRpcError.of(DaemonErrorCode.VAULT_LOCKED,
+                                    "daemon key vault is LOCKED; call vault.unlock first")));
+                };
+            }
             return switch (request.method()) {
                 case "identity.create" -> handleIdentityCreate(request);
                 case "identity.get" -> handleIdentityGet(request);
+                case "identity.setHandle" -> handleIdentitySetHandle(request);
                 case "identity.inviteCode" -> handleIdentityInviteCode(request);
+                case "vault.status" -> handleVaultStatus(request);
+                case "vault.unlock" -> handleVaultUnlock(request);
+                case "vault.setPassphrase" -> handleVaultSetPassphrase(request);
                 case "contacts.add" -> handleContactsAdd(request);
+                case "contacts.resolveHandle" -> handleContactsResolveHandle(request);
                 case "contacts.list" -> handleContactsList(request);
+                case "contacts.verify" -> handleContactsVerify(request);
+                case "contacts.safetyNumber" -> handleContactsSafetyNumber(request);
+                case "contacts.block" -> handleContactsBlock(request);
+                case "contacts.unblock" -> handleContactsUnblock(request);
+                case "contacts.blockedList" -> handleContactsBlockedList(request);
+                case "contacts.resetSession" -> handleContactsResetSession(request);
                 case "conversations.list" -> handleConversationsList(request);
                 case "conversations.createGroup" -> deferredMethod(request,
                         "group conversations are available in a future version");
                 case "messages.send" -> handleMessagesSend(request);
+                case "messages.retry" -> handleMessagesRetry(request);
+                case "messages.markRead" -> handleMessagesMarkRead(request);
                 case "messages.history" -> handleMessagesHistory(request);
                 case "files.send" -> handleFilesSend(request);
                 case "files.accept" -> handleFilesAccept(request);
-                case "files.cancel" -> deferredMethod(request,
-                        "canceling file transfers is available in a future version");
+                case "files.cancel" -> handleFilesCancel(request);
+                case "files.list" -> handleFilesList(request);
                 case "network.status" -> handleNetworkStatus(request);
                 case "network.connectedPeers" -> handleNetworkConnectedPeers(request);
                 default -> CompletableFuture.completedFuture(
                         new JsonRpcResponse.Error(request.id(), JsonRpcError.methodNotFound(request.method())));
             };
+        } catch (UnknownConversationException e) {
+            return CompletableFuture.completedFuture(
+                    new JsonRpcResponse.Error(request.id(),
+                            JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONVERSATION, e.getMessage())));
         } catch (JsonRpcParamException e) {
             return CompletableFuture.completedFuture(
                     new JsonRpcResponse.Error(request.id(), JsonRpcError.invalidParams(e.getMessage())));
@@ -304,25 +439,170 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
      * DaemonErrorCode#INVALID_REQUEST} for lack of a more specific named value — see that enum's
      * own Javadoc for why this is the closest fit among the ten it's limited to.
      */
-    private CompletableFuture<JsonRpcResponse> handleIdentityCreate(JsonRpcRequest request) throws JsonRpcParamException {
-        String displayName = request.optionalString("displayName", "anonymous");
-        if (identityService.hasIdentity()) {
-            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
-                    JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST,
-                            "an identity already exists for this daemon; identity.create refuses to overwrite it")));
+    private CompletableFuture<JsonRpcResponse> handleIdentityCreate(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        String fallbackName = configuredDefaultDisplayName != null ? configuredDefaultDisplayName : "anonymous";
+        String displayName = request.optionalString("displayName", fallbackName);
+        String passphrase = request.optionalString("passphrase", null);
+        if (passphrase != null && !passphrase.isEmpty() && passphrase.length() < VaultKeyManager.MIN_PASSPHRASE_LENGTH) {
+            throw new JsonRpcParamException(
+                    "\"passphrase\" must be at least " + VaultKeyManager.MIN_PASSPHRASE_LENGTH + " characters");
         }
         Identity identity;
-        try {
-            identity = identityService.createIdentity(displayName);
-        } catch (IllegalArgumentException e) {
-            // F-13b: a rejected display name (null, too long, control/line-break characters) is
-            // the client's mistake, not a daemon failure -- report it as such rather than as an
-            // internal error. createIdentity validates before writing, so nothing was created.
-            throw new JsonRpcParamException(e.getMessage());
+        PeerId canonicalPeerId;
+        synchronized (lifecycleLock) {
+            if (identityService.hasIdentity()) {
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
+                        JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST,
+                                "an identity already exists for this daemon; identity.create refuses to overwrite it")));
+            }
+            try {
+                identity = identityService.createIdentity(displayName);
+            } catch (IllegalArgumentException e) {
+                // F-13b: a rejected display name is the client's mistake, not an internal error.
+                throw new JsonRpcParamException(e.getMessage());
+            }
+            try {
+                byte[] masterKey = this.activeVaultMasterKey;
+                if (masterKey == null && identityService instanceof JavaIdentityService) {
+                    masterKey = VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir);
+                    this.activeVaultMasterKey = masterKey.clone();
+                }
+                IdentityInitializer init = this.identityInitializer;
+                if (init != null) {
+                    canonicalPeerId = init.initializeDaemon(identity);
+                } else {
+                    if (masterKey != null) {
+                        SignalIdentityVault.loadOrCreate(dataDir, masterKey);
+                    } else {
+                        SignalIdentityVault.loadOrCreate(dataDir);
+                    }
+                    canonicalPeerId = resolveCanonicalPeerId(identity);
+                }
+                if (passphrase != null && !passphrase.isEmpty()) {
+                    if (masterKey == null) {
+                        masterKey = VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir);
+                        this.activeVaultMasterKey = masterKey.clone();
+                    }
+                    if (identityService instanceof JavaIdentityService jis) {
+                        jis.setVaultMasterKey(masterKey);
+                    }
+                    VaultKeyManager.rewrapMasterKey(
+                            dataDir, masterKey, passphrase.toCharArray(), vaultPbkdf2Iterations);
+                }
+                this.lifecycleState = DaemonLifecycleState.READY;
+            } catch (Exception e) {
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                        request.id(), JsonRpcError.internalError("failed to initialize daemon after identity creation: " + e.getMessage())));
+            }
         }
-        SignalIdentityVault.loadOrCreate(dataDir);
+        onNetworkStatusChanged();
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
-                request.id(), RpcJsonMapper.identityJson(identity, sessionManager.localPeerId())));
+                request.id(), RpcJsonMapper.identityJson(identity, canonicalPeerId)));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleVaultStatus(JsonRpcRequest request) {
+        boolean locked = lifecycleState == DaemonLifecycleState.LOCKED;
+        boolean passphraseProtected = locked || VaultKeyManager.isPassphraseProtected(dataDir);
+        JsonObject status = JsonObject.builder()
+                .put("state", lifecycleState.name())
+                .put("locked", locked)
+                .put("passphraseProtected", passphraseProtected)
+                .build();
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), status));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleVaultUnlock(JsonRpcRequest request) throws JsonRpcParamException {
+        String passphrase = request.requireString("passphrase");
+        synchronized (lifecycleLock) {
+            if (lifecycleState != DaemonLifecycleState.LOCKED) {
+                JsonObject status = JsonObject.builder()
+                        .put("state", lifecycleState.name())
+                        .put("locked", false)
+                        .put("passphraseProtected", VaultKeyManager.isPassphraseProtected(dataDir))
+                        .build();
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), status));
+            }
+            byte[] masterKey;
+            try {
+                masterKey = VaultKeyManager.unlockWithPassphrase(dataDir, passphrase.toCharArray());
+            } catch (VaultLockedException e) {
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                        request.id(), JsonRpcError.of(DaemonErrorCode.VAULT_LOCKED, "invalid vault passphrase")));
+            }
+            try {
+                this.activeVaultMasterKey = masterKey.clone();
+                if (identityService instanceof JavaIdentityService jis) {
+                    jis.setVaultMasterKey(masterKey);
+                }
+                VaultUnlocker unlocker = this.vaultUnlocker;
+                if (unlocker != null) {
+                    unlocker.unlockDaemon(masterKey);
+                }
+                this.lifecycleState = DaemonLifecycleState.READY;
+            } catch (Exception e) {
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                        request.id(), JsonRpcError.internalError("failed to start daemon after vault unlock: " + e.getMessage())));
+            }
+        }
+        onNetworkStatusChanged();
+        JsonObject result = JsonObject.builder()
+                .put("state", DaemonLifecycleState.READY.name())
+                .put("locked", false)
+                .put("passphraseProtected", VaultKeyManager.isPassphraseProtected(dataDir))
+                .build();
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), result));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleVaultSetPassphrase(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        String currentPassphrase = request.optionalString("currentPassphrase", null);
+        String newPassphrase = request.optionalString("newPassphrase", null);
+        if (newPassphrase != null && !newPassphrase.isEmpty()
+                && newPassphrase.length() < VaultKeyManager.MIN_PASSPHRASE_LENGTH) {
+            throw new JsonRpcParamException(
+                    "\"newPassphrase\" must be at least " + VaultKeyManager.MIN_PASSPHRASE_LENGTH + " characters");
+        }
+        synchronized (lifecycleLock) {
+            byte[] masterKey;
+            if (VaultKeyManager.isPassphraseProtected(dataDir)) {
+                if (currentPassphrase == null || currentPassphrase.isEmpty()) {
+                    throw new JsonRpcParamException(
+                            "\"currentPassphrase\" is required when the vault is already passphrase-protected");
+                }
+                try {
+                    masterKey = VaultKeyManager.unlockWithPassphrase(dataDir, currentPassphrase.toCharArray());
+                } catch (VaultLockedException e) {
+                    return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                            request.id(), JsonRpcError.of(DaemonErrorCode.VAULT_LOCKED, "current passphrase is incorrect")));
+                }
+            } else {
+                masterKey = this.activeVaultMasterKey != null
+                        ? this.activeVaultMasterKey.clone()
+                        : VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir);
+            }
+
+            this.activeVaultMasterKey = masterKey.clone();
+            if (identityService instanceof JavaIdentityService jis) {
+                jis.setVaultMasterKey(masterKey);
+                // Ensure any legacy plaintext identity.key is migrated under masterKey before locking
+                if (jis.hasIdentity()) {
+                    jis.rawPrivateKeySeed();
+                }
+            }
+            char[] nextChars = (newPassphrase == null || newPassphrase.isEmpty())
+                    ? null
+                    : newPassphrase.toCharArray();
+            VaultKeyManager.rewrapMasterKey(dataDir, masterKey, nextChars, vaultPbkdf2Iterations);
+        }
+        boolean protectedNow = VaultKeyManager.isPassphraseProtected(dataDir);
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(),
+                JsonObject.builder()
+                        .put("state", lifecycleState.name())
+                        .put("locked", false)
+                        .put("passphraseProtected", protectedNow)
+                        .build()));
     }
 
     private CompletableFuture<JsonRpcResponse> handleIdentityGet(JsonRpcRequest request) {
@@ -330,15 +610,82 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         try {
             identity = identityService.loadIdentity();
         } catch (IdentityNotFoundException e) {
-            // See class Javadoc -- should not be reachable given this router's own construction-
-            // order assumption, but handled explicitly rather than left to throw out of this
-            // method, for the same reason every other handler here is defensive about backend
-            // state it doesn't fully control.
             return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
                     JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "no identity exists for this daemon yet")));
         }
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
-                request.id(), RpcJsonMapper.identityJson(identity, sessionManager.localPeerId())));
+                request.id(), RpcJsonMapper.identityJson(identity, resolveCanonicalPeerId(identity), currentFormattedHandle())));
+    }
+
+    private String currentFormattedHandle() {
+        StorageService st = this.storage;
+        if (st == null) {
+            return null;
+        }
+        String raw = st.getDaemonState("identity.handle");
+        String norm = DiscoveryHandles.normalizeOrNull(raw);
+        return norm != null ? "@" + norm : null;
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleIdentitySetHandle(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        Identity identity;
+        try {
+            identity = identityService.loadIdentity();
+        } catch (IdentityNotFoundException e) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
+                    JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "no identity exists for this daemon yet")));
+        }
+        String rawHandle = request.optionalString("handle", null);
+        PeerId ownPeerId = resolveCanonicalPeerId(identity);
+        if (rawHandle == null || rawHandle.isBlank()) {
+            storage.setDaemonState("identity.handle", "");
+            discoveryRepublishTrigger.run();
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                    request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, null)));
+        }
+
+        final String normalized;
+        try {
+            normalized = DiscoveryHandles.normalizeHandle(rawHandle);
+        } catch (IllegalArgumentException e) {
+            throw new JsonRpcParamException(e.getMessage());
+        }
+
+        String activeDiscovery = inviteDiscoveryAddressSupplier.get();
+        CompletableFuture<Boolean> availabilityCheck;
+        if (activeDiscovery != null && !activeDiscovery.isBlank() && contactService != null) {
+            availabilityCheck = contactService.resolveHandle(normalized, activeDiscovery)
+                    .handle((resolved, err) -> resolved == null || resolved.peerId().equals(ownPeerId));
+        } else {
+            availabilityCheck = CompletableFuture.completedFuture(true);
+        }
+
+        return availabilityCheck.thenApply(available -> {
+            if (!Boolean.TRUE.equals(available)) {
+                return (JsonRpcResponse) new JsonRpcResponse.Error(
+                        request.id(),
+                        JsonRpcError.of(DaemonErrorCode.HANDLE_TAKEN,
+                                "handle @" + normalized + " is already claimed on the active discovery server"));
+            }
+            storage.setDaemonState("identity.handle", normalized);
+            discoveryRepublishTrigger.run();
+            return new JsonRpcResponse.Success(
+                    request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized));
+        });
+    }
+
+    private PeerId resolveCanonicalPeerId(Identity identity) {
+        if (identity.publicKey() != null && identity.publicKey().length >= 32) {
+            try {
+                byte[] raw = Ed25519RecordKeys.rawPublicKeyFromX509(identity.publicKey());
+                return PeerId.of(Ed25519RecordKeys.peerIdFromRawPublicKey(raw));
+            } catch (RuntimeException ignored) {
+                // Test fakes with non-X.509 placeholder key bytes fall back below.
+            }
+        }
+        SessionManager currentSessionManager = this.sessionManager;
+        return currentSessionManager != null ? currentSessionManager.localPeerId() : PeerId.of(identity.peerId());
     }
 
     /**
@@ -354,17 +701,52 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             return CompletableFuture.completedFuture(new JsonRpcResponse.Error(request.id(),
                     JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "no identity exists for this daemon yet")));
         }
+        String discoveryAddr = inviteDiscoveryAddressSupplier.get();
         String code = InviteCodeCodec.encode(
-                new InviteCode(sessionManager.localPeerId(), inviteDiscoveryAddress, displayName));
-        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
-                request.id(), JsonObject.builder().put("inviteCode", code).build()));
+                new InviteCode(sessionManager.localPeerId(), discoveryAddr, displayName));
+        String formattedHandle = currentFormattedHandle();
+        String handleLink = null;
+        if (formattedHandle != null) {
+            String bare = formattedHandle.substring(1);
+            handleLink = "p2pchat://u/" + bare
+                    + (discoveryAddr != null && !discoveryAddr.isBlank()
+                            ? "?d=" + java.net.URLEncoder.encode(discoveryAddr, java.nio.charset.StandardCharsets.UTF_8)
+                            : "");
+        }
+        JsonObject.Builder body = JsonObject.builder()
+                .put("inviteCode", code)
+                .put("deepLink", "p2pchat://invite/" + code)
+                .put("handle", formattedHandle == null
+                        ? com.p2pchat.daemon.json.JsonNull.INSTANCE
+                        : new com.p2pchat.daemon.json.JsonString(formattedHandle))
+                .put("handleLink", handleLink == null
+                        ? com.p2pchat.daemon.json.JsonNull.INSTANCE
+                        : new com.p2pchat.daemon.json.JsonString(handleLink));
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), body.build()));
     }
 
     private CompletableFuture<JsonRpcResponse> handleContactsAdd(JsonRpcRequest request) throws JsonRpcParamException {
-        String inviteCode = request.requireString("inviteCode");
-        return contactService.addContact(inviteCode).thenApply(result -> switch (result) {
-            case ContactAddResult.Added added ->
-                    new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactJson(added.contact()));
+        String handle = request.optionalString("handle", null);
+        String discoveryAddress = request.optionalString("discoveryAddress", null);
+        boolean refresh = request.optionalBoolean("refresh", false);
+        CompletableFuture<ContactAddResult> addFuture;
+        if (handle != null && !handle.isBlank()) {
+            addFuture = contactService.addContactByHandle(handle, discoveryAddress, refresh);
+        } else {
+            String inviteCode = request.requireString("inviteCode");
+            addFuture = contactService.addContact(inviteCode, refresh);
+        }
+        return addFuture.thenApply(result -> switch (result) {
+            case ContactAddResult.Added added -> {
+                String conversationId = added.conversationId();
+                if (conversationId == null) {
+                    conversationId = ConversationIds.direct(sessionManager.localPeerId(), added.contact().peerId());
+                    storage.saveConversation(new Conversation(
+                            conversationId, ConversationType.DIRECT, added.contact().peerId().value(), clock.getAsLong()));
+                }
+                yield (JsonRpcResponse) new JsonRpcResponse.Success(
+                        request.id(), RpcJsonMapper.contactJson(added.contact(), conversationId, added.warnings()));
+            }
             case ContactAddResult.Failed failed ->
                     new JsonRpcResponse.Error(request.id(), JsonRpcError.of(mapContactFailureReason(failed.reason()), failed.message()));
         });
@@ -389,15 +771,202 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactsJson(storage.listContacts())));
     }
 
+    private CompletableFuture<JsonRpcResponse> handleContactsResolveHandle(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        String handle = request.requireString("handle");
+        String discoveryAddress = request.optionalString("discoveryAddress", null);
+        final String normalized;
+        try {
+            normalized = DiscoveryHandles.normalizeHandle(handle);
+        } catch (IllegalArgumentException e) {
+            throw new JsonRpcParamException(e.getMessage());
+        }
+        return contactService.resolveHandle(normalized, discoveryAddress)
+                .thenApply(resolved -> {
+                    if (resolved == null) {
+                        return (JsonRpcResponse) new JsonRpcResponse.Success(
+                                request.id(),
+                                JsonObject.builder()
+                                        .put("found", false)
+                                        .put("handle", "@" + normalized)
+                                        .build());
+                    }
+                    return new JsonRpcResponse.Success(
+                            request.id(),
+                            JsonObject.builder()
+                                    .put("found", true)
+                                    .put("handle", "@" + resolved.handle())
+                                    .put("peerId", resolved.peerId().value())
+                                    .put("displayName", resolved.displayName() == null
+                                            ? com.p2pchat.daemon.json.JsonNull.INSTANCE
+                                            : new com.p2pchat.daemon.json.JsonString(resolved.displayName()))
+                                    .put("relayMultiaddr", resolved.relayMultiaddr() == null
+                                            ? com.p2pchat.daemon.json.JsonNull.INSTANCE
+                                            : new com.p2pchat.daemon.json.JsonString(resolved.relayMultiaddr()))
+                                    .build());
+                })
+                .exceptionally(err -> {
+                    Throwable cause = err instanceof CompletionException && err.getCause() != null
+                            ? err.getCause() : err;
+                    DaemonErrorCode code = cause instanceof ContactService.RouteVerificationException
+                            ? DaemonErrorCode.MALFORMED_RECORD
+                            : DaemonErrorCode.RELAY_UNAVAILABLE;
+                    return new JsonRpcResponse.Error(
+                            request.id(),
+                            JsonRpcError.of(code, cause.getMessage() != null ? cause.getMessage() : "handle lookup failed"));
+                });
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsVerify(JsonRpcRequest request) throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        boolean verified = request.optionalBoolean("verified", true);
+        if (!storage.setContactVerified(peerId, verified)) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(),
+                    JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
+        }
+        Contact updated = storage.getContact(peerId);
+        return CompletableFuture.completedFuture(
+                new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactJson(updated)));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsBlock(JsonRpcRequest request) throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        if (peerId.equals(sessionManager.localPeerId())) {
+            throw new JsonRpcParamException("cannot block this daemon's own peerId");
+        }
+        String reason = request.optionalString("reason", null);
+        long blockedAt = clock.getAsLong();
+        storage.blockPeer(peerId, reason, blockedAt);
+        // Cancel any active transfers in the direct conversation with this blocked peer
+        String directConversationId = ConversationIds.direct(sessionManager.localPeerId(), peerId);
+        for (FileTransfer transfer : storage.listFileTransfers(directConversationId)) {
+            if (transfer.state() == TransferState.OFFERED
+                    || transfer.state() == TransferState.ACCEPTED
+                    || transfer.state() == TransferState.IN_PROGRESS) {
+                sessionManager.cancelFileTransfer(transfer.transferId());
+            }
+        }
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(),
+                JsonObject.builder()
+                        .put("peerId", peerId.value())
+                        .put("blocked", true)
+                        .put("blockedAt", blockedAt)
+                        .build()));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsUnblock(JsonRpcRequest request) throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        boolean removed = storage.unblockPeer(peerId);
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(),
+                JsonObject.builder()
+                        .put("peerId", peerId.value())
+                        .put("unblocked", removed)
+                        .build()));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsBlockedList(JsonRpcRequest request) {
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(), RpcJsonMapper.blockedPeersJson(storage.listBlockedPeers())));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsResetSession(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        if (peerId.equals(sessionManager.localPeerId())) {
+            throw new JsonRpcParamException("cannot reset session with this daemon's own peerId");
+        }
+        boolean sessionReset = sessionManager.resetPeerSession(peerId);
+        return contactService.refreshRoute(peerId)
+                .handle((refreshed, err) -> refreshed != null && err == null)
+                .thenApply(routeRefreshed -> {
+                    int rescheduled = storage.rescheduleAllOutboxForPeer(peerId, clock.getAsLong());
+                    if (rescheduled > 0) {
+                        OutboxWorker worker = this.outboxWorker;
+                        if (worker != null) {
+                            worker.triggerNow();
+                        }
+                    }
+                    return (JsonRpcResponse) new JsonRpcResponse.Success(
+                            request.id(),
+                            JsonObject.builder()
+                                    .put("peerId", peerId.value())
+                                    .put("sessionReset", sessionReset)
+                                    .put("routeRefreshed", routeRefreshed)
+                                    .put("rescheduledOutboxCount", rescheduled)
+                                    .build());
+                });
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsSafetyNumber(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        PeerId remotePeerId = parsePeerIdParam(request, "peerId");
+        Contact contact = storage.getContact(remotePeerId);
+        PeerRoute route = routingTable.get(remotePeerId);
+        if (contact == null && route == null && !sessionManager.hasSession(remotePeerId)) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(),
+                    JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + remotePeerId.value())));
+        }
+        PeerId localPeerId = sessionManager.localPeerId();
+        byte[] localSignalKey = sessionManager.localSignalIdentityKeyBytes();
+        byte[] remoteSignalKey = sessionManager.remoteSignalIdentityKeyBytes(remotePeerId);
+        if (remoteSignalKey == null && route != null && route.hasPreKeyBundle()) {
+            PreKeyBundle cachedBundle = decodeBundleIfPresent(route);
+            if (cachedBundle != null && cachedBundle.getIdentityKey() != null) {
+                remoteSignalKey = cachedBundle.getIdentityKey().serialize();
+            }
+        }
+        SafetyNumberGenerator.SafetyNumber safety = SafetyNumberGenerator.generate(
+                localPeerId, localSignalKey, remotePeerId, remoteSignalKey);
+        JsonArray.Builder groups = JsonArray.builder();
+        for (String chunk : safety.groups()) {
+            groups.add(new com.p2pchat.daemon.json.JsonString(chunk));
+        }
+
+        JsonObject payload = JsonObject.builder()
+                .put("peerId", remotePeerId.value())
+                .put("verified", contact != null && contact.verified())
+                .put("signalIdentityBound", safety.signalIdentityBound())
+                .put("safetyNumber", safety.formatted())
+                .put("groups", groups.build())
+                .build();
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), payload));
+    }
+
+    private static PeerId parsePeerIdParam(JsonRpcRequest request, String field) throws JsonRpcParamException {
+        String raw = request.requireString(field);
+        try {
+            return PeerId.of(raw);
+        } catch (IllegalArgumentException e) {
+            throw new JsonRpcParamException("\"" + field + "\" must be a non-blank peer ID");
+        }
+    }
+
     private CompletableFuture<JsonRpcResponse> handleConversationsList(JsonRpcRequest request) {
         return CompletableFuture.completedFuture(
                 new JsonRpcResponse.Success(request.id(), RpcJsonMapper.conversationsJson(storage.listConversations())));
     }
 
-    private CompletableFuture<JsonRpcResponse> handleMessagesSend(JsonRpcRequest request) throws JsonRpcParamException {
+    private CompletableFuture<JsonRpcResponse> handleMessagesSend(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
         String conversationId = request.requireString("conversationId");
         String contentType = request.optionalString("contentType", "text/plain");
         String content = request.requireString("content");
+        String replyToMessageId = request.optionalString("replyToMessageId", null);
+        if (replyToMessageId != null) {
+            if (replyToMessageId.isBlank()) {
+                replyToMessageId = null;
+            } else {
+                try {
+                    java.util.UUID.fromString(replyToMessageId);
+                } catch (IllegalArgumentException e) {
+                    throw new JsonRpcParamException("\"replyToMessageId\" must be a valid UUID");
+                }
+            }
+        }
 
         if (!contentType.equals("text/plain")) {
             // See class Javadoc's "contentType is currently rejected" note.
@@ -406,11 +975,59 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         }
 
         PeerId targetPeerId = resolveOtherPartyOfDirectConversation(conversationId);
-        PeerRoute initialRoute = routingTable.get(targetPeerId);
+        if (storage.isPeerBlocked(targetPeerId)) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(),
+                    JsonRpcError.of(DaemonErrorCode.PEER_BLOCKED,
+                            "cannot send message to blocked peer: " + targetPeerId.value())));
+        }
+        final String effectiveReplyTo = replyToMessageId;
+        return withRefreshedRouteIfNeeded(request.id(), targetPeerId, false,
+                route -> sendWithResolvedRoute(request.id(), targetPeerId, route, conversationId, content, effectiveReplyTo));
+    }
 
-        if (initialRoute != null && initialRoute.hasPreKeyBundle()
+    private CompletableFuture<JsonRpcResponse> handleMessagesRetry(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
+        String messageId = request.requireString("messageId");
+        Message message = storage.getMessage(messageId);
+        if (message == null) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(), JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "unknown messageId: " + messageId)));
+        }
+        if (!message.senderPeerId().equals(sessionManager.localPeerId())) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(), JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST, "cannot retry an inbound message")));
+        }
+        if (message.state() == DeliveryState.DELIVERED || message.state() == DeliveryState.READ) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(), JsonRpcError.of(DaemonErrorCode.INVALID_REQUEST,
+                    "message is already " + message.state().name())));
+        }
+        PeerId targetPeerId = resolveOtherPartyOfDirectConversation(message.conversationId());
+        return withRefreshedRouteIfNeeded(request.id(), targetPeerId, true, route ->
+                resolveOutboxWorker().retryMessageNow(messageId, targetPeerId, route).thenApply(result -> {
+                    DeliveryState updatedState = result.status() == ConnectivityStatus.UNREACHABLE
+                            ? DeliveryState.FAILED
+                            : DeliveryState.SENT;
+                    JsonObject.Builder body = JsonObject.builder()
+                            .put("messageId", result.messageId())
+                            .put("state", updatedState.name());
+                    if (result.failureReason() != null) {
+                        body.put("failureReason", result.failureReason());
+                    }
+                    return (JsonRpcResponse) new JsonRpcResponse.Success(request.id(), body.build());
+                }));
+    }
+
+    private CompletableFuture<JsonRpcResponse> withRefreshedRouteIfNeeded(
+            JsonValue requestId, PeerId targetPeerId, boolean refreshWhenMissingBundle,
+            Function<PeerRoute, CompletableFuture<JsonRpcResponse>> action) {
+        PeerRoute initialRoute = routingTable.get(targetPeerId);
+        boolean needsRefresh = initialRoute != null
                 && !sessionManager.hasSession(targetPeerId)
-                && isBundleStale(initialRoute)) {
+                && ((refreshWhenMissingBundle && !initialRoute.hasPreKeyBundle())
+                        || (initialRoute.hasPreKeyBundle() && isBundleStale(initialRoute)));
+        if (needsRefresh) {
             return contactService.refreshRoute(targetPeerId)
                     .handle((refreshed, error) -> {
                         if (error != null) {
@@ -419,8 +1036,8 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                             if (cause instanceof ContactService.RouteVerificationException verificationError) {
                                 return new RefreshOutcome(null, verificationError);
                             }
-                            System.err.println("[json-rpc-router] discovery refresh for stale bundle of "
-                                    + targetPeerId + " failed, falling back to cached bundle: " + cause.getMessage());
+                            log.warn("discovery refresh for stale bundle of {} failed, falling back to cached bundle: {}",
+                                    targetPeerId, cause.getMessage());
                             return new RefreshOutcome(initialRoute, null);
                         }
                         return new RefreshOutcome(refreshed != null ? refreshed : initialRoute, null);
@@ -428,15 +1045,14 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                     .thenCompose(outcome -> {
                         if (outcome.verificationError() != null) {
                             return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
-                                    request.id(),
+                                    requestId,
                                     JsonRpcError.of(DaemonErrorCode.MALFORMED_RECORD,
                                             outcome.verificationError().getMessage())));
                         }
-                        return sendWithResolvedRoute(request.id(), targetPeerId, outcome.route(), conversationId, content);
+                        return action.apply(outcome.route());
                     });
         }
-
-        return sendWithResolvedRoute(request.id(), targetPeerId, initialRoute, conversationId, content);
+        return action.apply(initialRoute);
     }
 
     private record RefreshOutcome(PeerRoute route, ContactService.RouteVerificationException verificationError) {
@@ -450,53 +1066,148 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     }
 
     private CompletableFuture<JsonRpcResponse> sendWithResolvedRoute(
-            JsonValue requestId, PeerId targetPeerId, PeerRoute route, String conversationId, String content) {
+            JsonValue requestId, PeerId targetPeerId, PeerRoute route,
+            String conversationId, String content, String replyToMessageId) {
         String directMultiaddr = route == null ? null : route.directMultiaddr();
         String relayMultiaddr = route == null ? null : route.relayMultiaddr();
         PreKeyBundle bundle = decodeBundleIfPresent(route);
 
-        return sessionManager.sendChatMessage(targetPeerId, directMultiaddr, relayMultiaddr, bundle, conversationId, content)
-                .thenApply(result -> (JsonRpcResponse) new JsonRpcResponse.Success(requestId,
-                        JsonObject.builder().put("messageId", result.messageId()).build()));
+        return sessionManager.sendChatMessage(
+                        targetPeerId, directMultiaddr, relayMultiaddr, bundle, conversationId, content, replyToMessageId)
+                .thenApply(result -> {
+                    if ("PEER_BLOCKED".equals(result.failureReason())) {
+                        return (JsonRpcResponse) new JsonRpcResponse.Error(
+                                requestId,
+                                JsonRpcError.of(DaemonErrorCode.PEER_BLOCKED,
+                                        "cannot send message to blocked peer: " + targetPeerId.value()));
+                    }
+                    DeliveryState state = result.status() == ConnectivityStatus.UNREACHABLE
+                            ? DeliveryState.FAILED
+                            : DeliveryState.SENT;
+                    JsonObject.Builder body = JsonObject.builder()
+                            .put("messageId", result.messageId())
+                            .put("state", state.name());
+                    if (result.failureReason() != null) {
+                        body.put("failureReason", result.failureReason());
+                    }
+                    return (JsonRpcResponse) new JsonRpcResponse.Success(requestId, body.build());
+                });
     }
 
-    private CompletableFuture<JsonRpcResponse> handleMessagesHistory(JsonRpcRequest request) throws JsonRpcParamException {
+    private CompletableFuture<JsonRpcResponse> handleMessagesMarkRead(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
         String conversationId = request.requireString("conversationId");
-        String cursor = request.optionalString("cursor", null);
+        PeerId targetPeerId = resolveOtherPartyOfDirectConversation(conversationId);
+        String upTo = request.optionalString("upToHlcTimestamp",
+                request.optionalString("readUpToHlcTimestamp", null));
+        PeerRoute route = routingTable.get(targetPeerId);
+        String directMultiaddr = route == null ? null : route.directMultiaddr();
+        String relayMultiaddr = route == null ? null : route.relayMultiaddr();
+        try {
+            return sessionManager.markConversationRead(
+                            targetPeerId, directMultiaddr, relayMultiaddr, conversationId, upTo)
+                    .thenApply(result -> (JsonRpcResponse) new JsonRpcResponse.Success(
+                            request.id(),
+                            JsonObject.builder()
+                                    .put("markedCount", result.markedCount())
+                                    .put("hlcTimestamp", result.hlcTimestamp())
+                                    .build()));
+        } catch (IllegalArgumentException e) {
+            throw new JsonRpcParamException("invalid HLC timestamp: " + e.getMessage());
+        }
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleMessagesHistory(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
+        String conversationId = request.requireString("conversationId");
+        if (storage.getConversation(conversationId) == null && ensureConversationForKnownContact(conversationId) == null) {
+            throw new UnknownConversationException(conversationId);
+        }
+        String before = request.optionalString("before", null);
         int limit = request.optionalInt("limit", 50);
         if (limit <= 0) {
             throw new JsonRpcParamException("\"limit\" must be positive");
         }
-        List<Message> messages = storage.queryMessages(conversationId, new Pagination(cursor, limit));
-        return CompletableFuture.completedFuture(
-                new JsonRpcResponse.Success(request.id(), RpcJsonMapper.messagesJson(messages)));
+        MessageHistoryPage page = storage.queryMessagesBefore(conversationId, before, limit);
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(), RpcJsonMapper.messagesHistoryJson(page.messages(), page.nextBefore())));
     }
 
-    private CompletableFuture<JsonRpcResponse> handleFilesSend(JsonRpcRequest request) throws JsonRpcParamException {
+    private CompletableFuture<JsonRpcResponse> handleFilesSend(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
         String conversationId = request.requireString("conversationId");
         String filePath = request.requireString("filePath");
 
         PeerId targetPeerId = resolveOtherPartyOfDirectConversation(conversationId);
-        PeerRoute route = routingTable.get(targetPeerId);
-        String directMultiaddr = route == null ? null : route.directMultiaddr();
-        String relayMultiaddr = route == null ? null : route.relayMultiaddr();
+        if (storage.isPeerBlocked(targetPeerId)) {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(),
+                    JsonRpcError.of(DaemonErrorCode.PEER_BLOCKED,
+                            "cannot send file to blocked peer: " + targetPeerId.value())));
+        }
+        return withRefreshedRouteIfNeeded(request.id(), targetPeerId, true, route -> {
+            String directMultiaddr = route == null ? null : route.directMultiaddr();
+            String relayMultiaddr = route == null ? null : route.relayMultiaddr();
+            PreKeyBundle bundle = decodeBundleIfPresent(route);
 
-        return sessionManager.sendFile(targetPeerId, directMultiaddr, relayMultiaddr, Path.of(filePath))
-                .thenApply(result -> {
-                    if (result.transferId() == null) {
-                        // FileSendResult's own Javadoc: null transferId means no transfer was ever
-                        // registered -- the file didn't exist, or offer construction failed before
-                        // FileTransferHandler ever knew about it. Genuinely different from a
-                        // registered-but-UNREACHABLE outcome (messages.send's own equivalent case
-                        // is still reported as success -- see that handler's own comment) because
-                        // there is no transferId at all here to report, not merely a failed one.
-                        return (JsonRpcResponse) new JsonRpcResponse.Error(request.id(),
-                                JsonRpcError.of(DaemonErrorCode.PEER_UNREACHABLE,
-                                        "file offer could not be sent (file not found, or the offer failed before registration)"));
-                    }
-                    return (JsonRpcResponse) new JsonRpcResponse.Success(request.id(),
-                            JsonObject.builder().put("transferId", result.transferId()).build());
-                });
+            return sessionManager.sendFile(targetPeerId, directMultiaddr, relayMultiaddr, bundle, Path.of(filePath))
+                    .thenApply(result -> {
+                        if (result.transferId() == null) {
+                            DaemonErrorCode errorCode;
+                            String detail;
+                            if ("PEER_BLOCKED".equals(result.failureReason())) {
+                                errorCode = DaemonErrorCode.PEER_BLOCKED;
+                                detail = "cannot send file to blocked peer: " + targetPeerId.value();
+                            } else if ("NO_SESSION".equals(result.failureReason())) {
+                                errorCode = DaemonErrorCode.NO_SESSION;
+                                detail = "NO_SESSION: no Signal session or pre-key bundle for peer " + targetPeerId;
+                            } else if ("UNTRUSTED_IDENTITY".equals(result.failureReason())
+                                    || "ENCRYPT_FAILED".equals(result.failureReason())) {
+                                errorCode = DaemonErrorCode.CRYPTO_FAILURE;
+                                detail = "file offer encryption failed: " + result.failureReason();
+                            } else {
+                                errorCode = DaemonErrorCode.PEER_UNREACHABLE;
+                                detail = "file offer could not be sent (file not found, or the offer failed before registration)";
+                            }
+                            return (JsonRpcResponse) new JsonRpcResponse.Error(
+                                    request.id(), JsonRpcError.of(errorCode, detail));
+                        }
+                        JsonObject.Builder body = JsonObject.builder().put("transferId", result.transferId());
+                        if (result.failureReason() != null) {
+                            body.put("failureReason", result.failureReason());
+                        }
+                        return (JsonRpcResponse) new JsonRpcResponse.Success(request.id(), body.build());
+                    });
+        });
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleFilesCancel(JsonRpcRequest request) throws JsonRpcParamException {
+        String transferId = request.requireString("transferId");
+        boolean cancelled = sessionManager.cancelFileTransfer(transferId);
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
+                request.id(), JsonObject.builder().put("cancelled", cancelled).build()));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleFilesList(JsonRpcRequest request)
+            throws JsonRpcParamException, UnknownConversationException {
+        String conversationId = request.optionalString("conversationId", null);
+        if (conversationId != null && !conversationId.isBlank()) {
+            if (storage.getConversation(conversationId) == null
+                    && ensureConversationForKnownContact(conversationId) == null) {
+                throw new UnknownConversationException(conversationId);
+            }
+        } else {
+            conversationId = null;
+        }
+        List<FileTransfer> transfers = storage.listFileTransfers(conversationId);
+        JsonArray.Builder array = JsonArray.builder();
+        for (FileTransfer transfer : transfers) {
+            int chunksReceived = "OUTGOING".equalsIgnoreCase(transfer.direction())
+                    ? (transfer.state() == TransferState.COMPLETED ? transfer.totalChunks() : 0)
+                    : storage.countReceivedChunks(transfer.transferId());
+            array.add(RpcJsonMapper.fileTransferJson(transfer, chunksReceived));
+        }
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), array.build()));
     }
 
     private CompletableFuture<JsonRpcResponse> handleFilesAccept(JsonRpcRequest request) throws JsonRpcParamException {
@@ -512,64 +1223,101 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     }
 
     private CompletableFuture<JsonRpcResponse> handleNetworkStatus(JsonRpcRequest request) {
-        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), buildNetworkStatusJson()));
+        return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), currentLifecycleNetworkStatusJson()));
+    }
+
+    private JsonObject currentLifecycleNetworkStatusJson() {
+        if (lifecycleState == DaemonLifecycleState.UNINITIALIZED) {
+            return RpcJsonMapper.uninitializedNetworkStatusJson();
+        }
+        if (lifecycleState == DaemonLifecycleState.LOCKED) {
+            PeerId peerId = null;
+            String displayName = null;
+            try {
+                Identity publicIdentity = identityService.loadIdentity();
+                displayName = publicIdentity.displayName();
+                peerId = resolveCanonicalPeerId(publicIdentity);
+            } catch (Exception ignored) {
+                // Public metadata optional while locked
+            }
+            return RpcJsonMapper.lockedNetworkStatusJson(peerId, displayName);
+        }
+        return buildNetworkStatusJson();
     }
 
     private CompletableFuture<JsonRpcResponse> handleNetworkConnectedPeers(JsonRpcRequest request) {
         JsonArray.Builder peers = JsonArray.builder();
+        boolean relayConnected = sessionManager.isRelayConnected();
         for (PeerRoute route : routingTable.list()) {
             if (!sessionManager.hasSession(route.peerId())) {
                 continue;
             }
-            peers.add(RpcJsonMapper.connectedPeerJson(route.peerId(), resolveDisplayName(route), route.lastSeen(), true));
+            PeerPathTracker.PathOutcome outcome = sessionManager.pathOutcomeFor(route.peerId());
+            String pathStatus = outcome != null
+                    ? outcome.name()
+                    : (relayConnected ? "RELAYED" : "UNKNOWN");
+            boolean connected = outcome == PeerPathTracker.PathOutcome.DIRECT
+                    || (outcome == PeerPathTracker.PathOutcome.RELAYED && relayConnected);
+            peers.add(RpcJsonMapper.connectedPeerJson(
+                    route.peerId(), resolveDisplayName(route), route.lastSeen(), true, pathStatus, connected));
         }
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(request.id(), peers.build()));
     }
 
     // ==================================================================== shared helpers
 
+    private static final class UnknownConversationException extends Exception {
+        UnknownConversationException(String conversationId) {
+            super("unknown conversation: " + conversationId);
+        }
+    }
+
     /**
-     * Recovers the OTHER party of a {@code direct-<peerA>-<peerB>} conversation id, given this
-     * daemon's own peer id — the inverse of {@code SessionManager}'s own private {@code
-     * deriveDirectConversationId}. Deliberately duplicated logic, not shared with it or with
-     * {@code DefaultFileTransferHandler}'s own separately-duplicated copy — matching this
-     * project's established precedent (see {@code SessionManager}'s own comment on why that
-     * method stayed private rather than being extracted for a second caller) — though the
-     * original reason there (keeping a libsignal-free class's compilation decoupled from
-     * libsignal) does not strictly apply to this router, which already depends on {@code
-     * SessionManager} directly. Kept duplicated anyway, for two reasons: consistency with an
-     * established, twice-repeated convention this project has not revisited, and because this is
-     * genuinely a different operation (recovering an unknown party from a known one) than {@code
-     * deriveDirectConversationId}'s (constructing an id from two already-known parties), not the
-     * same logic merely relocated.
+     * F-11b: resolves the remote peer ID of a persisted {@code DIRECT} conversation from storage
+     * ({@code Conversation.name}) rather than parsing {@code direct-<A>-<B>} strings.
      */
-    private PeerId resolveOtherPartyOfDirectConversation(String conversationId) throws JsonRpcParamException {
-        if (!conversationId.startsWith("direct-")) {
-            throw new JsonRpcParamException(
-                    "\"conversationId\" is not a direct conversation id (must start with \"direct-\")");
+    private PeerId resolveOtherPartyOfDirectConversation(String conversationId)
+            throws JsonRpcParamException, UnknownConversationException {
+        Conversation conversation = storage.getConversation(conversationId);
+        if (conversation == null) {
+            conversation = ensureConversationForKnownContact(conversationId);
         }
-        String remainder = conversationId.substring("direct-".length());
-        int splitIndex = remainder.indexOf('-');
-        if (splitIndex < 0) {
-            throw new JsonRpcParamException("\"conversationId\" is malformed -- expected \"direct-<peerA>-<peerB>\"");
+        if (conversation == null) {
+            throw new UnknownConversationException(conversationId);
         }
-        // Base58 (the alphabet every real peer id in this project uses -- confirmed against
-        // Ed25519RecordKeys and every SignalProtocolAddress construction site) never contains
-        // '-', so the first hyphen after "direct-" is always the one genuine separator -- not an
-        // assumption made without checking.
-        String peerA = remainder.substring(0, splitIndex);
-        String peerB = remainder.substring(splitIndex + 1);
-        if (peerA.isBlank() || peerB.isBlank()) {
-            throw new JsonRpcParamException("\"conversationId\" is malformed -- expected \"direct-<peerA>-<peerB>\"");
+        if (conversation.type() != ConversationType.DIRECT) {
+            throw new JsonRpcParamException("\"conversationId\" is not a direct conversation");
         }
-        String ownPeerId = sessionManager.localPeerId().value();
-        if (peerA.equals(ownPeerId)) {
-            return PeerId.of(peerB);
+        String remotePeer = conversation.name();
+        if (remotePeer == null || remotePeer.isBlank()) {
+            throw new JsonRpcParamException("direct conversation has no peer id: " + conversationId);
         }
-        if (peerB.equals(ownPeerId)) {
-            return PeerId.of(peerA);
+        if (remotePeer.equals(sessionManager.localPeerId().value())) {
+            throw new JsonRpcParamException("\"conversationId\" cannot target this daemon's own peer id");
         }
-        throw new JsonRpcParamException("\"conversationId\" does not include this daemon's own peer id");
+        return PeerId.of(remotePeer);
+    }
+
+    /**
+     * Auto-seeds a missing {@code DIRECT} conversation row if {@code conversationId} matches an
+     * already-saved contact from a pre-F-11b database where {@code contacts.add} did not yet
+     * eagerly create {@code conversations} rows.
+     */
+    private Conversation ensureConversationForKnownContact(String conversationId) {
+        if (conversationId == null || !conversationId.startsWith("direct-")) {
+            return null;
+        }
+        PeerId own = sessionManager.localPeerId();
+        for (Contact contact : storage.listContacts()) {
+            if (!contact.peerId().equals(own)
+                    && ConversationIds.direct(own, contact.peerId()).equals(conversationId)) {
+                Conversation seeded = new Conversation(
+                        conversationId, ConversationType.DIRECT, contact.peerId().value(), clock.getAsLong());
+                storage.saveConversation(seeded);
+                return seeded;
+            }
+        }
+        return null;
     }
 
     private PreKeyBundle decodeBundleIfPresent(PeerRoute route) {
@@ -584,7 +1332,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             // exactly the behavior a genuinely-absent bundle produces, so falling back to that is
             // strictly safer than failing a request over a bundle that was never going to be used
             // unless a session didn't already exist anyway.
-            System.err.println("[json-rpc-router] stored pre-key bundle for " + route.peerId() + " failed to decode: " + e);
+            log.warn("stored pre-key bundle for {} failed to decode", route.peerId(), e);
             return null;
         }
     }
@@ -614,11 +1362,25 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 connectedPeerCount++;
             }
         }
-        // F-11e: the real state of the relay session, not a constant. (This used to be hard-coded
-        // false on the grounds that no relay was wired yet; SessionManager now owns a persistent
-        // RelaySession, so a UI can finally tell "connected to my relay" from "no relay".)
+        Supplier<RelayManager.Status> statusSupplier = this.relayStatusSupplier;
+        RelayManager.Status relayStatus = statusSupplier != null ? statusSupplier.get() : null;
+        boolean relayConnected = sessionManager.isRelayConnected();
+        String relayState;
+        String activeRelay;
+        if (relayStatus != null) {
+            relayState = relayStatus.state().name();
+            activeRelay = relayStatus.activeRelay();
+        } else {
+            relayState = (relayConnected
+                    ? RelayState.CONNECTED
+                    : (sessionManager.hasRelayConfigured() ? RelayState.CONNECTING : RelayState.NONE_CONFIGURED))
+                    .name();
+            activeRelay = sessionManager.activeRelayMultiaddr();
+        }
+        long lastPublishMillis = lastDiscoveryPublishMillisSupplier.getAsLong();
+        Long lastDiscoveryPublishAt = lastPublishMillis > 0 ? lastPublishMillis : null;
         return RpcJsonMapper.networkStatusJson(localPeerId, displayName, network.listenAddresses(),
-                sessionManager.isRelayConnected(), connectedPeerCount);
+                relayConnected, connectedPeerCount, relayState, activeRelay, lastDiscoveryPublishAt);
     }
 
     private void broadcastEvent(String eventName, JsonValue params) {
@@ -655,11 +1417,18 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     @Override
     public void onDeliveryStateChanged(String messageId, DeliveryState newState) {
-        JsonObject params = JsonObject.builder()
+        onDeliveryStateChanged(messageId, newState, null);
+    }
+
+    @Override
+    public void onDeliveryStateChanged(String messageId, DeliveryState newState, String failureReason) {
+        JsonObject.Builder params = JsonObject.builder()
                 .put("messageId", messageId)
-                .put("state", newState.name())
-                .build();
-        broadcastEvent("event.message.deliveryStateChanged", params);
+                .put("state", newState.name());
+        if (failureReason != null) {
+            params.put("failureReason", failureReason);
+        }
+        broadcastEvent("event.message.deliveryStateChanged", params.build());
     }
 
     @Override
@@ -686,6 +1455,21 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     @Override
     public void onNetworkStatusChanged() {
-        broadcastEvent("event.network.statusChanged", buildNetworkStatusJson());
+        if (eventBroadcaster == null) {
+            return; // nobody to notify yet
+        }
+        if (lifecycleState == DaemonLifecycleState.READY && sessionManager == null) {
+            return; // runtime still being attached; the next status change will broadcast
+        }
+        broadcastEvent("event.network.statusChanged", currentLifecycleNetworkStatusJson());
+    }
+
+    @Override
+    public void onPeerIdentityChanged(PeerId peer, String direction) {
+        JsonObject params = JsonObject.builder()
+                .put("peerId", peer.value())
+                .put("direction", direction == null ? "UNKNOWN" : direction)
+                .build();
+        broadcastEvent("event.security.identityChanged", params);
     }
 }

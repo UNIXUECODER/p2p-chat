@@ -88,7 +88,17 @@ public final class HybridLogicalClock {
             prev = state.get();
             long pt = physicalClock.millis();
             long newPhysical = Math.max(prev.physical(), pt);
-            int newCounter = (newPhysical == prev.physical()) ? prev.counter() + 1 : 0;
+            int newCounter;
+            if (newPhysical == prev.physical()) {
+                if (prev.counter() == Integer.MAX_VALUE) {
+                    newPhysical = Math.addExact(newPhysical, 1L);
+                    newCounter = 0;
+                } else {
+                    newCounter = prev.counter() + 1;
+                }
+            } else {
+                newCounter = 0;
+            }
             next = new HlcTimestamp(newPhysical, newCounter, nodeId);
         } while (!state.compareAndSet(prev, next));
         return next;
@@ -112,11 +122,27 @@ public final class HybridLogicalClock {
 
             int newCounter;
             if (newPhysical == prev.physical() && newPhysical == remote.physical()) {
-                newCounter = Math.max(prev.counter(), remote.counter()) + 1;
+                int maxCounter = Math.max(prev.counter(), remote.counter());
+                if (maxCounter == Integer.MAX_VALUE) {
+                    newPhysical = Math.addExact(newPhysical, 1L);
+                    newCounter = 0;
+                } else {
+                    newCounter = maxCounter + 1;
+                }
             } else if (newPhysical == prev.physical()) {
-                newCounter = prev.counter() + 1;
+                if (prev.counter() == Integer.MAX_VALUE) {
+                    newPhysical = Math.addExact(newPhysical, 1L);
+                    newCounter = 0;
+                } else {
+                    newCounter = prev.counter() + 1;
+                }
             } else if (newPhysical == remote.physical()) {
-                newCounter = remote.counter() + 1;
+                if (remote.counter() == Integer.MAX_VALUE) {
+                    newPhysical = Math.addExact(newPhysical, 1L);
+                    newCounter = 0;
+                } else {
+                    newCounter = remote.counter() + 1;
+                }
             } else {
                 newCounter = 0;
             }
@@ -200,6 +226,13 @@ public final class HybridLogicalClock {
     public static final Duration DEFAULT_MAX_PAST_AGE = Duration.ofDays(30);
 
     /**
+     * Upper bound on a remote timestamp's logical counter accepted by {@link #checkDrift}. Prevents
+     * an adversarial peer from sending {@code Integer.MAX_VALUE - 1} at a slightly-ahead physical
+     * timestamp to poison or overflow local counter increments.
+     */
+    public static final int DEFAULT_MAX_REMOTE_COUNTER = 65_535;
+
+    /**
      * Checks whether {@code remote}'s physical component is within {@code maxFutureDrift} ahead
      * of, and no older than {@code maxPastAge} behind, this node's own current physical time,
      * throwing {@link RemoteTimestampRejectedException} if not. Purely a check -- does not read or
@@ -232,6 +265,11 @@ public final class HybridLogicalClock {
         if (-offsetMillis > maxPastMillis) {
             throw new RemoteTimestampRejectedException(
                     RemoteTimestampRejectedException.Direction.PAST, remote.physical(), pt, -offsetMillis, maxPastMillis);
+        }
+        if (remote.counter() > DEFAULT_MAX_REMOTE_COUNTER) {
+            throw new IllegalArgumentException(
+                    "remote HLC counter exceeds maximum allowed bound (" + DEFAULT_MAX_REMOTE_COUNTER + "): "
+                            + remote.counter());
         }
     }
 

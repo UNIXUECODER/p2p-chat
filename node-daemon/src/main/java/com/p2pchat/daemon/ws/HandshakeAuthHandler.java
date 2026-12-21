@@ -1,5 +1,6 @@
 package com.p2pchat.daemon.ws;
 
+import io.netty.buffer.Unpooled;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -8,14 +9,19 @@ import io.netty.handler.codec.http.DefaultFullHttpResponse;
 import io.netty.handler.codec.http.FullHttpRequest;
 import io.netty.handler.codec.http.FullHttpResponse;
 import io.netty.handler.codec.http.HttpHeaderNames;
+import io.netty.handler.codec.http.HttpMethod;
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.netty.handler.codec.http.HttpVersion;
 import io.netty.handler.codec.http.QueryStringDecoder;
+
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.util.List;
 import java.util.Set;
+import java.util.function.Supplier;
 
 /**
  * pre-m6h-hardening-plan.md finding C-1, changes 2 and 3 of its three required changes (loopback
@@ -46,28 +52,20 @@ import java.util.Set;
 @ChannelHandler.Sharable
 final class HandshakeAuthHandler extends ChannelInboundHandlerAdapter {
 
+    private static final Logger log = LoggerFactory.getLogger(HandshakeAuthHandler.class);
+
     private final Set<String> allowedOrigins;
     private final String requiredToken;
+    private final Supplier<String> healthJsonSupplier;
 
-    /**
-     * @param allowedOrigins Exact {@code Origin} header values to accept. A handshake with no
-     *                        {@code Origin} header at all is always allowed regardless of this
-     *                        set — that's the normal case for non-browser clients (a CLI tool,
-     *                        Electron's own main-process WebSocket client) which don't send one.
-     *                        A handshake WITH an {@code Origin} header not in this set is
-     *                        rejected — that's the actual browser-facing threat this exists for
-     *                        (see this class's own top-level Javadoc reference to the audit).
-     *                        An empty set — the sensible default until M7's Electron app exists
-     *                        and its real origin value is known — means no {@code Origin} header
-     *                        value is acceptable, i.e. any handshake presenting one is rejected.
-     * @param requiredToken   The exact token every handshake must present as a {@code token}
-     *                        query parameter. Compared with {@link MessageDigest#isEqual}, not
-     *                        {@link String#equals}, specifically to avoid a timing side-channel
-     *                        on the comparison.
-     */
     HandshakeAuthHandler(Set<String> allowedOrigins, String requiredToken) {
+        this(allowedOrigins, requiredToken, () -> "{\"status\":\"ok\"}");
+    }
+
+    HandshakeAuthHandler(Set<String> allowedOrigins, String requiredToken, Supplier<String> healthJsonSupplier) {
         this.allowedOrigins = allowedOrigins;
         this.requiredToken = requiredToken;
+        this.healthJsonSupplier = healthJsonSupplier != null ? healthJsonSupplier : () -> "{\"status\":\"ok\"}";
     }
 
     @Override
@@ -81,13 +79,28 @@ final class HandshakeAuthHandler extends ChannelInboundHandlerAdapter {
             return;
         }
 
+        // D-6: loopback-only /health probe for desktop launcher / process supervision.
+        if (HttpMethod.GET.equals(request.method())) {
+            QueryStringDecoder pathDecoder = new QueryStringDecoder(request.uri());
+            if ("/health".equals(pathDecoder.path())) {
+                byte[] body = healthJsonSupplier.get().getBytes(StandardCharsets.UTF_8);
+                FullHttpResponse healthResponse = new DefaultFullHttpResponse(
+                        HttpVersion.HTTP_1_1, HttpResponseStatus.OK, Unpooled.wrappedBuffer(body));
+                healthResponse.headers().set(HttpHeaderNames.CONTENT_TYPE, "application/json; charset=utf-8");
+                healthResponse.headers().set(HttpHeaderNames.CONTENT_LENGTH, body.length);
+                ctx.writeAndFlush(healthResponse).addListener(ChannelFutureListener.CLOSE);
+                request.release();
+                return;
+            }
+        }
+
         String rejectionReason = rejectionReason(request);
         if (rejectionReason == null) {
             ctx.fireChannelRead(request); // NOT released here -- ownership passes downstream, see class Javadoc
             return;
         }
 
-        System.out.println("[ws] rejecting handshake from " + ctx.channel().remoteAddress() + ": " + rejectionReason);
+        log.warn("rejecting handshake from {}: {}", ctx.channel().remoteAddress(), rejectionReason);
         FullHttpResponse response = new DefaultFullHttpResponse(HttpVersion.HTTP_1_1, HttpResponseStatus.FORBIDDEN);
         response.headers().set(HttpHeaderNames.CONTENT_LENGTH, 0);
         ctx.writeAndFlush(response).addListener(ChannelFutureListener.CLOSE);

@@ -1,21 +1,34 @@
 package com.p2pchat.daemon.contact;
 
 import com.p2pchat.daemon.routing.PeerRoutingTable;
+import com.p2pchat.discovery.DiscoveryHandles;
 import com.p2pchat.discovery.DiscoveryRecord;
 import com.p2pchat.discovery.DiscoveryRecordCodec;
 import com.p2pchat.discovery.DiscoveryRecordException;
+import com.p2pchat.model.ConversationIds;
+import com.p2pchat.model.MultiaddrPeerIds;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.DiscoveryLookupResult;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.Contact;
+import com.p2pchat.storage.model.Conversation;
+import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.PeerRoute;
 
+import java.net.URI;
+import java.net.URLDecoder;
+import java.nio.charset.StandardCharsets;
 import java.time.Duration;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.function.LongSupplier;
+import java.util.function.Supplier;
 
 /**
  * Orchestrates {@code contacts.add} — {@code docs/M6g-gap-analysis-and-plan.md §2.1}'s flow:
@@ -57,7 +70,7 @@ import java.util.function.LongSupplier;
  * pre-built, genuinely-signed record exercises the exact same code this class runs in production
  * — a real Ed25519 signature actually checked — just without a real network in the loop.
  */
-public final class ContactService {
+public final class ContactService implements AutoCloseable {
 
     public static final Duration DEFAULT_LOOKUP_TIMEOUT = Duration.ofSeconds(10);
 
@@ -75,49 +88,70 @@ public final class ContactService {
         }
     }
 
+    /** A-4d: {@code discoveryAddress} is {@code InviteCode.discoveryAddress()} or fallback relay. */
     @FunctionalInterface
     public interface DiscoveryLookup {
-        CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId);
+        CompletableFuture<DiscoveryLookupResult> lookup(String discoveryAddress, String targetPeerId);
     }
 
     private final DiscoveryLookup discoveryLookup;
     private final StorageService storage;
     private final PeerRoutingTable routingTable;
-    private final String defaultRelayMultiaddr;
+    private final Supplier<String> defaultRelayMultiaddrSupplier;
     private final Duration lookupTimeout;
     private final LongSupplier clock;
+    private final ExecutorService callbackExecutor;
+    private volatile PeerId ownPeerId;
 
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage,
                            PeerRoutingTable routingTable, String defaultRelayMultiaddr) {
         this(discoveryLookup, storage, routingTable, defaultRelayMultiaddr, DEFAULT_LOOKUP_TIMEOUT);
     }
 
-    /**
-     * @param defaultRelayMultiaddr this daemon's own configured discovery/relay server, used
-     *                              when an invite code omits its own ({@code d} absent); {@code
-     *                              null} if this daemon has none configured. Where this value
-     *                              ultimately comes from (a config file, a CLI flag) is a
-     *                              daemon-startup concern, not this class's — see M6h.
-     * @param lookupTimeout         how long to wait for {@code discoveryLookup} before treating
-     *                              it as failed — separated from {@link #DEFAULT_LOOKUP_TIMEOUT}
-     *                              the same way {@code ConnectionStrategy}'s own {@code
-     *                              directTimeoutMillis} is constructor-injectable rather than
-     *                              hardcoded, so a test can prove the timeout path in
-     *                              milliseconds instead of actually waiting one out.
-     */
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
                            String defaultRelayMultiaddr, Duration lookupTimeout) {
-        this(discoveryLookup, storage, routingTable, defaultRelayMultiaddr, lookupTimeout, System::currentTimeMillis);
+        this(discoveryLookup, storage, routingTable, defaultRelayMultiaddr,
+                lookupTimeout, System::currentTimeMillis);
     }
 
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
                            String defaultRelayMultiaddr, Duration lookupTimeout, LongSupplier clock) {
+        this(discoveryLookup, storage, routingTable, () -> defaultRelayMultiaddr, lookupTimeout, clock, true);
+    }
+
+    /** Creates a {@link ContactService} whose fallback discovery/relay address tracks live failover updates. */
+    public static ContactService withDynamicRelay(
+            DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
+            Supplier<String> defaultRelayMultiaddrSupplier, Duration lookupTimeout, LongSupplier clock) {
+        return new ContactService(discoveryLookup, storage, routingTable,
+                defaultRelayMultiaddrSupplier, lookupTimeout, clock, true);
+    }
+
+    private ContactService(DiscoveryLookup discoveryLookup, StorageService storage, PeerRoutingTable routingTable,
+                           Supplier<String> defaultRelayMultiaddrSupplier, Duration lookupTimeout,
+                           LongSupplier clock, boolean ignoredMarker) {
         this.discoveryLookup = discoveryLookup;
         this.storage = storage;
         this.routingTable = routingTable;
-        this.defaultRelayMultiaddr = defaultRelayMultiaddr;
+        this.defaultRelayMultiaddrSupplier = defaultRelayMultiaddrSupplier != null
+                ? defaultRelayMultiaddrSupplier : () -> null;
         this.lookupTimeout = lookupTimeout;
         this.clock = clock;
+        this.callbackExecutor = Executors.newFixedThreadPool(2, r -> {
+            Thread thread = new Thread(r, "contact-lookup-worker");
+            thread.setDaemon(true);
+            return thread;
+        });
+    }
+
+    /** F-11b: configures the local peer ID so {@code contacts.add} persists the direct conversation. */
+    public void setOwnPeerId(PeerId ownPeerId) {
+        this.ownPeerId = ownPeerId;
+    }
+
+    @Override
+    public void close() {
+        callbackExecutor.shutdown();
     }
 
     /**
@@ -137,6 +171,50 @@ public final class ContactService {
      *         outcomes of this operation, not programming bugs.
      */
     public CompletableFuture<ContactAddResult> addContact(String inviteCode) {
+        return addContact(inviteCode, false);
+    }
+
+    /**
+     * Resolves and saves (or optionally refreshes) a contact from {@code inviteCode}.
+     *
+     * @param refreshExisting when {@code true} and the contact already exists, re-queries discovery
+     *                        using the invite's discovery address (or default relay), updates the
+     *                        stored route and non-blank display name, and preserves {@code verified}.
+     */
+    /** Verified result of resolving a {@code @handle} via a discovery server without mutating contacts. */
+    public record ResolvedHandle(
+            PeerId peerId,
+            String handle,
+            String displayName,
+            String directMultiaddr,
+            String relayMultiaddr) {
+    }
+
+    public CompletableFuture<ContactAddResult> addContact(String inviteCode, boolean refreshExisting) {
+        if (inviteCode != null) {
+            String trimmed = inviteCode.trim();
+            if (trimmed.startsWith("@")) {
+                int secondAt = trimmed.indexOf('@', 1);
+                String handlePart = secondAt > 1 ? trimmed.substring(0, secondAt) : trimmed;
+                String relayOverride = secondAt > 1 ? trimmed.substring(secondAt + 1) : null;
+                return addContactByHandle(handlePart, relayOverride, refreshExisting);
+            }
+            if (trimmed.startsWith("p2pchat://u/")) {
+                return addContactFromHandleUri(trimmed, refreshExisting);
+            }
+            if (trimmed.startsWith("p2pchat://invite/")) {
+                String rest = trimmed.substring("p2pchat://invite/".length());
+                int q = rest.indexOf('?');
+                if (q >= 0) {
+                    rest = rest.substring(0, q);
+                }
+                while (rest.endsWith("/")) {
+                    rest = rest.substring(0, rest.length() - 1);
+                }
+                inviteCode = rest;
+            }
+        }
+
         InviteCode decoded;
         try {
             decoded = InviteCodeCodec.decode(inviteCode);
@@ -146,21 +224,150 @@ public final class ContactService {
         }
 
         Contact existing = storage.getContact(decoded.peerId());
-        if (existing != null) {
-            return CompletableFuture.completedFuture(new ContactAddResult.Added(existing));
+        if (existing != null && !refreshExisting) {
+            String conversationId = ensureDirectConversation(decoded.peerId(), clock.getAsLong());
+            return CompletableFuture.completedFuture(new ContactAddResult.Added(existing, List.of(), conversationId));
         }
 
-        String discoveryAddress = decoded.discoveryAddress() != null ? decoded.discoveryAddress() : defaultRelayMultiaddr;
+        String discoveryAddress = decoded.discoveryAddress() != null
+                ? decoded.discoveryAddress()
+                : defaultRelayMultiaddrSupplier.get();
         if (discoveryAddress == null) {
             return CompletableFuture.completedFuture(new ContactAddResult.Failed(
                     ContactAddResult.Reason.NO_DISCOVERY_SERVER,
                     "Invite code has no discovery address, and this daemon has no default configured"));
         }
 
-        return discoveryLookup.lookup(decoded.peerId().value())
+        return discoveryLookup.lookup(discoveryAddress, decoded.peerId().value())
                 .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                .thenApply(lookupResult -> resolveLookupResult(decoded, lookupResult))
+                .thenApplyAsync(lookupResult -> resolveLookupResult(decoded, lookupResult, existing), callbackExecutor)
                 .exceptionally(throwable -> describeFailure(throwable));
+    }
+
+    /**
+     * Resolves a human-readable {@code @handle} against {@code discoveryAddressOverride} (or the
+     * configured default relay) and verifies the Ed25519 signature + signed handle binding without
+     * mutating stored contacts. Completes with {@code null} when no peer owns the handle.
+     */
+    public CompletableFuture<ResolvedHandle> resolveHandle(String rawHandle, String discoveryAddressOverride) {
+        final String normalized;
+        try {
+            normalized = DiscoveryHandles.normalizeHandle(rawHandle);
+        } catch (IllegalArgumentException e) {
+            return CompletableFuture.failedFuture(e);
+        }
+        String discoveryAddress = (discoveryAddressOverride != null && !discoveryAddressOverride.isBlank())
+                ? discoveryAddressOverride.trim()
+                : defaultRelayMultiaddrSupplier.get();
+        if (discoveryAddress == null || discoveryAddress.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("no discovery server configured"));
+        }
+        return discoveryLookup.lookup(discoveryAddress, "@" + normalized)
+                .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .thenApplyAsync(lookupResult -> {
+                    if (lookupResult == null || !lookupResult.found()) {
+                        return null;
+                    }
+                    try {
+                        DiscoveryRecordCodec.VerifiedDiscoveryRecord verified =
+                                DiscoveryRecordCodec.verifyAndDecodeHandle(
+                                        lookupResult.payload(), normalized, clock.getAsLong());
+                        DiscoveryRecord rec = verified.record();
+                        String direct = rec.addresses().isEmpty() ? null : rec.addresses().get(0);
+                        String relay = rec.hasRelayMultiaddr() ? rec.relayMultiaddr() : null;
+                        return new ResolvedHandle(
+                                verified.peerId(), verified.handle(), verified.displayName(), direct, relay);
+                    } catch (DiscoveryRecordException e) {
+                        throw new RouteVerificationException(e.reason() + ": " + e.getMessage(), e);
+                    }
+                }, callbackExecutor);
+    }
+
+    /**
+     * Resolves and adds a contact directly by {@code @handle} (verifying that the returned record's
+     * Ed25519 signature binds both the derived {@link PeerId} and {@code EXTENSION_HANDLE}).
+     */
+    public CompletableFuture<ContactAddResult> addContactByHandle(
+            String rawHandle, String discoveryAddressOverride, boolean refreshExisting) {
+        final String normalized;
+        try {
+            normalized = DiscoveryHandles.normalizeHandle(rawHandle);
+        } catch (IllegalArgumentException e) {
+            return CompletableFuture.completedFuture(
+                    new ContactAddResult.Failed(ContactAddResult.Reason.MALFORMED_INVITE_CODE, e.getMessage()));
+        }
+        String discoveryAddress = (discoveryAddressOverride != null && !discoveryAddressOverride.isBlank())
+                ? discoveryAddressOverride.trim()
+                : defaultRelayMultiaddrSupplier.get();
+        if (discoveryAddress == null || discoveryAddress.isBlank()) {
+            return CompletableFuture.completedFuture(new ContactAddResult.Failed(
+                    ContactAddResult.Reason.NO_DISCOVERY_SERVER,
+                    "No discovery address provided for @" + normalized + ", and this daemon has no default configured"));
+        }
+
+        return discoveryLookup.lookup(discoveryAddress, "@" + normalized)
+                .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .thenApplyAsync(lookupResult -> {
+                    if (lookupResult == null || !lookupResult.found()) {
+                        return (ContactAddResult) new ContactAddResult.Failed(
+                                ContactAddResult.Reason.PEER_NOT_FOUND,
+                                "No discovery record found for @" + normalized);
+                    }
+                    long now = clock.getAsLong();
+                    DiscoveryRecordCodec.VerifiedDiscoveryRecord verified;
+                    try {
+                        verified = DiscoveryRecordCodec.verifyAndDecodeHandle(
+                                lookupResult.payload(), normalized, now);
+                        enforceNoSequenceRollback(verified.peerId(), verified.record());
+                    } catch (DiscoveryRecordException e) {
+                        return new ContactAddResult.Failed(
+                                ContactAddResult.Reason.VERIFICATION_FAILED, e.reason() + ": " + e.getMessage());
+                    } catch (RouteVerificationException e) {
+                        return new ContactAddResult.Failed(
+                                ContactAddResult.Reason.VERIFICATION_FAILED, e.getMessage());
+                    }
+
+                    PeerId peerId = verified.peerId();
+                    if (peerId.equals(this.ownPeerId)) {
+                        return new ContactAddResult.Failed(
+                                ContactAddResult.Reason.MALFORMED_INVITE_CODE,
+                                "Cannot add this daemon's own handle @" + normalized + " as a contact");
+                    }
+
+                    Contact existing = storage.getContact(peerId);
+                    if (existing != null && !refreshExisting) {
+                        String conversationId = ensureDirectConversation(peerId, now);
+                        return new ContactAddResult.Added(existing, List.of(), conversationId);
+                    }
+
+                    String effectiveName = (verified.displayName() != null && !verified.displayName().isBlank())
+                            ? verified.displayName()
+                            : "@" + verified.handle();
+                    return persistVerifiedContactAndRoute(peerId, effectiveName, verified.record(), existing, now);
+                }, callbackExecutor)
+                .exceptionally(this::describeFailure);
+    }
+
+    private CompletableFuture<ContactAddResult> addContactFromHandleUri(String uriText, boolean refreshExisting) {
+        try {
+            URI uri = new URI(uriText);
+            String path = uri.getPath();
+            String handle = path != null && path.startsWith("/") ? path.substring(1) : path;
+            String discoveryOverride = null;
+            String rawQuery = uri.getRawQuery();
+            if (rawQuery != null && !rawQuery.isBlank()) {
+                for (String pair : rawQuery.split("&")) {
+                    int eq = pair.indexOf('=');
+                    if (eq > 0 && pair.substring(0, eq).equals("d")) {
+                        discoveryOverride = URLDecoder.decode(pair.substring(eq + 1), StandardCharsets.UTF_8);
+                    }
+                }
+            }
+            return addContactByHandle(handle, discoveryOverride, refreshExisting);
+        } catch (Exception e) {
+            return CompletableFuture.completedFuture(new ContactAddResult.Failed(
+                    ContactAddResult.Reason.MALFORMED_INVITE_CODE, "Malformed handle URI: " + e.getMessage()));
+        }
     }
 
     /**
@@ -169,19 +376,23 @@ public final class ContactService {
      * completes exceptionally on lookup failures or {@link RouteVerificationException}.
      */
     public CompletableFuture<PeerRoute> refreshRoute(PeerId targetPeerId) {
-        return discoveryLookup.lookup(targetPeerId.value())
+        PeerRoute existingRoute = routingTable.get(targetPeerId);
+        String discoveryAddress = existingRoute != null && existingRoute.relayMultiaddr() != null
+                ? existingRoute.relayMultiaddr()
+                : defaultRelayMultiaddrSupplier.get();
+        return discoveryLookup.lookup(discoveryAddress, targetPeerId.value())
                 .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                .thenApply(lookupResult -> {
+                .thenApplyAsync(lookupResult -> {
                     if (lookupResult == null || !lookupResult.found()) {
                         return null;
                     }
                     long now = clock.getAsLong();
                     DiscoveryRecord record = verifyRecordChecked(targetPeerId, lookupResult.payload(), now);
                     return routingTable.upsert(buildObservedRoute(targetPeerId, null, record, now));
-                });
+                }, callbackExecutor);
     }
 
-    private ContactAddResult resolveLookupResult(InviteCode decoded, DiscoveryLookupResult lookupResult) {
+    private ContactAddResult resolveLookupResult(InviteCode decoded, DiscoveryLookupResult lookupResult, Contact existing) {
         if (!lookupResult.found()) {
             return new ContactAddResult.Failed(ContactAddResult.Reason.PEER_NOT_FOUND,
                     "No discovery record found for " + decoded.peerId());
@@ -195,14 +406,48 @@ public final class ContactService {
             return new ContactAddResult.Failed(ContactAddResult.Reason.VERIFICATION_FAILED, e.getMessage());
         }
 
-        // verified = false always — see this class's own Javadoc for why a verified discovery
-        // record signature is not the same guarantee as this project's Contact.verified().
-        Contact contact = new Contact(decoded.peerId(), decoded.displayName(), false, now);
-        storage.saveContact(contact);
+        return persistVerifiedContactAndRoute(decoded.peerId(), decoded.displayName(), record, existing, now);
+    }
 
-        routingTable.upsert(buildObservedRoute(decoded.peerId(), decoded.displayName(), record, now));
+    private ContactAddResult persistVerifiedContactAndRoute(
+            PeerId peerId, String displayName, DiscoveryRecord record, Contact existing, long now) {
+        Contact contact;
+        if (existing == null) {
+            // verified = false always on initial add — discovery signature != out-of-band safety-number verification.
+            contact = new Contact(peerId, displayName, false, now);
+            storage.saveContact(contact);
+        } else {
+            if (displayName != null && !displayName.isBlank()) {
+                storage.updateContactDisplayName(peerId, displayName);
+            }
+            Contact reloaded = storage.getContact(peerId);
+            contact = reloaded != null ? reloaded : existing;
+        }
+        String conversationId = ensureDirectConversation(peerId, now);
 
-        return new ContactAddResult.Added(contact);
+        PeerRoute route = buildObservedRoute(peerId, contact.displayName(), record, now);
+        routingTable.upsert(route);
+
+        List<String> warnings = new ArrayList<>(1);
+        String ownRelay = defaultRelayMultiaddrSupplier.get();
+        if (route.relayMultiaddr() != null && MultiaddrPeerIds.isDistinctRelayPeer(route.relayMultiaddr(), ownRelay)) {
+            warnings.add("RELAY_MISMATCH: contact uses relay "
+                    + MultiaddrPeerIds.extractRelayPeerIdOrNull(route.relayMultiaddr())
+                    + " while this daemon uses " + MultiaddrPeerIds.extractRelayPeerIdOrNull(ownRelay));
+        }
+
+        return new ContactAddResult.Added(contact, warnings, conversationId);
+    }
+
+    private String ensureDirectConversation(PeerId targetPeerId, long now) {
+        PeerId local = this.ownPeerId;
+        if (local == null) {
+            return null;
+        }
+        String conversationId = ConversationIds.direct(local, targetPeerId);
+        storage.saveConversation(new Conversation(
+                conversationId, ConversationType.DIRECT, targetPeerId.value(), now));
+        return conversationId;
     }
 
     private DiscoveryRecord verifyRecordChecked(PeerId targetPeerId, byte[] payload, long nowMillis) {
@@ -213,6 +458,11 @@ public final class ContactService {
             throw new RouteVerificationException(e.reason() + ": " + e.getMessage(), e);
         }
 
+        enforceNoSequenceRollback(targetPeerId, record);
+        return record;
+    }
+
+    private void enforceNoSequenceRollback(PeerId targetPeerId, DiscoveryRecord record) {
         PeerRoute existingRoute = routingTable.get(targetPeerId);
         if (existingRoute != null && existingRoute.discoverySequence() > 0
                 && record.sequence() < existingRoute.discoverySequence()) {
@@ -220,7 +470,6 @@ public final class ContactService {
                     "Discovery record sequence rollback rejected for " + targetPeerId
                             + ": incoming=" + record.sequence() + " < stored=" + existingRoute.discoverySequence());
         }
-        return record;
     }
 
     private static PeerRoute buildObservedRoute(PeerId peerId, String displayName, DiscoveryRecord record, long observedAt) {

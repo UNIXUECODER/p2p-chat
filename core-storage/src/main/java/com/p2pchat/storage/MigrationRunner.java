@@ -42,7 +42,9 @@ public final class MigrationRunner {
             "V003__kyber_base_key_replay.sql",
             "V004__peer_routes.sql",
             "V005__prekey_lifecycle.sql",
-            "V006__identity_binding.sql"
+            "V006__identity_binding.sql",
+            "V007__outbox.sql",
+            "V008__trust_replies_and_transfers.sql"
     );
 
     private static final String DEFAULT_RESOURCE_ROOT = "/db/migration/";

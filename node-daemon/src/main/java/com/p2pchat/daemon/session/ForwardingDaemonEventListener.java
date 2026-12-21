@@ -4,6 +4,8 @@ import com.p2pchat.model.PeerId;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.Message;
 import com.p2pchat.storage.model.TransferState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 /**
  * Breaks a construction-order cycle in the composition root: {@link SessionManager} (and the file
@@ -18,6 +20,8 @@ import com.p2pchat.storage.model.TransferState;
  * prevents the delegate from being notified.
  */
 public final class ForwardingDaemonEventListener implements DaemonEventListener {
+
+    private static final Logger log = LoggerFactory.getLogger(ForwardingDaemonEventListener.class);
 
     private volatile DaemonEventListener delegate = DaemonEventListener.NONE;
     private volatile Runnable networkStatusHook = () -> { };
@@ -41,6 +45,11 @@ public final class ForwardingDaemonEventListener implements DaemonEventListener 
     }
 
     @Override
+    public void onDeliveryStateChanged(String messageId, DeliveryState newState, String failureReason) {
+        delegate.onDeliveryStateChanged(messageId, newState, failureReason);
+    }
+
+    @Override
     public void onFileOfferReceived(String transferId, PeerId sender, String fileName, long fileSize) {
         delegate.onFileOfferReceived(transferId, sender, fileName, fileSize);
     }
@@ -55,8 +64,13 @@ public final class ForwardingDaemonEventListener implements DaemonEventListener 
         try {
             networkStatusHook.run();
         } catch (RuntimeException e) {
-            System.err.println("[daemon] network-status hook threw: " + e);
+            log.warn("network-status hook threw", e);
         }
         delegate.onNetworkStatusChanged();
+    }
+
+    @Override
+    public void onPeerIdentityChanged(PeerId peer, String direction) {
+        delegate.onPeerIdentityChanged(peer, direction);
     }
 }

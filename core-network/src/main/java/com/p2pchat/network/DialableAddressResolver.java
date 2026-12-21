@@ -86,11 +86,67 @@ public final class DialableAddressResolver {
             return listenAddresses[0]; // nothing recognized as a wildcard — return as-is
         }
 
-        String lanIp = firstSiteLocalIPv4().orElse("127.0.0.1");
+        String resolvedIp = firstSiteLocalIPv4()
+                .or(DialableAddressResolver::firstPublicUnicastIPv4)
+                .orElse("127.0.0.1");
         if (wildcard.startsWith("/ip4/0.0.0.0/")) {
-            return wildcard.replaceFirst("^/ip4/0\\.0\\.0\\.0/", "/ip4/" + lanIp + "/");
+            return wildcard.replaceFirst("^/ip4/0\\.0\\.0\\.0/", "/ip4/" + resolvedIp + "/");
         }
-        return wildcard.replaceFirst("^/ip6/::/", "/ip4/" + lanIp + "/");
+        return wildcard.replaceFirst("^/ip6/::/", "/ip4/" + resolvedIp + "/");
+    }
+
+    /**
+     * Builds an externally announceable multiaddr when an operator explicitly configures a public
+     * IPv4/IPv6 literal or DNS hostname (e.g. for a cloud VM behind 1:1 NAT or Docker port mapping),
+     * falling back to {@link #resolve(String[])} when {@code publicHost} is null or blank.
+     */
+    public static String resolveWithPublicOverride(
+            String[] listenAddresses, String publicHost, Integer publicPort, String canonicalPeerId) {
+        String base = resolve(listenAddresses);
+        if (publicHost == null || publicHost.isBlank()) {
+            return base;
+        }
+        String host = publicHost.trim();
+        int port = (publicPort != null && publicPort > 0) ? publicPort : extractTcpPort(base, 9100);
+        String peerId = (canonicalPeerId != null && !canonicalPeerId.isBlank())
+                ? canonicalPeerId.trim()
+                : extractTrailingPeerId(base);
+        String hostProtocol;
+        if (host.contains(":")) {
+            hostProtocol = "/ip6/" + host;
+        } else if (host.matches("\\d{1,3}(\\.\\d{1,3}){3}")) {
+            hostProtocol = "/ip4/" + host;
+        } else {
+            hostProtocol = "/dns4/" + host;
+        }
+        String suffix = (peerId != null && !peerId.isEmpty()) ? "/p2p/" + peerId : "";
+        return hostProtocol + "/tcp/" + port + suffix;
+    }
+
+    private static int extractTcpPort(String multiaddr, int fallbackPort) {
+        if (multiaddr == null) {
+            return fallbackPort;
+        }
+        int marker = multiaddr.indexOf("/tcp/");
+        if (marker < 0) {
+            return fallbackPort;
+        }
+        String tail = multiaddr.substring(marker + "/tcp/".length());
+        int slash = tail.indexOf('/');
+        String portStr = slash >= 0 ? tail.substring(0, slash) : tail;
+        try {
+            return Integer.parseInt(portStr);
+        } catch (NumberFormatException e) {
+            return fallbackPort;
+        }
+    }
+
+    private static String extractTrailingPeerId(String multiaddr) {
+        if (multiaddr == null) {
+            return null;
+        }
+        int marker = multiaddr.lastIndexOf("/p2p/");
+        return marker < 0 ? null : multiaddr.substring(marker + "/p2p/".length()).trim();
     }
 
     /**
@@ -122,6 +178,37 @@ public final class DialableAddressResolver {
             // should never take down a caller whose actual job is sending a chat message or a
             // file offer; this is a best-effort improvement over the previous hardcoded default,
             // not a step that is allowed to become a new point of failure.
+        }
+        return Optional.empty();
+    }
+
+    /**
+     * Fallback for cloud VPS machines whose primary NIC holds a globally routable IPv4 address
+     * directly (with no RFC 1918 site-local interface).
+     */
+    private static Optional<String> firstPublicUnicastIPv4() {
+        try {
+            Enumeration<NetworkInterface> interfaces = NetworkInterface.getNetworkInterfaces();
+            while (interfaces.hasMoreElements()) {
+                NetworkInterface iface = interfaces.nextElement();
+                if (!iface.isUp() || iface.isLoopback() || iface.isVirtual()) {
+                    continue;
+                }
+                Enumeration<InetAddress> addresses = iface.getInetAddresses();
+                while (addresses.hasMoreElements()) {
+                    InetAddress candidate = addresses.nextElement();
+                    if (candidate instanceof Inet4Address
+                            && !candidate.isLoopbackAddress()
+                            && !candidate.isAnyLocalAddress()
+                            && !candidate.isLinkLocalAddress()
+                            && !candidate.isMulticastAddress()
+                            && !candidate.isSiteLocalAddress()) {
+                        return Optional.of(candidate.getHostAddress());
+                    }
+                }
+            }
+        } catch (SocketException ignored) {
+            // best-effort fallback
         }
         return Optional.empty();
     }

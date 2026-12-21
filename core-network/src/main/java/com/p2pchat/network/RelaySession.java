@@ -63,6 +63,7 @@ public final class RelaySession implements AutoCloseable {
     private static final Duration DEFAULT_MAX_BACKOFF = Duration.ofSeconds(30);
     private static final Duration DEFAULT_KEEPALIVE_INTERVAL = Duration.ofSeconds(60);
     private static final Duration DEFAULT_PONG_TIMEOUT = Duration.ofSeconds(10);
+    public static final Duration DEFAULT_CONNECT_TIMEOUT = Duration.ofSeconds(5);
 
     private static final long NO_PING_OUTSTANDING = Long.MIN_VALUE;
 
@@ -80,6 +81,7 @@ public final class RelaySession implements AutoCloseable {
     private final Duration maxBackoff;
     private final Duration keepaliveInterval;
     private final Duration pongTimeout;
+    private final Duration connectTimeout;
     private final ScheduledExecutorService scheduler;
     private final RelayEventHandler internalHandler = new InternalHandler();
 
@@ -121,6 +123,16 @@ public final class RelaySession implements AutoCloseable {
                          RelayEventHandler downstreamHandler, Runnable onConnectivityChanged,
                          Duration initialBackoff, Duration maxBackoff,
                          Duration keepaliveInterval, Duration pongTimeout) {
+        this(network, relayMultiaddr, downstreamHandler, onConnectivityChanged,
+                initialBackoff, maxBackoff, keepaliveInterval, pongTimeout, DEFAULT_CONNECT_TIMEOUT);
+    }
+
+    /** Full constructor including bounded dial + stream-setup timeout ({@code connectTimeout}, default 5 s per A-4b). */
+    public RelaySession(PeerNetworkService network, String relayMultiaddr,
+                         RelayEventHandler downstreamHandler, Runnable onConnectivityChanged,
+                         Duration initialBackoff, Duration maxBackoff,
+                         Duration keepaliveInterval, Duration pongTimeout,
+                         Duration connectTimeout) {
         this.network = network;
         this.relayMultiaddr = relayMultiaddr;
         this.downstreamHandler = downstreamHandler != null ? downstreamHandler : NO_OP_DOWNSTREAM_HANDLER;
@@ -129,6 +141,7 @@ public final class RelaySession implements AutoCloseable {
         this.maxBackoff = maxBackoff;
         this.keepaliveInterval = keepaliveInterval;
         this.pongTimeout = pongTimeout;
+        this.connectTimeout = connectTimeout != null ? connectTimeout : DEFAULT_CONNECT_TIMEOUT;
         this.scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
             Thread t = new Thread(r, "relay-session");
             t.setDaemon(true);
@@ -198,6 +211,9 @@ public final class RelaySession implements AutoCloseable {
         try {
             current.send(new RelayFrame(RelayFrameType.FORWARD, targetPeerId, payload, trackingId));
             return true;
+        } catch (IllegalArgumentException e) {
+            // Local frame validation error (e.g. oversize payload) — do not tear down a healthy relay stream.
+            return false;
         } catch (Exception e) {
             handleDisconnect(current);
             return false;
@@ -228,6 +244,10 @@ public final class RelaySession implements AutoCloseable {
     /** Registers a callback invoked when the relay sends a {@code STORED} ack (DR-10). */
     public void setStoredAckHandler(Consumer<RelayFrame> storedAckHandler) {
         this.storedAckHandler = storedAckHandler;
+    }
+
+    public String relayMultiaddr() {
+        return relayMultiaddr;
     }
 
     public boolean isConnected() {
@@ -270,7 +290,8 @@ public final class RelaySession implements AutoCloseable {
             return;
         }
         try {
-            RelayController newController = network.connectToRelay(relayMultiaddr, internalHandler);
+            RelayController newController = network.connectToRelay(
+                    relayMultiaddr, internalHandler, connectTimeout.toMillis());
             // A-1 hardware testing (2026-09-13): the relay's own registry logged both test peers
             // registering -- proving the dial itself genuinely succeeds -- but neither peer's
             // RelaySession ever recorded a controller, meaning InternalHandler.onConnected's
@@ -281,6 +302,13 @@ public final class RelaySession implements AutoCloseable {
             // the *returned* RelayController directly as their source of truth. Doing the same
             // here, instead of relying solely on the callback, closes that gap. Harmless if
             // onConnected also fires on its own: same fields get set to the same values twice.
+            if (closed.get()) {
+                try {
+                    newController.close();
+                } catch (Exception ignored) {
+                }
+                return;
+            }
             if (controllerRef.get() != newController) {
                 internalHandler.onConnected(extractRelayPeerId(), newController);
             }

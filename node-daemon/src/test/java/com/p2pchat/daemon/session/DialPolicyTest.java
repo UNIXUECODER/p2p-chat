@@ -1,10 +1,12 @@
 package com.p2pchat.daemon.session;
 
+import ch.qos.logback.classic.Logger;
+import ch.qos.logback.classic.spi.ILoggingEvent;
+import ch.qos.logback.core.read.ListAppender;
 import com.p2pchat.model.PeerId;
 import org.junit.jupiter.api.Test;
+import org.slf4j.LoggerFactory;
 
-import java.io.ByteArrayOutputStream;
-import java.io.PrintStream;
 import java.net.InetAddress;
 import java.util.List;
 
@@ -207,19 +209,22 @@ class DialPolicyTest {
 
     @Test
     void aBlockedAddressIsLoggedWithThePurposeAndASanitisedCopyOfTheAddress() throws Exception {
-        PrintStream original = System.err;
-        ByteArrayOutputStream captured = new ByteArrayOutputStream();
-        System.setErr(new PrintStream(captured, true));
+        Logger dialPolicyLogger = (Logger) LoggerFactory.getLogger(DialPolicy.class);
+        ListAppender<ILoggingEvent> appender = new ListAppender<>();
+        appender.start();
+        dialPolicyLogger.addAppender(appender);
         try {
             strict().filter(peer, "/ip4/127.0.0.1/tcp/22/p2p/" + PEER + "\nFAKE LOG LINE \u001b[31m", "delivery receipt");
         } finally {
-            System.setErr(original);
+            dialPolicyLogger.detachAppender(appender);
+            appender.stop();
         }
-        String log = captured.toString();
-        assertThat(log).contains("delivery receipt").contains(PEER);
+        assertThat(appender.list).hasSize(1);
+        String logged = appender.list.get(0).getFormattedMessage();
+        assertThat(logged).contains("delivery receipt").contains(PEER);
         // The address is attacker-controlled: it must not be able to forge extra log lines.
-        assertThat(log.lines().count()).isEqualTo(1);
-        assertThat(log).doesNotContain("\u001b");
+        assertThat(logged.lines().count()).isEqualTo(1);
+        assertThat(logged).doesNotContain("\u001b");
     }
 
     @Test
@@ -241,5 +246,49 @@ class DialPolicyTest {
         assertThat(odd.contains(InetAddress.getByName("10.1.16.1"))).isFalse();
 
         assertThat(subnet("10.9.9.9", 0).contains(InetAddress.getByName("10.200.0.1"))).isTrue(); // /0 matches the family
+    }
+
+    @Test
+    void rateLimitsPerPeerDialsWithoutCountingRefusedAddressesOrBlockingOtherPeers() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        DialPolicy policy = DialPolicy.strict(
+                subnets(subnet("192.168.1.20", 24)), false, 2, java.time.Duration.ofSeconds(10), clock::get);
+        String valid = tcp4("192.168.1.50");
+        String refused = tcp4("127.0.0.1");
+
+        // Refused addresses must not burn the peer's dial budget.
+        for (int i = 0; i < 5; i++) {
+            assertThat(policy.filter(peer, refused, "test")).isNull();
+        }
+        assertThat(policy.filter(peer, valid, "test")).isEqualTo(valid);
+        assertThat(policy.filter(peer, valid, "test")).isEqualTo(valid);
+        assertThat(policy.filter(peer, valid, "test")).isNull();
+
+        // Another peer still has its own independent budget.
+        PeerId other = PeerId.of("12D3KooWOtherPeer");
+        assertThat(policy.filter(other, "/ip4/192.168.1.51/tcp/9000/p2p/" + other.value(), "test")).isNotNull();
+
+        // Advancing past the window refills the budget.
+        clock.addAndGet(10_001L);
+        assertThat(policy.filter(peer, valid, "test")).isEqualTo(valid);
+    }
+
+    @Test
+    void prefersVerifiedRouteOverMessageEmbeddedAddressAndFiltersRoutesWithoutRateLimit() throws Exception {
+        java.util.concurrent.atomic.AtomicLong clock = new java.util.concurrent.atomic.AtomicLong(1_000L);
+        DialPolicy policy = DialPolicy.strict(
+                subnets(subnet("192.168.1.20", 24)), false, 1, java.time.Duration.ofSeconds(10), clock::get);
+        String verified = tcp4("192.168.1.60");
+        String embedded = tcp4("192.168.1.70");
+
+        assertThat(policy.filterPreferred(peer, verified, embedded, "receipt")).isEqualTo(verified);
+
+        clock.addAndGet(10_001L);
+        assertThat(policy.filterPreferred(peer, tcp4("10.0.0.5"), embedded, "receipt")).isEqualTo(embedded);
+
+        // F-10b filterRoute enforces unattached subnet blocking without being blocked by the inbound rate limit.
+        assertThat(policy.filterRoute(peer, tcp4("10.0.0.5"), "outbound")).isNull();
+        assertThat(policy.filterRoute(peer, verified, "outbound")).isEqualTo(verified);
+        assertThat(policy.filterRoute(peer, verified, "outbound")).isEqualTo(verified);
     }
 }

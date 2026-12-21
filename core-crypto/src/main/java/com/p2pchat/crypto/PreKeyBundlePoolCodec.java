@@ -76,10 +76,12 @@ public final class PreKeyBundlePoolCodec {
     }
 
     public static PreKeyBundlePool decode(byte[] data) throws InvalidKeyException {
+        if (data == null || data.length < 4) {
+            throw new IllegalArgumentException("Not a valid PreKeyBundlePool payload");
+        }
         try {
             DataInputStream in = new DataInputStream(new ByteArrayInputStream(data));
-            if (data == null || data.length < 4
-                    || in.readByte() != MAGIC_0
+            if (in.readByte() != MAGIC_0
                     || in.readByte() != MAGIC_1
                     || in.readByte() != MAGIC_2) {
                 throw new IllegalArgumentException("Not a valid PreKeyBundlePool payload");

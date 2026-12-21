@@ -37,8 +37,8 @@ class DaemonErrorCodeTest {
     }
 
     @Test
-    void exactlyTenValuesExistMatchingTheGapAnalysisPlan() {
-        // docs/M6g-gap-analysis-and-plan.md §3 names exactly ten -- no more, no fewer.
-        assertThat(DaemonErrorCode.values()).hasSize(10);
+    void expectedErrorCodesExist() {
+        // M6g-4 initial ten codes + F-11a/f (NOT_INITIALIZED, NO_SESSION) + Wave 2 (VAULT_LOCKED, PEER_BLOCKED, HANDLE_TAKEN).
+        assertThat(DaemonErrorCode.values()).hasSize(15);
     }
 }

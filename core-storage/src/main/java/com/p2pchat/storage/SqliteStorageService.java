@@ -2,12 +2,15 @@ package com.p2pchat.storage;
 
 import com.p2pchat.model.DeviceId;
 import com.p2pchat.model.PeerId;
+import com.p2pchat.storage.model.BlockedPeer;
 import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.Conversation;
 import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.MessageHistoryPage;
+import com.p2pchat.storage.model.OutboxEntry;
 import com.p2pchat.storage.model.Pagination;
 import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
@@ -17,6 +20,7 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -37,8 +41,8 @@ public final class SqliteStorageService implements StorageService {
     public void saveMessage(Message message) {
         String sql = "INSERT INTO messages " +
                 "(message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
-                " content_type, plaintext_cache, delivery_state, created_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                " content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         runUpdate(sql, statement -> {
             statement.setString(1, message.messageId());
             statement.setString(2, message.conversationId());
@@ -49,6 +53,7 @@ public final class SqliteStorageService implements StorageService {
             statement.setString(7, textOrNull(message.plaintext()));
             statement.setString(8, message.state().name());
             statement.setLong(9, message.createdAt());
+            statement.setString(10, message.replyToMessageId());
         });
     }
 
@@ -60,11 +65,11 @@ public final class SqliteStorageService implements StorageService {
 
         String sql = hasCursor
                 ? "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
-                  "       content_type, plaintext_cache, delivery_state, created_at " +
+                  "       content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id " +
                   "FROM messages WHERE conversation_id = ? AND hlc_timestamp > ? " +
                   "ORDER BY hlc_timestamp ASC LIMIT ?"
                 : "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
-                  "       content_type, plaintext_cache, delivery_state, created_at " +
+                  "       content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id " +
                   "FROM messages WHERE conversation_id = ? " +
                   "ORDER BY hlc_timestamp ASC LIMIT ?";
 
@@ -90,6 +95,48 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public MessageHistoryPage queryMessagesBefore(String conversationId, String beforeHlcTimestamp, int limit) {
+        int effectiveLimit = limit > 0 ? limit : 50;
+        boolean hasBefore = beforeHlcTimestamp != null && !beforeHlcTimestamp.isBlank();
+        String sql = hasBefore
+                ? "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
+                  "       content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id " +
+                  "FROM messages WHERE conversation_id = ? AND hlc_timestamp < ? " +
+                  "ORDER BY hlc_timestamp DESC LIMIT ?"
+                : "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
+                  "       content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id " +
+                  "FROM messages WHERE conversation_id = ? " +
+                  "ORDER BY hlc_timestamp DESC LIMIT ?";
+
+        List<Message> rows = new ArrayList<>();
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, conversationId);
+            if (hasBefore) {
+                statement.setString(2, beforeHlcTimestamp);
+                statement.setInt(3, effectiveLimit + 1);
+            } else {
+                statement.setInt(2, effectiveLimit + 1);
+            }
+            try (ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    rows.add(mapMessage(resultSet));
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to query reverse history for conversation " + conversationId, e);
+        }
+
+        boolean hasMore = rows.size() > effectiveLimit;
+        if (hasMore) {
+            rows = new ArrayList<>(rows.subList(0, effectiveLimit));
+        }
+        Collections.reverse(rows);
+        String nextBefore = hasMore && !rows.isEmpty() ? rows.get(0).hlcTimestamp() : null;
+        return new MessageHistoryPage(rows, nextBefore);
+    }
+
+    @Override
     public void saveContact(Contact contact) {
         String sql = "INSERT INTO contacts (peer_id, display_name, verified, added_at) VALUES (?, ?, ?, ?)";
         runUpdate(sql, statement -> {
@@ -101,15 +148,36 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public boolean setContactVerified(PeerId peerId, boolean verified) {
+        String sql = "UPDATE contacts SET verified = ? WHERE peer_id = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setInt(1, verified ? 1 : 0);
+            statement.setString(2, peerId.value());
+            return statement.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to update contact verification for " + peerId, e);
+        }
+    }
+
+    @Override
+    public void updateContactDisplayName(PeerId peerId, String displayName) {
+        if (displayName == null || displayName.isBlank()) {
+            return;
+        }
+        String sql = "UPDATE contacts SET display_name = ? WHERE peer_id = ?";
+        runUpdate(sql, statement -> {
+            statement.setString(1, displayName);
+            statement.setString(2, peerId.value());
+        });
+    }
+
+    @Override
     public void saveFileMetadata(FileTransfer transfer) {
-        // INSERT OR IGNORE, not a plain insert — unlike saveMessage/saveContact. Reason:
-        // file_chunk_state has a foreign key on file_transfers(transfer_id) (see V001__init.sql),
-        // so markChunkReceived requires this row to already exist. A resumed transfer legitimately
-        // calls this again for a transferId that's already stored (see FileReceiverMain), and that
-        // must not throw.
         String sql = "INSERT OR IGNORE INTO file_transfers " +
-                "(transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, total_chunks, state, local_path, created_at) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
+                "(transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, total_chunks, " +
+                " state, local_path, created_at, direction, peer_id) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)";
         runUpdate(sql, statement -> {
             statement.setString(1, transfer.transferId());
             statement.setString(2, transfer.conversationId());
@@ -121,7 +189,78 @@ public final class SqliteStorageService implements StorageService {
             statement.setString(8, transfer.state().name());
             statement.setString(9, transfer.localPath());
             statement.setLong(10, transfer.createdAt());
+            statement.setString(11, transfer.direction());
+            statement.setString(12, transfer.peerId() != null ? transfer.peerId().value() : null);
         });
+    }
+
+    @Override
+    public void updateTransferLocalPath(String transferId, String localPath) {
+        String sql = "UPDATE file_transfers SET local_path = ? WHERE transfer_id = ?";
+        runUpdate(sql, statement -> {
+            statement.setString(1, localPath);
+            statement.setString(2, transferId);
+        });
+    }
+
+    @Override
+    public FileTransfer getFileTransfer(String transferId) {
+        String sql = "SELECT transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, " +
+                "total_chunks, state, local_path, created_at, direction, peer_id " +
+                "FROM file_transfers WHERE transfer_id = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, transferId);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() ? mapFileTransfer(rs) : null;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to load file transfer " + transferId, e);
+        }
+    }
+
+    @Override
+    public List<FileTransfer> listFileTransfers(String conversationId) {
+        boolean filterConv = conversationId != null && !conversationId.isBlank();
+        String sql = filterConv
+                ? "SELECT transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, " +
+                  "total_chunks, state, local_path, created_at, direction, peer_id " +
+                  "FROM file_transfers WHERE conversation_id = ? ORDER BY created_at ASC, transfer_id ASC"
+                : "SELECT transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, " +
+                  "total_chunks, state, local_path, created_at, direction, peer_id " +
+                  "FROM file_transfers ORDER BY created_at ASC, transfer_id ASC";
+        List<FileTransfer> results = new ArrayList<>();
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            if (filterConv) {
+                statement.setString(1, conversationId);
+            }
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    results.add(mapFileTransfer(rs));
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to list file transfers", e);
+        }
+        return results;
+    }
+
+    private static FileTransfer mapFileTransfer(ResultSet rs) throws SQLException {
+        String peerStr = rs.getString("peer_id");
+        return new FileTransfer(
+                rs.getString("transfer_id"),
+                rs.getString("conversation_id"),
+                rs.getString("file_name"),
+                rs.getLong("file_size"),
+                rs.getString("file_hash"),
+                rs.getInt("chunk_size"),
+                rs.getInt("total_chunks"),
+                TransferState.valueOf(rs.getString("state")),
+                rs.getString("local_path"),
+                rs.getLong("created_at"),
+                rs.getString("direction"),
+                peerStr != null && !peerStr.isBlank() ? PeerId.of(peerStr) : null);
     }
 
     @Override
@@ -257,15 +396,21 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public boolean updateDeliveryState(String messageId, DeliveryState newState) {
         String sql = "UPDATE messages SET delivery_state = ? WHERE message_id = ? AND " + RANK_SQL + " < ?";
-        try (SqliteDatabase.Lease lease = database.lease();
-             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
-            statement.setString(1, newState.name());
-            statement.setString(2, messageId);
-            statement.setInt(3, newState.rank());
-            return statement.executeUpdate() > 0;
-        } catch (SQLException e) {
-            throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
-        }
+        return database.inTransaction(() -> {
+            try (SqliteDatabase.Lease lease = database.lease();
+                 PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+                statement.setString(1, newState.name());
+                statement.setString(2, messageId);
+                statement.setInt(3, newState.rank());
+                boolean updated = statement.executeUpdate() > 0;
+                if (newState == DeliveryState.DELIVERED || newState == DeliveryState.READ) {
+                    deleteOutboxEntry(messageId);
+                }
+                return updated;
+            } catch (SQLException e) {
+                throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
+            }
+        });
     }
 
     @Override
@@ -285,7 +430,8 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public Message getMessage(String messageId) {
         String sql = "SELECT message_id, conversation_id, sender_peer_id, sender_device_id, hlc_timestamp, " +
-                "content_type, plaintext_cache, delivery_state, created_at FROM messages WHERE message_id = ?";
+                "content_type, plaintext_cache, delivery_state, created_at, reply_to_message_id " +
+                "FROM messages WHERE message_id = ?";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             statement.setString(1, messageId);
@@ -322,6 +468,9 @@ public final class SqliteStorageService implements StorageService {
                         bindReadWatermark(update, conversationId, senderPeerId, readUpToHlcTimestamp);
                         update.executeUpdate();
                     }
+                    for (String id : changed) {
+                        deleteOutboxEntry(id);
+                    }
                 }
             } catch (SQLException e) {
                 throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
@@ -341,36 +490,32 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public List<Conversation> listConversations() {
         List<Conversation> conversations = new ArrayList<>();
-        try (SqliteDatabase.Lease lease = database.lease();
-             PreparedStatement statement = lease.connection().prepareStatement(
-                "SELECT conversation_id, type, name, created_at FROM conversations")) {
-            try (ResultSet resultSet = statement.executeQuery()) {
+        Map<String, String> latestHlcByConversation = new HashMap<>();
+        try (SqliteDatabase.Lease lease = database.lease()) {
+            try (PreparedStatement statement = lease.connection().prepareStatement(
+                    "SELECT conversation_id, type, name, created_at FROM conversations");
+                 ResultSet resultSet = statement.executeQuery()) {
                 while (resultSet.next()) {
                     conversations.add(mapConversation(resultSet));
+                }
+            }
+            try (PreparedStatement statement = lease.connection().prepareStatement(
+                    "SELECT conversation_id, MAX(hlc_timestamp) AS latest FROM messages GROUP BY conversation_id");
+                 ResultSet resultSet = statement.executeQuery()) {
+                while (resultSet.next()) {
+                    latestHlcByConversation.put(resultSet.getString("conversation_id"), resultSet.getString("latest"));
                 }
             }
         } catch (SQLException e) {
             throw new RuntimeException("Failed to list conversations", e);
         }
 
-        // Most recent hlc_timestamp per conversation, in one query rather than one per
-        // conversation — same "don't do N+1 queries when a single aggregate covers it" instinct
-        // as missingChunks' own single received-set query below. A conversation absent from this
-        // map has no messages yet.
-        Map<String, String> latestHlcByConversation = new HashMap<>();
-        try (SqliteDatabase.Lease lease = database.lease();
-             PreparedStatement statement = lease.connection().prepareStatement(
-                "SELECT conversation_id, MAX(hlc_timestamp) AS latest FROM messages GROUP BY conversation_id")) {
-            try (ResultSet resultSet = statement.executeQuery()) {
-                while (resultSet.next()) {
-                    latestHlcByConversation.put(resultSet.getString("conversation_id"), resultSet.getString("latest"));
-                }
-            }
-        } catch (SQLException e) {
-            throw new RuntimeException("Failed to compute latest activity per conversation", e);
-        }
-
         conversations.sort((a, b) -> {
+            boolean hasMessagesA = latestHlcByConversation.containsKey(a.conversationId());
+            boolean hasMessagesB = latestHlcByConversation.containsKey(b.conversationId());
+            if (hasMessagesA != hasMessagesB) {
+                return hasMessagesA ? -1 : 1; // conversations with messages always sort ahead of empty ones
+            }
             long keyA = activityKeyMillis(a, latestHlcByConversation);
             long keyB = activityKeyMillis(b, latestHlcByConversation);
             int byActivity = Long.compare(keyB, keyA); // most-recent first
@@ -379,23 +524,18 @@ public final class SqliteStorageService implements StorageService {
         return conversations;
     }
 
-    /**
-     * The sort key {@link #listConversations} orders by: the physical-time component of the
-     * conversation's most recent message, or {@code createdAt} if it has none yet. Safe to read
-     * just the leading 19 characters of {@code hlc_timestamp} as epoch millis specifically
-     * because {@code core-messaging.HlcTimestamp#toString()}'s fixed-width zero-padded encoding
-     * puts the physical component there unconditionally (19 digits, then a {@code '-'}) — the
-     * same encoding fact {@link #markMessagesReadUpTo} already relies on for its own TEXT
-     * comparison, not a new assumption introduced here. Not parsed via {@code HlcTimestamp}
-     * itself: core-storage has no dependency on core-messaging, and a 19-character substring
-     * parse doesn't need one.
-     */
     private static long activityKeyMillis(Conversation conversation, Map<String, String> latestHlcByConversation) {
         String latest = latestHlcByConversation.get(conversation.conversationId());
         if (latest == null) {
             return conversation.createdAt();
         }
-        return Long.parseLong(latest.substring(0, 19));
+        int dash = latest.indexOf('-');
+        String prefix = dash > 0 ? latest.substring(0, dash) : (latest.length() >= 19 ? latest.substring(0, 19) : latest);
+        try {
+            return Long.parseLong(prefix);
+        } catch (NumberFormatException e) {
+            return conversation.createdAt();
+        }
     }
 
     @Override
@@ -600,6 +740,127 @@ public final class SqliteStorageService implements StorageService {
         });
     }
 
+    @Override
+    public void saveOutboxEntry(OutboxEntry entry) {
+        String sql = "INSERT OR REPLACE INTO outbox " +
+                "(message_id, target_peer_id, attempts, next_attempt_at, last_error, relay_stored, sent_resends, created_at) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)";
+        runUpdate(sql, statement -> {
+            statement.setString(1, entry.messageId());
+            statement.setString(2, entry.targetPeerId().value());
+            statement.setInt(3, entry.attempts());
+            statement.setLong(4, entry.nextAttemptAt());
+            statement.setString(5, entry.lastError());
+            statement.setInt(6, entry.relayStored() ? 1 : 0);
+            statement.setInt(7, entry.sentResends());
+            statement.setLong(8, entry.createdAt());
+        });
+    }
+
+    @Override
+    public OutboxEntry getOutboxEntry(String messageId) {
+        String sql = "SELECT message_id, target_peer_id, attempts, next_attempt_at, last_error, relay_stored, sent_resends, created_at " +
+                "FROM outbox WHERE message_id = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, messageId);
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() ? mapOutboxEntry(rs) : null;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to load outbox entry " + messageId, e);
+        }
+    }
+
+    @Override
+    public List<OutboxEntry> listDueOutboxEntries(long nowMillis, int limit) {
+        if (limit <= 0) {
+            return List.of();
+        }
+        String sql = "SELECT message_id, target_peer_id, attempts, next_attempt_at, last_error, relay_stored, sent_resends, created_at " +
+                "FROM outbox WHERE next_attempt_at <= ? ORDER BY next_attempt_at ASC, created_at ASC LIMIT ?";
+        List<OutboxEntry> results = new ArrayList<>();
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setLong(1, nowMillis);
+            statement.setInt(2, limit);
+            try (ResultSet rs = statement.executeQuery()) {
+                while (rs.next()) {
+                    results.add(mapOutboxEntry(rs));
+                }
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to list due outbox entries", e);
+        }
+        return results;
+    }
+
+    @Override
+    public void updateOutboxAttempt(String messageId, int attempts, long nextAttemptAt, String lastError, int sentResends) {
+        runUpdate("UPDATE outbox SET attempts = ?, next_attempt_at = ?, last_error = ?, sent_resends = ? WHERE message_id = ?",
+                statement -> {
+                    statement.setInt(1, attempts);
+                    statement.setLong(2, nextAttemptAt);
+                    statement.setString(3, lastError);
+                    statement.setInt(4, sentResends);
+                    statement.setString(5, messageId);
+                });
+    }
+
+    @Override
+    public void markOutboxRelayStored(String messageId) {
+        runUpdate("UPDATE outbox SET relay_stored = 1 WHERE message_id = ?",
+                statement -> statement.setString(1, messageId));
+    }
+
+    @Override
+    public void deleteOutboxEntry(String messageId) {
+        runUpdate("DELETE FROM outbox WHERE message_id = ?",
+                statement -> statement.setString(1, messageId));
+    }
+
+    @Override
+    public int rescheduleStuckSendingOnStartup(long dueAtMillis) {
+        String sql = "UPDATE outbox SET next_attempt_at = ? " +
+                "WHERE next_attempt_at > ? AND message_id IN (SELECT message_id FROM messages WHERE delivery_state = 'SENDING')";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setLong(1, dueAtMillis);
+            statement.setLong(2, dueAtMillis);
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to reschedule SENDING outbox entries", e);
+        }
+    }
+
+    @Override
+    public int rescheduleRetryableFailures(long dueAtMillis) {
+        String sql = "UPDATE outbox SET next_attempt_at = ? " +
+                "WHERE next_attempt_at > ? AND next_attempt_at < ? " +
+                "AND message_id IN (SELECT message_id FROM messages WHERE delivery_state IN ('SENDING', 'FAILED'))";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setLong(1, dueAtMillis);
+            statement.setLong(2, dueAtMillis);
+            statement.setLong(3, Long.MAX_VALUE);
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to reschedule retryable outbox failures", e);
+        }
+    }
+
+    private static OutboxEntry mapOutboxEntry(ResultSet rs) throws SQLException {
+        return new OutboxEntry(
+                rs.getString("message_id"),
+                PeerId.of(rs.getString("target_peer_id")),
+                rs.getInt("attempts"),
+                rs.getLong("next_attempt_at"),
+                rs.getString("last_error"),
+                rs.getInt("relay_stored") != 0,
+                rs.getInt("sent_resends"),
+                rs.getLong("created_at"));
+    }
+
     /**
      * Delegates to {@link SqliteDatabase#inTransaction}, which owns the transaction state (and
      * the database lock) because it belongs to the connection, not to any one service instance
@@ -608,6 +869,85 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public <T> T runInTransaction(Supplier<T> work) {
         return database.inTransaction(work);
+    }
+
+    @Override
+    public void blockPeer(PeerId peerId, String reason, long blockedAt) {
+        runUpdate("INSERT OR REPLACE INTO blocked_peers (peer_id, reason, blocked_at) VALUES (?, ?, ?)",
+                statement -> {
+                    statement.setString(1, peerId.value());
+                    statement.setString(2, reason);
+                    statement.setLong(3, blockedAt);
+                });
+    }
+
+    @Override
+    public boolean unblockPeer(PeerId peerId) {
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(
+                     "DELETE FROM blocked_peers WHERE peer_id = ?")) {
+            statement.setString(1, peerId.value());
+            return statement.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to unblock peer " + peerId, e);
+        }
+    }
+
+    @Override
+    public boolean isPeerBlocked(PeerId peerId) {
+        if (peerId == null) {
+            return false;
+        }
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(
+                     "SELECT 1 FROM blocked_peers WHERE peer_id = ? LIMIT 1")) {
+            statement.setString(1, peerId.value());
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next();
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to query blocklist for " + peerId, e);
+        }
+    }
+
+    @Override
+    public List<BlockedPeer> listBlockedPeers() {
+        List<BlockedPeer> results = new ArrayList<>();
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(
+                     "SELECT peer_id, reason, blocked_at FROM blocked_peers ORDER BY blocked_at DESC, peer_id ASC");
+             ResultSet rs = statement.executeQuery()) {
+            while (rs.next()) {
+                results.add(new BlockedPeer(
+                        PeerId.of(rs.getString("peer_id")),
+                        rs.getString("reason"),
+                        rs.getLong("blocked_at")));
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to list blocked peers", e);
+        }
+        return results;
+    }
+
+    @Override
+    public void clearPeerPreKeyBundle(PeerId peerId) {
+        runUpdate("UPDATE peer_routes SET pre_key_bundle = NULL, discovery_sequence = 0, bundle_fetched_at = 0 WHERE peer_id = ?",
+                statement -> statement.setString(1, peerId.value()));
+    }
+
+    @Override
+    public int rescheduleAllOutboxForPeer(PeerId targetPeerId, long dueAtMillis) {
+        String sql = "UPDATE outbox SET next_attempt_at = ?, last_error = NULL " +
+                "WHERE target_peer_id = ? " +
+                "AND message_id IN (SELECT message_id FROM messages WHERE delivery_state IN ('SENDING', 'FAILED'))";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setLong(1, dueAtMillis);
+            statement.setString(2, targetPeerId.value());
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to reschedule outbox entries for " + targetPeerId, e);
+        }
     }
 
     private Message mapMessage(ResultSet resultSet) throws SQLException {
@@ -622,7 +962,8 @@ public final class SqliteStorageService implements StorageService {
                 resultSet.getString("content_type"),
                 plaintext,
                 DeliveryState.valueOf(resultSet.getString("delivery_state")),
-                resultSet.getLong("created_at")
+                resultSet.getLong("created_at"),
+                resultSet.getString("reply_to_message_id")
         );
     }
 

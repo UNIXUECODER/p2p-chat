@@ -1,15 +1,20 @@
 package com.p2pchat.daemon.rpc;
 
 import com.p2pchat.daemon.json.JsonArray;
+import com.p2pchat.daemon.json.JsonNull;
+import com.p2pchat.daemon.json.JsonNumber;
 import com.p2pchat.daemon.json.JsonObject;
 import com.p2pchat.daemon.json.JsonString;
 import com.p2pchat.daemon.json.JsonValue;
 import com.p2pchat.identity.Identity;
 import com.p2pchat.model.PeerId;
+import com.p2pchat.storage.model.BlockedPeer;
 import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.Conversation;
+import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.Message;
 import com.p2pchat.storage.model.PeerRoute;
+import com.p2pchat.storage.model.TransferState;
 
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
@@ -50,21 +55,44 @@ final class RpcJsonMapper {
      *                        consistency between the two methods' response shapes.
      */
     static JsonObject identityJson(Identity appIdentity, PeerId canonicalPeerId) {
+        return identityJson(appIdentity, canonicalPeerId, null);
+    }
+
+    static JsonObject identityJson(Identity appIdentity, PeerId canonicalPeerId, String handle) {
         return JsonObject.builder()
                 .put("peerId", canonicalPeerId.value())
                 .put("displayName", appIdentity.displayName())
+                .put("handle", handle == null ? JsonNull.INSTANCE : new JsonString(handle))
                 .put("identityPublicKey", Base64.getEncoder().encodeToString(appIdentity.publicKey()))
                 .put("createdAt", appIdentity.createdAt())
                 .build();
     }
 
     static JsonObject contactJson(Contact contact) {
-        return JsonObject.builder()
+        return contactJson(contact, null, List.of());
+    }
+
+    static JsonObject contactJson(Contact contact, List<String> warnings) {
+        return contactJson(contact, null, warnings);
+    }
+
+    static JsonObject contactJson(Contact contact, String conversationId, List<String> warnings) {
+        JsonObject.Builder builder = JsonObject.builder()
                 .put("peerId", contact.peerId().value())
                 .put("displayName", contact.displayName())
                 .put("verified", contact.verified())
-                .put("addedAt", contact.addedAt())
-                .build();
+                .put("addedAt", contact.addedAt());
+        if (conversationId != null) {
+            builder.put("conversationId", conversationId);
+        }
+        if (warnings != null && !warnings.isEmpty()) {
+            JsonArray.Builder array = JsonArray.builder();
+            for (String warning : warnings) {
+                array.add(new JsonString(warning));
+            }
+            builder.put("warnings", array.build());
+        }
+        return builder.build();
     }
 
     static JsonArray contactsJson(List<Contact> contacts) {
@@ -107,6 +135,48 @@ final class RpcJsonMapper {
                 .put("contentType", message.contentType())
                 .put("content", new String(message.plaintext(), StandardCharsets.UTF_8))
                 .put("state", message.state().name())
+                .put("replyToMessageId", message.replyToMessageId() == null
+                        ? JsonNull.INSTANCE : new JsonString(message.replyToMessageId()))
+                .put("createdAt", message.createdAt())
+                .build();
+    }
+
+    static JsonObject blockedPeerJson(BlockedPeer blocked) {
+        return JsonObject.builder()
+                .put("peerId", blocked.peerId().value())
+                .put("reason", blocked.reason() == null ? JsonNull.INSTANCE : new JsonString(blocked.reason()))
+                .put("blockedAt", blocked.blockedAt())
+                .build();
+    }
+
+    static JsonArray blockedPeersJson(List<BlockedPeer> blockedPeers) {
+        JsonArray.Builder builder = JsonArray.builder();
+        for (BlockedPeer bp : blockedPeers) {
+            builder.add(blockedPeerJson(bp));
+        }
+        return builder.build();
+    }
+
+    static JsonObject fileTransferJson(FileTransfer transfer, int chunksReceived) {
+        int effectiveChunks = transfer.state() == TransferState.COMPLETED
+                ? transfer.totalChunks()
+                : Math.min(transfer.totalChunks(), Math.max(0, chunksReceived));
+        return JsonObject.builder()
+                .put("transferId", transfer.transferId())
+                .put("conversationId", transfer.conversationId())
+                .put("fileName", transfer.fileName())
+                .put("fileSize", transfer.fileSize())
+                .put("fileHash", transfer.fileHash())
+                .put("chunkSize", transfer.chunkSize())
+                .put("totalChunks", transfer.totalChunks())
+                .put("chunksReceived", effectiveChunks)
+                .put("state", transfer.state().name())
+                .put("direction", transfer.direction())
+                .put("peerId", transfer.peerId() == null
+                        ? JsonNull.INSTANCE : new JsonString(transfer.peerId().value()))
+                .put("localPath", transfer.localPath() == null
+                        ? JsonNull.INSTANCE : new JsonString(transfer.localPath()))
+                .put("createdAt", transfer.createdAt())
                 .build();
     }
 
@@ -118,36 +188,86 @@ final class RpcJsonMapper {
         return builder.build();
     }
 
+    /** F-11c: paginated history envelope containing ascending messages and optional {@code nextBefore}. */
+    static JsonObject messagesHistoryJson(List<Message> messages, String nextBefore) {
+        return JsonObject.builder()
+                .put("messages", messagesJson(messages))
+                .put("nextBefore", nextBefore == null ? JsonNull.INSTANCE : new JsonString(nextBefore))
+                .build();
+    }
+
     /** The {@code network.status} shape — field-for-field against {@code docs/M6g-gap-analysis-and-plan.md §2.4}. */
     static JsonObject networkStatusJson(PeerId peerId, String displayName, String[] listenAddresses,
                                          boolean relayConnected, int connectedPeerCount) {
+        String fallbackState = relayConnected ? "CONNECTED" : "NONE_CONFIGURED";
+        return networkStatusJson(peerId, displayName, listenAddresses, relayConnected, connectedPeerCount,
+                fallbackState, null, null);
+    }
+
+    static JsonObject uninitializedNetworkStatusJson() {
+        return JsonObject.builder()
+                .put("state", DaemonLifecycleState.UNINITIALIZED.name())
+                .put("peerId", JsonNull.INSTANCE)
+                .put("displayName", JsonNull.INSTANCE)
+                .put("listenAddresses", JsonArray.builder().build())
+                .put("relayConnected", false)
+                .put("connectedPeerCount", 0)
+                .put("relayState", DaemonLifecycleState.UNINITIALIZED.name())
+                .put("activeRelay", JsonNull.INSTANCE)
+                .put("lastDiscoveryPublishAt", JsonNull.INSTANCE)
+                .build();
+    }
+
+    static JsonObject lockedNetworkStatusJson(PeerId peerId, String displayName) {
+        return JsonObject.builder()
+                .put("state", DaemonLifecycleState.LOCKED.name())
+                .put("peerId", peerId == null ? JsonNull.INSTANCE : new JsonString(peerId.value()))
+                .put("displayName", displayName == null ? JsonNull.INSTANCE : new JsonString(displayName))
+                .put("listenAddresses", JsonArray.builder().build())
+                .put("relayConnected", false)
+                .put("connectedPeerCount", 0)
+                .put("relayState", DaemonLifecycleState.LOCKED.name())
+                .put("activeRelay", JsonNull.INSTANCE)
+                .put("lastDiscoveryPublishAt", JsonNull.INSTANCE)
+                .build();
+    }
+
+    /** Full A-4f + F-11a {@code network.status} shape adding state, relay state, active relay, and publish time. */
+    static JsonObject networkStatusJson(PeerId peerId, String displayName, String[] listenAddresses,
+                                         boolean relayConnected, int connectedPeerCount,
+                                         String relayState, String activeRelay, Long lastDiscoveryPublishAt) {
         JsonArray.Builder addresses = JsonArray.builder();
         for (String address : listenAddresses) {
             addresses.add(new JsonString(address));
         }
         return JsonObject.builder()
+                .put("state", DaemonLifecycleState.READY.name())
                 .put("peerId", peerId.value())
                 .put("displayName", displayName)
                 .put("listenAddresses", addresses.build())
                 .put("relayConnected", relayConnected)
                 .put("connectedPeerCount", connectedPeerCount)
+                .put("relayState", relayState)
+                .put("activeRelay", activeRelay)
+                .put("lastDiscoveryPublishAt", lastDiscoveryPublishAt == null
+                        ? JsonNull.INSTANCE : JsonNumber.of(lastDiscoveryPublishAt))
                 .build();
     }
 
-    /**
-     * One entry of {@code network.connectedPeers} — field-for-field against {@code
-     * docs/M6g-gap-analysis-and-plan.md §2.4}. {@code displayName} resolution (contact name, else
-     * route's own cosmetic name, else {@code null}) is the caller's job ({@link JsonRpcRouter}),
-     * not this method's — it needs both a {@link Contact} lookup and the {@link PeerRoute}
-     * together, which this class deliberately doesn't fetch on its own (see class Javadoc: no
-     * StorageService dependency here, mapping only).
-     */
     static JsonObject connectedPeerJson(PeerId peerId, String displayName, long lastSeen, boolean hasSession) {
+        return connectedPeerJson(peerId, displayName, lastSeen, hasSession,
+                hasSession ? "UNKNOWN" : "UNREACHABLE", false);
+    }
+
+    static JsonObject connectedPeerJson(PeerId peerId, String displayName, long lastSeen,
+                                        boolean hasSession, String pathStatus, boolean connected) {
         return JsonObject.builder()
                 .put("peerId", peerId.value())
                 .put("displayName", displayName)
                 .put("lastSeen", lastSeen)
                 .put("hasSession", hasSession)
+                .put("pathStatus", pathStatus)
+                .put("connected", connected)
                 .build();
     }
 

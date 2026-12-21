@@ -99,6 +99,16 @@ public class Libp2pNetworkService implements PeerNetworkService {
 
     @Override
     public RelayController connectToRelay(String relayMultiaddrString, RelayEventHandler onEvent) throws Exception {
+        return connectToRelay(relayMultiaddrString, onEvent, RELAY_CONNECT_TIMEOUT.toMillis());
+    }
+
+    @Override
+    public RelayController connectToRelay(String relayMultiaddrString, RelayEventHandler onEvent, long timeoutMillis)
+            throws Exception {
+        if (timeoutMillis <= 0) {
+            throw new IllegalArgumentException("timeoutMillis must be positive");
+        }
+        java.time.Duration timeout = java.time.Duration.ofMillis(timeoutMillis);
         Multiaddr address = Multiaddr.fromString(relayMultiaddrString);
         io.libp2p.core.PeerId peerId = address.getPeerId();
         if (peerId == null) {
@@ -107,41 +117,52 @@ public class Libp2pNetworkService implements PeerNetworkService {
         // A-4c: one overall deadline for the dial AND the stream setup. Neither future has a
         // timeout of its own, and this runs on RelaySession's single scheduler thread, so an
         // unbounded wait here would also stall every later reconnect attempt and keepalive.
-        long deadlineNanos = System.nanoTime() + RELAY_CONNECT_TIMEOUT.toNanos();
-        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, "dial");
+        long deadlineNanos = System.nanoTime() + timeout.toNanos();
+        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, timeout, "dial");
         RelayBinding binding = new RelayBinding(onEvent);
         StreamPromise<RelayController> promise = conn.muxerSession().createStream(
                 Collections.singletonList(binding.toInitiator(binding.getProtocolDescriptor().getAnnounceProtocols()))
         );
-        return awaitWithin(promise.getController(), deadlineNanos, "stream setup");
+        return awaitWithin(promise.getController(), deadlineNanos, timeout, "stream setup");
     }
 
-    /** Upper bound on dial + relay-stream setup in {@link #connectToRelay}. */
+    /** Upper bound on dial + relay-stream setup in discovery and default {@link #connectToRelay}. */
     static final java.time.Duration RELAY_CONNECT_TIMEOUT = java.time.Duration.ofSeconds(10);
 
-    private static <T> T awaitWithin(java.util.concurrent.CompletableFuture<T> future, long deadlineNanos, String what)
-            throws Exception {
+    private static <T> T awaitWithin(java.util.concurrent.CompletableFuture<T> future, long deadlineNanos,
+                                     java.time.Duration timeout, String what) throws Exception {
         long remainingNanos = Math.max(1L, deadlineNanos - System.nanoTime());
         try {
             return future.get(remainingNanos, TimeUnit.NANOSECONDS);
         } catch (java.util.concurrent.TimeoutException e) {
             future.cancel(true);
             throw new java.util.concurrent.TimeoutException(
-                    "relay " + what + " did not complete within " + RELAY_CONNECT_TIMEOUT);
+                    "relay " + what + " did not complete within " + timeout);
         }
     }
 
     @Override
     public void sendEnvelope(String multiaddrString, byte[] data, long timeoutMillis) throws Exception {
         Multiaddr address = Multiaddr.fromString(multiaddrString);
-        // getController() returns a genuine java.util.concurrent.CompletableFuture<T>
-        // (confirmed against the real StreamPromise<T> source, not assumed) — the timed
-        // get(long, TimeUnit) overload here is guaranteed by the JDK's own Future
-        // contract, not something jvm-libp2p had to add support for specially.
-        EnvelopeController controller = new EnvelopeBinding((sender, incomingData) -> { })
-                .dial(host, address)
-                .getController()
-                .get(timeoutMillis, TimeUnit.MILLISECONDS);
+        java.util.concurrent.CompletableFuture<? extends EnvelopeController> ctrlFuture =
+                new EnvelopeBinding((sender, incomingData) -> { })
+                        .dial(host, address)
+                        .getController();
+        EnvelopeController controller;
+        try {
+            controller = ctrlFuture.get(timeoutMillis, TimeUnit.MILLISECONDS);
+        } catch (java.util.concurrent.TimeoutException e) {
+            ctrlFuture.whenComplete((lateCtrl, err) -> {
+                if (lateCtrl != null) {
+                    try {
+                        lateCtrl.close();
+                    } catch (RuntimeException ignored) {
+                    }
+                }
+            });
+            ctrlFuture.cancel(true);
+            throw e;
+        }
         try {
             controller.send(data);
         } finally {
@@ -178,12 +199,12 @@ public class Libp2pNetworkService implements PeerNetworkService {
                     "Expected remote peer ID in the dial Multiaddr: " + discoveryMultiaddrString);
         }
         long deadlineNanos = System.nanoTime() + RELAY_CONNECT_TIMEOUT.toNanos();
-        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, "dial");
+        Connection conn = awaitWithin(host.getNetwork().connect(peerId, address), deadlineNanos, RELAY_CONNECT_TIMEOUT, "dial");
         DiscoveryBinding binding = new DiscoveryBinding(unusedOnInitiatorSide);
         StreamPromise<DiscoveryController> promise = conn.muxerSession().createStream(
                 Collections.singletonList(binding.toInitiator(binding.getProtocolDescriptor().getAnnounceProtocols()))
         );
-        return awaitWithin(promise.getController(), deadlineNanos, "stream setup");
+        return awaitWithin(promise.getController(), deadlineNanos, RELAY_CONNECT_TIMEOUT, "stream setup");
     }
 
     @Override

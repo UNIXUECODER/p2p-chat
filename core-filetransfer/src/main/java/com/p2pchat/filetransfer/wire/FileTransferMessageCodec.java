@@ -70,8 +70,8 @@ public final class FileTransferMessageCodec {
     }
 
     public static FileTransferMessage decode(byte[] wire) {
-        if (wire.length < 2) {
-            throw new IllegalArgumentException("File-transfer message too short: " + wire.length + " bytes");
+        if (wire == null || wire.length < 2) {
+            throw new IllegalArgumentException("File-transfer message too short: " + (wire == null ? "null" : wire.length + " bytes"));
         }
         ByteBuffer buf = ByteBuffer.wrap(wire);
         byte marker = buf.get();
@@ -79,12 +79,16 @@ public final class FileTransferMessageCodec {
         if (version != PROTOCOL_VERSION) {
             throw new UnsupportedProtocolVersionException(version, PROTOCOL_VERSION);
         }
-        return switch (marker) {
-            case FILE_OFFER_MARKER -> decodeOffer(buf);
-            case FILE_CHUNK_REQUEST_MARKER -> decodeRequest(buf);
-            case FILE_CHUNK_MARKER -> decodeChunk(buf);
-            default -> throw new IllegalArgumentException("Unknown file-transfer message marker: " + marker);
-        };
+        try {
+            return switch (marker) {
+                case FILE_OFFER_MARKER -> decodeOffer(buf);
+                case FILE_CHUNK_REQUEST_MARKER -> decodeRequest(buf);
+                case FILE_CHUNK_MARKER -> decodeChunk(buf);
+                default -> throw new IllegalArgumentException("Unknown file-transfer message marker: " + marker);
+            };
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IllegalArgumentException("Truncated file-transfer wire message", e);
+        }
     }
 
     private static byte[] encodeOffer(FileOfferPayload offer, java.util.List<WireExtension> extensions) {

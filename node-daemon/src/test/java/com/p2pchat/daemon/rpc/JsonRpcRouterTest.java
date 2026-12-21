@@ -8,7 +8,7 @@ import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.daemon.session.DaemonEventListener;
-import com.p2pchat.daemon.session.FileTransferHandler;
+import com.p2pchat.daemon.session.DefaultFileTransferHandler;
 import com.p2pchat.daemon.session.SessionManager;
 import com.p2pchat.discovery.DiscoveryRecord;
 import com.p2pchat.discovery.DiscoveryRecordCodec;
@@ -82,6 +82,7 @@ class JsonRpcRouterTest {
     private SqliteStorageService storage;
     private PeerRoutingTable routingTable;
     private FakeNetwork fakeNetwork;
+    private DefaultFileTransferHandler fileTransferHandler;
     private SessionManager sessionManager;
     private FakeIdentityService identityService;
     private volatile ContactService.DiscoveryLookup discoveryLookup;
@@ -101,16 +102,16 @@ class JsonRpcRouterTest {
         SqliteSignalProtocolStore signalStore = new SqliteSignalProtocolStore(database, IdentityKeyPair.generate(), 1001);
         SynchronizedSignalProtocolStore synchronizedStore = new SynchronizedSignalProtocolStore(signalStore);
 
+        fileTransferHandler = new DefaultFileTransferHandler(storage, DaemonEventListener.NONE);
         sessionManager = new SessionManager(fakeNetwork, storage, synchronizedStore,
-                new FileTransferHandler() {
-                }, DaemonEventListener.NONE);
+                fileTransferHandler, DaemonEventListener.NONE);
         sessionManager.start(0, new byte[32]);
 
         identityService = new FakeIdentityService();
         clockMillis = new AtomicLong(1_000_000L);
-        discoveryLookup = targetPeerId -> CompletableFuture.completedFuture(
+        discoveryLookup = (discoveryAddress, targetPeerId) -> CompletableFuture.completedFuture(
                 new DiscoveryLookupResult(false, null));
-        contactService = new ContactService(targetPeerId -> discoveryLookup.lookup(targetPeerId),
+        contactService = new ContactService((discoveryAddress, targetPeerId) -> discoveryLookup.lookup(discoveryAddress, targetPeerId),
                 storage, routingTable, null, Duration.ofSeconds(5), clockMillis::get);
 
         router = new JsonRpcRouter(identityService, tempDir, sessionManager, fakeNetwork, storage,
@@ -119,6 +120,7 @@ class JsonRpcRouterTest {
 
     @AfterEach
     void tearDown() throws Exception {
+        fileTransferHandler.close();
         sessionManager.close();
         database.close();
     }
@@ -277,10 +279,30 @@ class JsonRpcRouterTest {
     }
 
     @Test
-    void filesCancelIsDeferredWithMethodNotFound() {
-        String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files.cancel\"}");
+    void filesCancelCancelsRegisteredOutgoingTransferOrReportsFalse() throws Exception {
+        java.nio.file.Path src = java.nio.file.Files.writeString(tempDir.resolve("cancel-me.bin"), "abc");
+        PeerId bobId = PeerId.of("12D3KooWCancelBob11111111111111111111111111");
+        String conversationId = "conv-cancel-" + bobId.value();
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobId.value(), 1L));
+        try (SqliteDatabase bobDb = SqliteDatabase.openOrCreate(tempDir.resolve("bob-cancel"))) {
+            var bobStore = new SynchronizedSignalProtocolStore(
+                    new SqliteSignalProtocolStore(bobDb, IdentityKeyPair.generate(), 4002));
+            byte[] pool = new PreKeyManager(bobStore).ensurePoolReadyAndEncode();
+            routingTable.upsert(new PeerRoute(
+                    bobId, "/ip4/203.0.113.77/tcp/9312/p2p/" + bobId.value(), null, "Bob", pool, clockMillis.get()));
 
-        assertThat(response).contains("\"code\":-32601");
+            String sendResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"files.send\",\"params\":"
+                    + "{\"conversationId\":\"" + conversationId + "\",\"filePath\":\""
+                    + src.toString().replace("\\", "\\\\") + "\"}}");
+            var m = java.util.regex.Pattern.compile("\"transferId\":\"([^\"]+)\"").matcher(sendResp);
+            assertThat(m.find()).isTrue();
+            String transferId = m.group(1);
+
+            String cancelResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"files.cancel\",\"params\":"
+                    + "{\"transferId\":\"" + transferId + "\"}}");
+            assertThat(cancelResp).doesNotContain("\"error\"").contains("\"cancelled\":true");
+        }
     }
 
     // ==================================================================== messages.*
@@ -295,29 +317,71 @@ class JsonRpcRouterTest {
     }
 
     @Test
-    void messagesSendRejectsAConversationIdNotInvolvingThisDaemon() {
+    void messagesSendRejectsAnUnknownConversationWithUnknownConversationError() {
         String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
-                + "{\"conversationId\":\"direct-12D3KooWAlice-12D3KooWBob\",\"content\":\"hi\"}}");
+                + "{\"conversationId\":\"conv-does-not-exist\",\"content\":\"hi\"}}");
+
+        assertThat(response).contains("\"code\":-32006");
+    }
+
+    @Test
+    void messagesSendRejectsDirectConversationTargetingSelf() {
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                "conv-self", com.p2pchat.storage.model.ConversationType.DIRECT, OWN_PEER_ID, 1L));
+
+        String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
+                + "{\"conversationId\":\"conv-self\",\"content\":\"hi\"}}");
 
         assertThat(response).contains("\"code\":-32602");
     }
 
     @Test
-    void messagesSendSucceedsAgainstAKnownPeerAndReturnsAMessageId() {
+    void messagesSendSucceedsAgainstAKnownPeerUsingOpaqueConversationIdAndReturnsMessageIdAndState() {
         String bobPeerId = "12D3KooWBob";
-        String conversationId = "direct-" + bobPeerId + "-" + OWN_PEER_ID;
+        String conversationId = "opaque-conv-bob";
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobPeerId, 1L));
 
         String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
                 + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"hello\"}}");
 
-        assertThat(response).contains("\"messageId\"");
+        assertThat(response).contains("\"messageId\"").contains("\"state\":\"FAILED\"");
         assertThat(response).doesNotContain("\"error\"");
-        // The fake network's sendEnvelope always succeeds -- ConnectionStrategy has no
-        // relayMultiaddr to fall back to here (no PeerRoute exists for bobPeerId), so DIRECT is
-        // only reachable if a directMultiaddr was passed -- which it wasn't (no route). This
-        // message is still expected to succeed at the RPC level regardless (see
-        // handleMessagesSend's own comment on why UNREACHABLE still returns a messageId), so this
-        // test intentionally does not assert on delivery outcome, only on the response shape.
+    }
+
+    @Test
+    void messagesRetryResendsFailedMessageAndRejectsDeliveredMessage() throws Exception {
+        PeerId bobId = PeerId.of("12D3KooWRetryBob111111111111111111111111111");
+        String conversationId = "conv-retry-" + bobId.value();
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobId.value(), 1L));
+
+        String initialResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
+                + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"retry via rpc\"}}");
+        assertThat(initialResp).contains("\"failureReason\":\"NO_SESSION_NO_BUNDLE\"");
+
+        var matcher = java.util.regex.Pattern.compile("\"messageId\":\"([^\"]+)\"").matcher(initialResp);
+        assertThat(matcher.find()).isTrue();
+        String messageId = matcher.group(1);
+        assertThat(storage.getMessage(messageId).state()).isEqualTo(DeliveryState.FAILED);
+
+        try (SqliteDatabase bobDb = SqliteDatabase.openOrCreate(tempDir.resolve("bob-retry"))) {
+            var bobStore = new SynchronizedSignalProtocolStore(
+                    new SqliteSignalProtocolStore(bobDb, IdentityKeyPair.generate(), 4001));
+            byte[] pool = new PreKeyManager(bobStore).ensurePoolReadyAndEncode();
+            routingTable.upsert(new PeerRoute(
+                    bobId, "/ip4/203.0.113.55/tcp/9311/p2p/" + bobId.value(), null, "Bob", pool, clockMillis.get()));
+
+            String retryResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"messages.retry\",\"params\":"
+                    + "{\"messageId\":\"" + messageId + "\"}}");
+            assertThat(retryResp).doesNotContain("\"error\"").contains("\"state\":\"SENT\"");
+            assertThat(storage.getMessage(messageId).state()).isEqualTo(DeliveryState.SENT);
+
+            storage.updateDeliveryState(messageId, DeliveryState.DELIVERED);
+            String deliveredRetryResp = send("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"messages.retry\",\"params\":"
+                    + "{\"messageId\":\"" + messageId + "\"}}");
+            assertThat(deliveredRetryResp).contains("\"error\"").contains("DELIVERED");
+        }
     }
 
     @Test
@@ -358,6 +422,31 @@ class JsonRpcRouterTest {
         assertThat(response).contains("\"displayName\":\"Alice\"");
         assertThat(response).contains("\"relayConnected\":false");
         assertThat(response).contains("\"connectedPeerCount\":0");
+        assertThat(response).contains("\"relayState\":\"NONE_CONFIGURED\"");
+        assertThat(response).contains("\"activeRelay\":null");
+        assertThat(response).contains("\"lastDiscoveryPublishAt\":null");
+    }
+
+    @Test
+    void networkStatusAndInviteCodeReflectDynamicRelayStatusAndPublishTimestamp() throws Exception {
+        identityService.identity = new Identity("app-hex-id", "Alice", new byte[]{9}, 500L);
+        String activeRelay = "/ip4/203.0.113.20/tcp/9100/p2p/12D3KooWRelayTwo";
+        router.setRelayStatusSupplier(() -> new com.p2pchat.daemon.relay.RelayManager.Status(
+                com.p2pchat.daemon.relay.RelayState.FAILED_OVER, activeRelay));
+        router.setLastDiscoveryPublishMillisSupplier(() -> 1_700_123_456_000L);
+        router.setInviteDiscoveryAddressSupplier(() -> activeRelay);
+
+        String statusResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"network.status\"}");
+        assertThat(statusResp).contains("\"relayState\":\"FAILED_OVER\"");
+        assertThat(statusResp).contains("\"activeRelay\":\"" + activeRelay + "\"");
+        assertThat(statusResp).contains("\"lastDiscoveryPublishAt\":1700123456000");
+
+        String inviteResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"identity.inviteCode\"}");
+        var parsedInvite = com.p2pchat.daemon.json.JsonCodec.parse(inviteResp);
+        String code = ((com.p2pchat.daemon.json.JsonObject) ((com.p2pchat.daemon.json.JsonObject) parsedInvite)
+                .get("result")).get("inviteCode").asString();
+        assertThat(com.p2pchat.daemon.contact.InviteCodeCodec.decode(code).discoveryAddress())
+                .isEqualTo(activeRelay);
     }
 
     @Test
@@ -499,13 +588,15 @@ class JsonRpcRouterTest {
                     List.of("/ip4/10.0.0.9/tcp/9000/p2p/" + bobId.value()),
                     freshPool, null, staleClock + 60_000, 2L, staleClock);
             byte[] freshWire = DiscoveryRecordCodec.encodeSigned(freshRecord, rawPub, rawSeed);
-            discoveryLookup = peer -> {
+            discoveryLookup = (addr, peer) -> {
                 lookupCalls.incrementAndGet();
                 return CompletableFuture.completedFuture(new DiscoveryLookupResult(true, freshWire));
             };
 
             clockMillis.set(staleClock);
             String conversationId = "direct-" + bobId.value() + "-" + OWN_PEER_ID;
+            storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                    conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobId.value(), 1L));
             String firstResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
                     + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"hi stale\"}}");
 
@@ -546,13 +637,15 @@ class JsonRpcRouterTest {
 
             clockMillis.set(fetchedAt + Duration.ofMinutes(15).toMillis());
             String conversationId = "direct-" + bobId.value() + "-" + OWN_PEER_ID;
+            storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                    conversationId, com.p2pchat.storage.model.ConversationType.DIRECT, bobId.value(), 1L));
 
             // Case A: rolled-back sequence (< 5) is rejected without establishing session or overwriting route.
             DiscoveryRecord rollback = new DiscoveryRecord(
                     List.of("/ip4/10.0.0.99/tcp/9000/p2p/" + bobId.value()),
                     cachedPool, null, clockMillis.get() + 60_000, 3L, fetchedAt);
             byte[] rollbackWire = DiscoveryRecordCodec.encodeSigned(rollback, rawPub, rawSeed);
-            discoveryLookup = peer -> CompletableFuture.completedFuture(new DiscoveryLookupResult(true, rollbackWire));
+            discoveryLookup = (addr, peer) -> CompletableFuture.completedFuture(new DiscoveryLookupResult(true, rollbackWire));
 
             String rollbackResp = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.send\",\"params\":"
                     + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"should fail\"}}");
@@ -561,12 +654,32 @@ class JsonRpcRouterTest {
             assertThat(routingTable.get(bobId).discoverySequence()).isEqualTo(5L);
 
             // Case B: transient lookup failure falls back cleanly to the cached pool and establishes session.
-            discoveryLookup = peer -> CompletableFuture.failedFuture(new java.io.IOException("relay offline"));
+            discoveryLookup = (addr, peer) -> CompletableFuture.failedFuture(new java.io.IOException("relay offline"));
             String fallbackResp = send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"messages.send\",\"params\":"
                     + "{\"conversationId\":\"" + conversationId + "\",\"content\":\"fallback ok\"}}");
             assertThat(fallbackResp).doesNotContain("\"error\"").contains("\"messageId\"");
             assertThat(sessionManager.hasSession(bobId)).isTrue();
         }
+    }
+
+    @Test
+    void verifyAndSafetyNumberRpcsPersistVerificationAndProduce60DigitSafetyNumber() {
+        PeerId bobId = new PeerId("12D3KooWBobSafetyCheck111111111111111111111111111");
+        storage.saveContact(new Contact(bobId, "Bob", false, 1000L));
+
+        String safetyResp = send("{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"contacts.safetyNumber\",\"params\":"
+                + "{\"peerId\":\"" + bobId.value() + "\"}}");
+        assertThat(safetyResp).doesNotContain("\"error\"")
+                .contains("\"safetyNumber\"")
+                .contains("\"verified\":false");
+        var safetyResult = com.p2pchat.daemon.json.JsonCodec.parse(safetyResp).asObject().get("result").asObject();
+        assertThat(safetyResult.get("groups").asArray().size()).isEqualTo(12);
+        assertThat(safetyResult.get("safetyNumber").asString()).hasSize(71); // 12 * 5 digits + 11 spaces
+
+        String verifyResp = send("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"contacts.verify\",\"params\":"
+                + "{\"peerId\":\"" + bobId.value() + "\",\"verified\":true}}");
+        assertThat(verifyResp).doesNotContain("\"error\"").contains("\"verified\":true");
+        assertThat(storage.getContact(bobId).verified()).isTrue();
     }
 
     // ==================================================================== test doubles

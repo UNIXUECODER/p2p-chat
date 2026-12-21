@@ -5,34 +5,17 @@ import com.p2pchat.messaging.wire.ChatMessageCodec;
 import com.p2pchat.messaging.wire.HandshakeMessageCodec;
 
 /**
- * M6a: routes one decrypted application-layer payload — the plaintext {@code
- * SecureSessionService.decrypt(...)} hands back — to whichever of {@code ChatMessageCodec} or
- * {@code FileTransferMessageCodec} can actually decode it.
- *
- * <p><b>Why this doesn't need a new outer envelope.</b> {@code ChatMessageCodec} reserves marker
- * bytes {@code 2, 3, 4} (CHAT_MESSAGE, DELIVERY_RECEIPT, READ_RECEIPT); {@code
- * FileTransferMessageCodec} reserves {@code 6, 7, 8} (FILE_OFFER, FILE_CHUNK_REQUEST,
- * FILE_CHUNK). Both draw from the same numbering docs/architecture-spec.md §6's {@code
- * EnvelopeType} enum already assigned, and the two ranges are already disjoint — neither codec
- * had to change for this router to exist. Routing is a single-byte peek, not a new wire format.
- *
- * <p><b>Markers 0, 1, 5, 9 are reserved, not unknown</b> — see the switch below and
- * docs/adr/0001 for why 5 (GROUP_OP) and 9 (PRESENCE_PING) are still unimplemented (resolving to
- * {@link DispatchedMessage.Unknown}, not an error) and why "unimplemented" is not the same thing
- * as malformed. In particular,
- * marker 0/1 (HANDSHAKE_INIT/HANDSHAKE_RESPONSE) are unlikely to ever need a codec at this layer
- * at all: PQXDH session establishment already happens transparently inside {@code
- * SecureSessionService.decrypt(...)}, via libsignal's own PreKeySignalMessage/SignalMessage
- * distinction (the {@code EncryptedFrame} 0x01/0x02 marker, one layer below this one) — by the
- * time a marker byte reaches this router, a session already exists. Seeing 0 or 1 here would
- * mean either a corrupt/malicious payload, or a future milestone adding a genuine
- * application-layer handshake concept this project doesn't have yet.
- *
- * <p>Lives in {@code node-daemon}, not a shared {@code core-*} module: there is exactly one
- * consumer of this concept right now (the M6 daemon). Promoting it to a shared module before a
- * second real consumer exists (e.g. a future Android client reusing core-* modules directly)
- * would be guessing at a shape it hasn't earned yet — the same reasoning {@code core-model} and
- * {@code DialableAddressResolver} were already promoted/kept local under.
+ * Routes decrypted Signal application-layer payloads by their leading marker byte:
+ * <ul>
+ *   <li>{@code 0..1}: {@link HandshakeMessageCodec} ({@code HANDSHAKE_INIT}, {@code HANDSHAKE_RESPONSE}
+ *       carrying B-2 capability negotiation and F-5 Ed25519 identity-binding signatures)
+ *   <li>{@code 2..4}: {@link ChatMessageCodec} ({@code CHAT_MESSAGE}, {@code DELIVERY_RECEIPT},
+ *       {@code READ_RECEIPT})
+ *   <li>{@code 6..8}: {@link FileTransferMessageCodec} ({@code FILE_OFFER}, {@code FILE_CHUNK_REQUEST},
+ *       {@code FILE_CHUNK})
+ *   <li>Unrecognized or reserved markers ({@code 5}, {@code 9}, etc.): resolved to
+ *       {@link DispatchedMessage.Unknown} per ADR-0001 forward-compatibility rules.
+ * </ul>
  */
 public final class ApplicationMessageRouter {
 

@@ -1,82 +1,95 @@
 package com.p2pchat.crypto;
 
+import com.p2pchat.model.security.KeyVaultCipher;
+import com.p2pchat.model.security.SecureFileIO;
+import com.p2pchat.model.security.VaultKeyManager;
+import com.p2pchat.model.security.VaultLockedException;
 import org.signal.libsignal.protocol.IdentityKeyPair;
 import org.signal.libsignal.protocol.util.KeyHelper;
 
-import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
-import java.util.EnumSet;
-import java.util.Set;
+import java.util.Arrays;
 
 /**
- * Persists the Signal identity (IdentityKeyPair + registration ID) to disk,
- * parallel to how core-identity persists the network identity — but entirely
- * within libsignal's own types (IdentityKeyPair.serialize() / the
- * IdentityKeyPair(byte[]) constructor, both confirmed against the real
- * v0.94.0 source). Unlike M1.5's network-identity binding, there's no
- * cross-library byte-format conversion involved here at all.
+ * Persists the Signal identity ({@link IdentityKeyPair} + registration ID) to disk using
+ * {@link SecureFileIO} owner-only permissions (POSIX {@code 0600} + Windows NTFS owner-only DACL)
+ * and {@link KeyVaultCipher} AES-256-GCM at-rest encryption under the data directory's vault
+ * master key. Legacy unencrypted {@code signal-identity.key} files are read transparently and
+ * automatically migrated to encrypted format on load.
  */
 public final class SignalIdentityVault {
+
+    private static final String SIGNAL_KEY_PURPOSE = "signal-identity.key";
 
     private SignalIdentityVault() {
     }
 
     public static SignalIdentity loadOrCreate(Path dataDir) {
+        return loadOrCreate(dataDir, VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir));
+    }
+
+    public static SignalIdentity loadOrCreate(Path dataDir, byte[] vaultMasterKey) {
         try {
             Path keyFile = dataDir.resolve("signal-identity.key");
             Path regFile = dataDir.resolve("signal-identity.reg");
 
-            if (Files.exists(keyFile) && Files.exists(regFile)) {
-                IdentityKeyPair keyPair = new IdentityKeyPair(Files.readAllBytes(keyFile));
-                int registrationId = ByteBuffer.wrap(Files.readAllBytes(regFile)).getInt();
+            boolean hasKey = Files.exists(keyFile);
+            boolean hasReg = Files.exists(regFile);
+            if (hasKey && hasReg) {
+                byte[] onDisk = Files.readAllBytes(keyFile);
+                byte[] serializedKeyPair = KeyVaultCipher.isEncryptedEnvelope(onDisk)
+                        ? KeyVaultCipher.decryptWithMasterKey(onDisk, vaultMasterKey, SIGNAL_KEY_PURPOSE)
+                        : onDisk;
+                IdentityKeyPair keyPair;
+                try {
+                    keyPair = new IdentityKeyPair(serializedKeyPair);
+                    if (!KeyVaultCipher.isEncryptedEnvelope(onDisk)) {
+                        byte[] encrypted = KeyVaultCipher.encryptWithMasterKey(
+                                serializedKeyPair, vaultMasterKey, SIGNAL_KEY_PURPOSE);
+                        SecureFileIO.writeOwnerOnly(keyFile, encrypted);
+                    }
+                } finally {
+                    Arrays.fill(serializedKeyPair, (byte) 0);
+                }
+
+                byte[] regBytes = Files.readAllBytes(regFile);
+                if (regBytes.length != 4) {
+                    throw new IllegalStateException(
+                            "Corrupted signal-identity.reg (expected 4 bytes, got " + regBytes.length + ")");
+                }
+                int registrationId = ByteBuffer.wrap(regBytes).getInt();
                 return new SignalIdentity(keyPair, registrationId);
+            }
+            if (hasKey) {
+                throw new IllegalStateException(
+                        "Partial Signal identity state in " + dataDir
+                                + ": signal-identity.key exists without signal-identity.reg; refusing to overwrite key");
             }
 
             Files.createDirectories(dataDir);
             IdentityKeyPair keyPair = IdentityKeyPair.generate();
             int registrationId = KeyHelper.generateRegistrationId(false);
 
-            writeOwnerOnly(keyFile, keyPair.serialize());
-            writeOwnerOnly(regFile, ByteBuffer.allocate(4).putInt(registrationId).array());
+            byte[] serialized = keyPair.serialize();
+            byte[] encryptedKey;
+            try {
+                encryptedKey = KeyVaultCipher.encryptWithMasterKey(serialized, vaultMasterKey, SIGNAL_KEY_PURPOSE);
+            } finally {
+                Arrays.fill(serialized, (byte) 0);
+            }
+
+            // Write .reg first and .key last via atomic sibling rename so an interrupted first run
+            // never leaves an orphaned .key that could fail or be clobbered on restart.
+            SecureFileIO.writeOwnerOnly(regFile, ByteBuffer.allocate(4).putInt(registrationId).array());
+            SecureFileIO.writeOwnerOnly(keyFile, encryptedKey);
 
             return new SignalIdentity(keyPair, registrationId);
+        } catch (VaultLockedException e) {
+            throw e;
         } catch (Exception e) {
             throw new RuntimeException("Failed to load or create Signal identity in " + dataDir, e);
-        }
-    }
-
-    /**
-     * Writes {@code bytes} to {@code path} with owner-only permissions ({@code rw-------} / 0600)
-     * applied at file-creation time rather than via a {@code chmod} afterward, which leaves a
-     * race window where the file briefly exists at default/umask permissions. See
-     * pre-m6h-hardening-plan.md finding C-2 and core-identity's {@code JavaIdentityService},
-     * which has the identical helper — duplicated rather than pulled into a shared module, since
-     * core-crypto and core-identity don't otherwise depend on each other or on anything that
-     * could host a five-line file-permission utility without becoming a new, unwarranted
-     * coupling point (see core-model's own build.gradle.kts comment on exactly this trade-off).
-     *
-     * <p>Falls back to a plain write and documents the gap on filesystems without POSIX
-     * permission support (Windows, most notably) — an ACL-based real fix is out of scope here,
-     * same interim-measure framing as the identity module's copy of this helper.
-     */
-    private static void writeOwnerOnly(Path path, byte[] bytes) throws IOException {
-        if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            Files.write(path, bytes); // documented gap on non-POSIX filesystems — see Javadoc above
-            return;
-        }
-        Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
-        FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(ownerOnly);
-        try (SeekableByteChannel channel = Files.newByteChannel(path,
-                EnumSet.of(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE),
-                attr)) {
-            channel.write(ByteBuffer.wrap(bytes));
         }
     }
 }

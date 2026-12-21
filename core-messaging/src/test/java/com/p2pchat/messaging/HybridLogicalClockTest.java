@@ -419,4 +419,21 @@ class HybridLogicalClockTest {
         assertThat(after.physical()).isEqualTo(before.physical());
         assertThat(after.counter()).isEqualTo(before.counter() + 1);
     }
+
+    @Test
+    void checkDriftRejectsExcessiveRemoteCounterAndUpdateNeverOverflowsIntCounter() {
+        MutableTestClock clock = new MutableTestClock(1_000_000L);
+        HybridLogicalClock hlc = new HybridLogicalClock("node-a", clock);
+
+        HlcTimestamp poisoned = new HlcTimestamp(1_060_000L, Integer.MAX_VALUE - 1, "attacker");
+        assertThatThrownBy(() -> hlc.checkDrift(poisoned))
+                .isInstanceOf(IllegalArgumentException.class)
+                .hasMessageContaining("counter exceeds maximum");
+
+        // Direct update at Integer.MAX_VALUE rolls physical +1ms and resets counter=0 rather than overflowing negative.
+        HlcTimestamp rolled = hlc.update(new HlcTimestamp(1_060_000L, Integer.MAX_VALUE, "node-b"));
+        assertThat(rolled.physical()).isEqualTo(1_060_001L);
+        assertThat(rolled.counter()).isZero();
+        assertThat(hlc.now().counter()).isEqualTo(1);
+    }
 }

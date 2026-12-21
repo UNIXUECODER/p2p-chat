@@ -1,5 +1,8 @@
 package com.p2pchat.relay;
 
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
+
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
@@ -41,6 +44,8 @@ import java.util.concurrent.TimeUnit;
  */
 public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(SqliteRelaySpool.class);
+
     /** pre-m6h-hardening-plan.md's own suggested figure; see {@link RelaySpool} for why. */
     public static final Duration DEFAULT_TTL = Duration.ofDays(7);
 
@@ -51,6 +56,34 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
     /** Track A-3 Decision 1's hard backstop — see {@link RelaySpool#enqueue}'s own Javadoc. */
     public static final int DEFAULT_MAX_FRAME_SIZE_BYTES = 64 * 1024;
     public static final int DEFAULT_MAX_REDELIVERIES = RelaySpool.DEFAULT_MAX_REDELIVERIES;
+    public static final int DEFAULT_MAX_MESSAGES_PER_SENDER = 200;
+    public static final long DEFAULT_MAX_BYTES_PER_SENDER = 20L * 1024 * 1024;
+    public static final int DEFAULT_MAX_GLOBAL_MESSAGES = 10_000;
+    public static final long DEFAULT_MAX_GLOBAL_BYTES = 512L * 1024 * 1024;
+
+    /** Full configuration bundle for {@link SqliteRelaySpool} resource bounds (A-3 / F-7a / F-8c). */
+    public record SpoolLimits(
+            Duration ttl,
+            int maxMessagesPerPeer,
+            long maxBytesPerPeer,
+            int maxFrameSizeBytes,
+            int maxRedeliveries,
+            int maxMessagesPerSender,
+            long maxBytesPerSender,
+            int maxGlobalMessages,
+            long maxGlobalBytes) {
+
+        public static final SpoolLimits DEFAULT = new SpoolLimits(
+                DEFAULT_TTL,
+                DEFAULT_MAX_MESSAGES_PER_PEER,
+                DEFAULT_MAX_BYTES_PER_PEER,
+                DEFAULT_MAX_FRAME_SIZE_BYTES,
+                DEFAULT_MAX_REDELIVERIES,
+                DEFAULT_MAX_MESSAGES_PER_SENDER,
+                DEFAULT_MAX_BYTES_PER_SENDER,
+                DEFAULT_MAX_GLOBAL_MESSAGES,
+                DEFAULT_MAX_GLOBAL_BYTES);
+    }
 
     private final Connection connection;
     private final ScheduledExecutorService spoolExecutor;
@@ -59,20 +92,15 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
     private final long maxBytesPerPeer;
     private final int maxFrameSizeBytes;
     private final int maxRedeliveries;
+    private final int maxMessagesPerSender;
+    private final long maxBytesPerSender;
+    private final int maxGlobalMessages;
+    private final long maxGlobalBytes;
 
     public SqliteRelaySpool(Connection connection) {
-        this(connection, DEFAULT_TTL, DEFAULT_MAX_MESSAGES_PER_PEER, DEFAULT_MAX_BYTES_PER_PEER,
-                DEFAULT_MAX_FRAME_SIZE_BYTES, DEFAULT_MAX_REDELIVERIES);
+        this(connection, SpoolLimits.DEFAULT);
     }
 
-    /**
-     * @param ttl               how long a message may sit spooled before {@link #purgeExpired}
-     *                          considers it eligible for removal
-     * @param maxMessagesPerPeer per-target-peer cap on queued message count
-     * @param maxBytesPerPeer    per-target-peer cap on total queued payload bytes
-     * @param maxFrameSizeBytes  hard ceiling on any single message's payload size, checked before
-     *                           the quota and before this even reaches the database
-     */
     public SqliteRelaySpool(Connection connection, Duration ttl, int maxMessagesPerPeer,
                              long maxBytesPerPeer, int maxFrameSizeBytes) {
         this(connection, ttl, maxMessagesPerPeer, maxBytesPerPeer, maxFrameSizeBytes, DEFAULT_MAX_REDELIVERIES);
@@ -80,12 +108,24 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
 
     public SqliteRelaySpool(Connection connection, Duration ttl, int maxMessagesPerPeer,
                              long maxBytesPerPeer, int maxFrameSizeBytes, int maxRedeliveries) {
-        this.connection = connection;
-        this.ttl = ttl;
-        this.maxMessagesPerPeer = maxMessagesPerPeer;
-        this.maxBytesPerPeer = maxBytesPerPeer;
-        this.maxFrameSizeBytes = maxFrameSizeBytes;
-        this.maxRedeliveries = Math.max(1, maxRedeliveries);
+        this(connection, new SpoolLimits(
+                ttl, maxMessagesPerPeer, maxBytesPerPeer, maxFrameSizeBytes, maxRedeliveries,
+                DEFAULT_MAX_MESSAGES_PER_SENDER, DEFAULT_MAX_BYTES_PER_SENDER,
+                DEFAULT_MAX_GLOBAL_MESSAGES, DEFAULT_MAX_GLOBAL_BYTES));
+    }
+
+    public SqliteRelaySpool(Connection connection, SpoolLimits limits) {
+        Objects.requireNonNull(limits, "limits must not be null");
+        this.connection = Objects.requireNonNull(connection, "connection must not be null");
+        this.ttl = Objects.requireNonNull(limits.ttl(), "ttl must not be null");
+        this.maxMessagesPerPeer = limits.maxMessagesPerPeer();
+        this.maxBytesPerPeer = limits.maxBytesPerPeer();
+        this.maxFrameSizeBytes = limits.maxFrameSizeBytes();
+        this.maxRedeliveries = Math.max(1, limits.maxRedeliveries());
+        this.maxMessagesPerSender = limits.maxMessagesPerSender();
+        this.maxBytesPerSender = limits.maxBytesPerSender();
+        this.maxGlobalMessages = limits.maxGlobalMessages();
+        this.maxGlobalBytes = limits.maxGlobalBytes();
         this.spoolExecutor = Executors.newSingleThreadScheduledExecutor(runnable -> {
             Thread thread = new Thread(runnable, "relay-spool");
             thread.setDaemon(true);
@@ -109,10 +149,16 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
         byte[] payloadCopy = payload.clone();
         return CompletableFuture.supplyAsync(() -> {
             try {
-                long[] usage = currentUsageFor(targetPeerId);
-                long currentCount = usage[0];
-                long currentBytes = usage[1];
-                if (currentCount >= maxMessagesPerPeer || currentBytes + payloadCopy.length > maxBytesPerPeer) {
+                if (exceedsQuota(queryUsage("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM spooled_messages", null),
+                        maxGlobalMessages, maxGlobalBytes, payloadCopy.length)) {
+                    return new EnqueueOutcome(EnqueueResult.REJECTED_QUOTA_EXCEEDED, 0L);
+                }
+                if (exceedsQuota(queryUsage("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM spooled_messages WHERE sender_peer_id = ?", senderPeerId),
+                        maxMessagesPerSender, maxBytesPerSender, payloadCopy.length)) {
+                    return new EnqueueOutcome(EnqueueResult.REJECTED_QUOTA_EXCEEDED, 0L);
+                }
+                if (exceedsQuota(queryUsage("SELECT COUNT(*), COALESCE(SUM(LENGTH(payload)), 0) FROM spooled_messages WHERE target_peer_id = ?", targetPeerId),
+                        maxMessagesPerPeer, maxBytesPerPeer, payloadCopy.length)) {
                     return new EnqueueOutcome(EnqueueResult.REJECTED_QUOTA_EXCEEDED, 0L);
                 }
                 long insertedId;
@@ -137,17 +183,18 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
         }, spoolExecutor);
     }
 
-    /**
-     * @return {@code {messageCount, totalPayloadBytes}} currently queued for {@code targetPeerId}
-     */
-    private long[] currentUsageFor(String targetPeerId) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT COUNT(*) AS msg_count, COALESCE(SUM(LENGTH(payload)), 0) AS total_bytes " +
-                        "FROM spooled_messages WHERE target_peer_id = ?")) {
-            statement.setString(1, targetPeerId);
+    private static boolean exceedsQuota(long[] usage, int maxMessages, long maxBytes, int incomingLength) {
+        return usage[0] >= maxMessages || usage[1] + incomingLength > maxBytes;
+    }
+
+    private long[] queryUsage(String sql, String peerFilter) throws SQLException {
+        try (PreparedStatement statement = connection.prepareStatement(sql)) {
+            if (peerFilter != null) {
+                statement.setString(1, peerFilter);
+            }
             try (ResultSet resultSet = statement.executeQuery()) {
                 resultSet.next();
-                return new long[]{resultSet.getLong("msg_count"), resultSet.getLong("total_bytes")};
+                return new long[]{resultSet.getLong(1), resultSet.getLong(2)};
             }
         }
     }
@@ -293,10 +340,10 @@ public final class SqliteRelaySpool implements RelaySpool, AutoCloseable {
             try {
                 int purged = purgeExpiredSync(Instant.now());
                 if (purged > 0) {
-                    System.out.println("[relay-spool] periodic purge removed " + purged + " expired message(s)");
+                    log.info("periodic purge removed {} expired message(s)", purged);
                 }
             } catch (Exception e) {
-                System.err.println("[relay-spool] periodic purge failed, will retry next interval: " + e);
+                log.warn("periodic purge failed, will retry next interval", e);
             }
         }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
     }

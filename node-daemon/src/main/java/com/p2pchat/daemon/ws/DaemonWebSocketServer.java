@@ -10,14 +10,20 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioServerSocketChannel;
 import io.netty.handler.codec.http.HttpObjectAggregator;
 import io.netty.handler.codec.http.HttpServerCodec;
+import io.netty.handler.codec.http.websocketx.WebSocketFrameAggregator;
 import io.netty.handler.codec.http.websocketx.WebSocketServerProtocolHandler;
+import io.netty.util.concurrent.DefaultEventExecutorGroup;
+import io.netty.util.concurrent.EventExecutorGroup;
 
 import java.io.IOException;
+import java.net.InetSocketAddress;
 import java.nio.file.Path;
 import java.util.Collection;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Supplier;
 
 /**
  * M6d: `ws://127.0.0.1:&lt;port&gt;/v1` — the transport `architecture-spec.md §7` describes the
@@ -69,16 +75,20 @@ import java.util.concurrent.ConcurrentHashMap;
 public final class DaemonWebSocketServer implements AutoCloseable {
 
     private static final int MAX_HTTP_CONTENT_LENGTH = 65536;
-    private static final int MAX_FRAME_SIZE = 65536;
+    private static final int MAX_FRAME_SIZE = 262_144;
+    private static final int RPC_EXECUTOR_THREADS = 4;
+    private static final AtomicInteger RPC_THREAD_SEQ = new AtomicInteger(1);
 
     private final String path;
     private final WebSocketTextHandler textHandler;
     private final Set<String> allowedOrigins;
     private final String requiredToken;
+    private final Supplier<String> healthJsonSupplier;
     private final Map<String, WebSocketSession> sessions = new ConcurrentHashMap<>();
 
     private EventLoopGroup bossGroup;
     private EventLoopGroup workerGroup;
+    private EventExecutorGroup rpcExecutorGroup;
     private Channel serverChannel;
 
     /**
@@ -93,10 +103,16 @@ public final class DaemonWebSocketServer implements AutoCloseable {
 
     public DaemonWebSocketServer(String path, WebSocketTextHandler textHandler, Set<String> allowedOrigins,
                                   String requiredToken) {
+        this(path, textHandler, allowedOrigins, requiredToken, () -> "{\"status\":\"ok\"}");
+    }
+
+    public DaemonWebSocketServer(String path, WebSocketTextHandler textHandler, Set<String> allowedOrigins,
+                                  String requiredToken, Supplier<String> healthJsonSupplier) {
         this.path = path;
         this.textHandler = textHandler;
         this.allowedOrigins = allowedOrigins;
         this.requiredToken = requiredToken;
+        this.healthJsonSupplier = healthJsonSupplier != null ? healthJsonSupplier : () -> "{\"status\":\"ok\"}";
     }
 
     /**
@@ -107,8 +123,15 @@ public final class DaemonWebSocketServer implements AutoCloseable {
     public void start(int port) throws InterruptedException {
         bossGroup = new NioEventLoopGroup(1);
         workerGroup = new NioEventLoopGroup();
+        // F-12 / DR-6: offload JSON-RPC dispatch off Netty's I/O event loop while keeping strict
+        // per-connection dispatch ordering via Netty's EventExecutor-per-channel affinity.
+        rpcExecutorGroup = new DefaultEventExecutorGroup(RPC_EXECUTOR_THREADS, r -> {
+            Thread thread = new Thread(r, "rpc-handler-" + RPC_THREAD_SEQ.getAndIncrement());
+            thread.setDaemon(true);
+            return thread;
+        });
         DaemonWebSocketFrameHandler frameHandler = new DaemonWebSocketFrameHandler(textHandler, sessions);
-        HandshakeAuthHandler authHandler = new HandshakeAuthHandler(allowedOrigins, requiredToken);
+        HandshakeAuthHandler authHandler = new HandshakeAuthHandler(allowedOrigins, requiredToken, healthJsonSupplier);
 
         ServerBootstrap bootstrap = new ServerBootstrap();
         bootstrap.group(bossGroup, workerGroup)
@@ -125,7 +148,8 @@ public final class DaemonWebSocketServer implements AutoCloseable {
                         // the configured "/v1" path. See HandshakeAuthHandler's own Javadoc for
                         // why this isn't optional once a token lives in the query string.
                         pipeline.addLast(new WebSocketServerProtocolHandler(path, null, false, MAX_FRAME_SIZE, false, true));
-                        pipeline.addLast(frameHandler);
+                        pipeline.addLast(new WebSocketFrameAggregator(MAX_FRAME_SIZE));
+                        pipeline.addLast(rpcExecutorGroup, frameHandler);
                     }
                 });
 
@@ -134,6 +158,14 @@ public final class DaemonWebSocketServer implements AutoCloseable {
         // in principle anything routing to it) could reach the JSON-RPC API. See this class's
         // own Javadoc reference to the hardening audit.
         serverChannel = bootstrap.bind("127.0.0.1", port).sync().channel();
+    }
+
+    /** Returns the bound local TCP port (useful when binding to ephemeral port {@code 0}). */
+    public int boundPort() {
+        if (serverChannel == null) {
+            throw new IllegalStateException("server is not started");
+        }
+        return ((InetSocketAddress) serverChannel.localAddress()).getPort();
     }
 
     /** Pushes {@code text} to every currently connected client — what M6g's {@code event.*} push events will use. */
@@ -151,6 +183,9 @@ public final class DaemonWebSocketServer implements AutoCloseable {
     public void close() {
         if (serverChannel != null) {
             serverChannel.close().awaitUninterruptibly();
+        }
+        if (rpcExecutorGroup != null) {
+            rpcExecutorGroup.shutdownGracefully();
         }
         if (workerGroup != null) {
             workerGroup.shutdownGracefully();

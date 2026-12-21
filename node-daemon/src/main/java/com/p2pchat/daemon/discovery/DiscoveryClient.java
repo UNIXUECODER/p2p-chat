@@ -10,6 +10,8 @@ import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicBoolean;
@@ -47,21 +49,32 @@ public final class DiscoveryClient implements AutoCloseable {
     private final Duration responseTimeout;
 
     /** Serializes every operation, and is the only thread that touches {@link #cached}. */
-    private final ExecutorService serial = Executors.newSingleThreadExecutor(
+    private final ScheduledExecutorService serial = Executors.newSingleThreadScheduledExecutor(
             r -> daemonThread(r, "discovery-client"));
     /** Runs dials so a hung dial can be abandoned after {@link #dialTimeout}. */
     private final ExecutorService dialer = Executors.newCachedThreadPool(
             r -> daemonThread(r, "discovery-dial"));
 
+    public static final Duration DEFAULT_IDLE_TIMEOUT = Duration.ofSeconds(60);
+
+    private final Duration idleTimeout;
     private DiscoveryController cached; // serial thread only
+    private ScheduledFuture<?> idleEviction; // serial thread only
     private final AtomicBoolean closed = new AtomicBoolean();
 
     public DiscoveryClient(String discoveryAddress, Connector connector, Duration dialTimeout,
                            Duration responseTimeout) {
+        this(discoveryAddress, connector, dialTimeout, responseTimeout, DEFAULT_IDLE_TIMEOUT);
+    }
+
+    /** Full constructor including {@code idleTimeout} after which a cached lookup controller is closed. */
+    public DiscoveryClient(String discoveryAddress, Connector connector, Duration dialTimeout,
+                           Duration responseTimeout, Duration idleTimeout) {
         this.discoveryAddress = discoveryAddress;
         this.connector = connector;
         this.dialTimeout = dialTimeout;
         this.responseTimeout = responseTimeout;
+        this.idleTimeout = idleTimeout;
     }
 
     public String discoveryAddress() {
@@ -103,6 +116,10 @@ public final class DiscoveryClient implements AutoCloseable {
             } catch (Exception e) {
                 closeCached();
                 throw wrap(e);
+            } finally {
+                if (cached != null) {
+                    scheduleIdleClose();
+                }
             }
         }, serial);
     }
@@ -150,7 +167,24 @@ public final class DiscoveryClient implements AutoCloseable {
         return thread;
     }
 
+    private void scheduleIdleClose() {
+        cancelIdleClose();
+        if (closed.get() || idleTimeout == null || idleTimeout.isZero() || idleTimeout.isNegative()) {
+            return;
+        }
+        idleEviction = serial.schedule(this::closeCached, idleTimeout.toMillis(), TimeUnit.MILLISECONDS);
+    }
+
+    private void cancelIdleClose() {
+        ScheduledFuture<?> task = idleEviction;
+        idleEviction = null;
+        if (task != null) {
+            task.cancel(false);
+        }
+    }
+
     private void closeCached() {
+        cancelIdleClose();
         DiscoveryController controller = cached;
         cached = null;
         if (controller != null) {

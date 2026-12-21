@@ -68,8 +68,8 @@ public final class HandshakeMessageCodec {
     }
 
     public static HandshakeWireMessage decode(byte[] wire) {
-        if (wire.length < 2) {
-            throw new IllegalArgumentException("Handshake message too short: " + wire.length + " bytes");
+        if (wire == null || wire.length < 2) {
+            throw new IllegalArgumentException("Handshake message too short: " + (wire == null ? "null" : wire.length + " bytes"));
         }
         ByteBuffer buf = ByteBuffer.wrap(wire);
         byte marker = buf.get();
@@ -80,14 +80,18 @@ public final class HandshakeMessageCodec {
         if (version != PROTOCOL_VERSION) {
             throw new UnsupportedProtocolVersionException(version, PROTOCOL_VERSION);
         }
-        String senderAddress = getString(buf, MAX_SENDER_ADDRESS_LENGTH);
-        Set<String> capabilities = decodeCapabilities(buf);
-        byte[] bindingSig = decodeBindingSignature(buf);
-        WireExtensions.getBlock(buf, Set.of());
-        WireExtensions.ensureExhausted(buf);
-        return marker == HANDSHAKE_INIT_MARKER
-                ? new HandshakeInitPayload(senderAddress, capabilities, bindingSig)
-                : new HandshakeResponsePayload(senderAddress, capabilities, bindingSig);
+        try {
+            String senderAddress = getString(buf, MAX_SENDER_ADDRESS_LENGTH);
+            Set<String> capabilities = decodeCapabilities(buf);
+            byte[] bindingSig = decodeBindingSignature(buf);
+            WireExtensions.getBlock(buf, Set.of());
+            WireExtensions.ensureExhausted(buf);
+            return marker == HANDSHAKE_INIT_MARKER
+                    ? new HandshakeInitPayload(senderAddress, capabilities, bindingSig)
+                    : new HandshakeResponsePayload(senderAddress, capabilities, bindingSig);
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IllegalArgumentException("Truncated handshake wire message", e);
+        }
     }
 
     private static byte[] encodeWithMarker(byte marker, String senderAddress, Set<String> capabilities,

@@ -36,15 +36,37 @@ public record JsonNumber(String raw) implements JsonValue {
         if (Double.isNaN(value) || Double.isInfinite(value)) {
             throw new IllegalArgumentException("JSON has no representation for NaN/Infinity: " + value);
         }
-        return new JsonNumber(new BigDecimal(value).stripTrailingZeros().toPlainString());
+        return new JsonNumber(BigDecimal.valueOf(value).stripTrailingZeros().toPlainString());
     }
 
     public int asInt() {
-        return Integer.parseInt(raw);
+        try {
+            return Integer.parseInt(raw);
+        } catch (NumberFormatException e) {
+            if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) {
+                try {
+                    return asBigDecimal().intValueExact();
+                } catch (ArithmeticException ex) {
+                    throw new NumberFormatException("Not an exact 32-bit int: " + raw);
+                }
+            }
+            throw e;
+        }
     }
 
     public long asLong() {
-        return Long.parseLong(raw);
+        try {
+            return Long.parseLong(raw);
+        } catch (NumberFormatException e) {
+            if (raw.indexOf('.') >= 0 || raw.indexOf('e') >= 0 || raw.indexOf('E') >= 0) {
+                try {
+                    return asBigDecimal().longValueExact();
+                } catch (ArithmeticException ex) {
+                    throw new NumberFormatException("Not an exact 64-bit long: " + raw);
+                }
+            }
+            throw e;
+        }
     }
 
     public double asDouble() {

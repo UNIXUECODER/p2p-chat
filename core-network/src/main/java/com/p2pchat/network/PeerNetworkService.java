@@ -56,6 +56,15 @@ public interface PeerNetworkService {
     RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent) throws Exception;
 
     /**
+     * A-4b: bounded-timeout overload of {@link #connectToRelay(String, RelayEventHandler)} for
+     * candidate relay selection (default 5 s per candidate).
+     */
+    default RelayController connectToRelay(String relayMultiaddr, RelayEventHandler onEvent, long timeoutMillis)
+            throws Exception {
+        return connectToRelay(relayMultiaddr, onEvent);
+    }
+
+    /**
      * M3b: same as the 2-arg sendEnvelope, but bounds the dial attempt to the
      * given timeout instead of waiting indefinitely. The timeout is what
      * actually makes "try direct, fall back to relay" (ConnectionStrategy)

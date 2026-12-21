@@ -29,11 +29,14 @@ import com.p2pchat.messaging.wire.HandshakeWireMessage;
 import com.p2pchat.messaging.wire.ReadReceiptPayload;
 import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.DeviceId;
+import com.p2pchat.model.MultiaddrPeerIds;
 import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectionStrategy;
 import com.p2pchat.network.ConnectivityStatus;
 import com.p2pchat.network.DialableAddressResolver;
+import com.p2pchat.network.ForeignRelayPool;
 import com.p2pchat.network.PeerNetworkService;
+import com.p2pchat.network.PeerPathTracker;
 import com.p2pchat.network.RelayController;
 import com.p2pchat.network.RelayEventHandler;
 import com.p2pchat.network.RelayFrame;
@@ -44,11 +47,16 @@ import com.p2pchat.storage.model.Conversation;
 import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.OutboxEntry;
+import com.p2pchat.storage.model.PeerRoute;
 
 import org.signal.libsignal.protocol.IdentityKey;
 import org.signal.libsignal.protocol.SignalProtocolAddress;
+import org.signal.libsignal.protocol.UntrustedIdentityException;
 import org.signal.libsignal.protocol.state.PreKeyBundle;
 import org.signal.libsignal.protocol.state.SignalProtocolStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
@@ -59,6 +67,7 @@ import java.time.Duration;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
@@ -66,121 +75,27 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.function.Consumer;
+import java.util.function.Function;
+import java.util.function.Supplier;
 
 /**
- * M6e-2: the actual heart of M6 — the long-running, multi-session core that M6a (dispatch), M6b
- * (outbound send path), and M6e-1 (persistent session store) were all built to be wired into.
- * Everything through M5e is one-shot, single-peer, hardcoded-remote demo Mains; this replaces
- * that shape with a real multi-peer daemon core, callable concurrently from any number of remote
- * peers on one listener.
+ * Multi-peer encrypted session coordinator for {@code node-daemon}.
  *
- * <p><b>Scope, stated explicitly — what this does and does not cover:</b>
- * <ul>
- *   <li><b>In scope:</b> the full inbound pipeline (decrypt → {@link ApplicationMessageRouter}
- *   dispatch → persist, with real dedup and storage-transaction boundaries) for chat traffic,
- *   and outbound chat sends wrapping {@link OutboundMessageService}. Both are fully buildable
- *   now — PQXDH session establishment happens transparently on the receiving side of a PreKey
- *   message (real Signal Protocol behavior: the responder derives the session from their own
- *   already-held prekey material plus what's embedded in the incoming message, no bundle needed
- *   on that side — confirmed by re-reading {@code LibsignalSecureSessionService}'s real,
- *   unmodified contract before assuming it, not taken on faith), so nothing here depends on
- *   discovery (M6f) or an RPC surface (M6g) existing yet.</li>
- *   <li><b>A-2 (pre-m6h-hardening-plan.md, Track A) is done as of this update.</b> The persistent
- *   {@link RelaySession} A-1 built now has a real {@code downstreamHandler} — see {@link
- *   #handleRelayDeliveredFrame} — wired to the exact same decrypt/dispatch pipeline {@link
- *   #handleInboundEnvelope} already gives a directly-received envelope. One correctness detail
- *   worth recording precisely, since it is exactly the kind of thing that's easy to get wrong
- *   wiring two already-proven components together: {@code RelayProtocol.Handler.onMessage}
- *   always passes the RELAY's own {@code stream.remotePeerId()} as {@code onFrame}'s sender
- *   parameter (confirmed by reading it directly, not assumed) — the true original sender for a
- *   {@code DELIVER} frame is the completely different {@link RelayFrame#peerId()} field. {@link
- *   #handleRelayDeliveredFrame}'s signature takes only the {@link RelayFrame} itself, deliberately,
- *   so a wiring mistake that reached for the wrong identity is unrepresentable at this seam, not
- *   just avoided by convention — see that method's own Javadoc.
- *   <p>The delivery-receipt reply {@link #handleChatMessagePayload} sends turned out not to need
- *   a change: it already passes {@code relayMultiaddr = null} to {@code outbound.send(...)},
- *   which looks, at a glance, like the "hardcoded null relay address" gap pre-m6h-hardening-
- *   plan.md originally named for A-2 — but tracing {@link ConnectionStrategy} precisely (not
- *   assuming) shows it resolves its relay leg from its own {@code relaySession} field once one is
- *   configured, never from that per-call parameter (see that class's own Javadoc). The reply
- *   already falls through to the persistent relay session correctly once a direct attempt to the
- *   sender's self-reported address fails or times out. Real, if minor, cost worth naming rather
- *   than leaving implicit: that direct attempt is not skipped just because a message is known to
- *   have just arrived via relay, so a reply to a relay-only peer waits out the full 5s {@code
- *   directTimeoutMillis} every time before succeeding over relay — a latency optimization left
- *   for later, not a correctness gap.</li>
- *   <li><b>M6g-3 update:</b> the file-transfer chunk state machine {@code
- *   FileReceiverMain}/{@code FileSenderMain} (M4c/M4d) proved is no longer deferred — {@link
- *   DefaultFileTransferHandler} is a real {@link FileTransferHandler} implementation, and
- *   {@link #sendFile}/{@link #acceptFileTransfer} are real methods on this class now, not a
- *   named future gap. See that class's own Javadoc for what changed versus the demos' proven
- *   logic, and why.</li>
- *   <li><b>Explicitly deferred, not silently skipped:</b> pre-key bundle lifecycle/replenishment
- *   policy. Already named as undecided when M6 was first scoped ("the persistence mechanism now
- *   exists — M6e-1 — but the generation policy is still undecided"); still true, still not this
- *   milestone's job, which is wiring the store into a daemon core, not managing its contents.</li>
- * </ul>
- *
- * <p><b>M6g-3: {@link DaemonEventListener} calls run on their own {@code eventExecutor}, never on
- * {@code inboundExecutor}.</b> {@code inboundExecutor} being single-threaded exists for one
- * narrow, load-bearing reason — see that field's own comment below — and a slow or stuck listener
- * implementation (a real one will eventually do WebSocket I/O to a possibly-slow client) has
- * nothing to do with what that thread actually protects. Decided at the same time this
- * interface's shape was designed, not discovered as a problem afterward — see {@link
- * DaemonEventListener}'s own Javadoc for the full reasoning.</p>
- *
- * <p><b>Canonical identity, applied correctly this time.</b> Every {@link SignalProtocolAddress}
- * here is built from the {@link PeerId} {@code OnEnvelopeMessage} itself delivers — confirmed,
- * by reading every construction site in {@code core-network} (M3d's own unification), that this
- * is always the real libp2p base58 peer ID, since the network layer has no dependency on
- * core-identity and could never construct anything else. Deliberately not {@code
- * identity.peerId()} (the app-identity hex ID) — the exact mismatch flagged as a real risk when
- * M6 was first scoped, and never actually made until now that a session manager exists to make
- * it in. Device id is {@code 1}, not {@code DeviceId.DEFAULT}'s {@code "0"} — checked against
- * every real {@code SignalProtocolAddress} construction site in this project (20+, zero
- * exceptions) before writing this, not assumed by analogy to the unrelated storage-layer type.
- *
- * <p><b>No per-peer {@code LibsignalSecureSessionService} map.</b> Its real methods —
- * {@code establishSession}/{@code encrypt}/{@code decrypt} — all take the remote {@code
- * SignalProtocolAddress} as a parameter rather than baking it into the object (confirmed by
- * re-reading that class before assuming otherwise), so ONE instance, constructed once this
- * node's own peer ID is known, correctly serves every remote peer — the store itself is what's
- * keyed per-address, not this service.
- *
- * <p><b>{@code signalStore} MUST already be {@code SynchronizedSignalProtocolStore}-wrapped by
- * the caller</b> — not enforced by the type system ({@link SignalProtocolStore} is the
- * parameter type, same as {@code LibsignalSecureSessionService} itself accepts), but genuinely
- * required: {@link #handleInboundEnvelope} and {@link #sendChatMessage} can run concurrently
- * (an inbound message from one peer arriving while an outbound send to another is in flight),
- * both touching the same store. This is also what correctly handles the case of two peers
- * simultaneously initiating sessions with each other — each processes the other's incoming
- * PreKey message via libsignal's own session-record handling (which already tracks a current
- * chain plus prior ones specifically for this race, deterministically converging as messages
- * decrypt against whichever state actually matches) while their own outbound establishment
- * proceeds — {@code SessionManager} adds no custom logic for this because none is needed, only
- * because it never bypasses normal establish/encrypt/decrypt calls; the store's own thread
- * safety is what keeps two concurrent callers from corrupting each other's writes to it.
- *
- * <p><b>A single-threaded inbound executor, deliberately</b> — not a small pool. Two reasons,
- * not one: the same "correctness over throughput, human-paced messaging has no realistic
- * contention problem" reasoning {@link OutboundMessageService} already established for its own
- * pool: and, concretely here, it removes a real race a pool would have — two near-simultaneous
- * deliveries of the same {@code messageId} both passing a dedup check before either's insert
- * commits, the second then failing on {@code messages}' own primary key. Strict sequential
- * processing means no two messages' check-then-insert can ever interleave, without needing to
- * verify or trust {@code StorageService}'s thread-safety under genuinely concurrent access,
- * which nothing in this project currently establishes either way.
- *
- * <p><b>A daemon does not crash on one peer's malformed input.</b> Every demo Main through M5e
- * could reasonably let an uncaught exception end the process — it was proving one thing, once.
- * This isn't: one peer sending a corrupted frame must not take down every other peer's session.
- * {@link #handleInboundEnvelope} catches broadly and logs, deliberately, where a demo would
- * have been fine letting it propagate.
+ * <p>Owns inbound envelope processing (pre-decrypt peer blocklist gating, PQXDH / Double Ratchet
+ * decryption under per-peer R-1 crypto locks, F-5 Ed25519 identity-binding verification via
+ * {@link InboundIdentityQuarantine}, HLC drift checks, message-ID deduplication, and receipt
+ * handling) and outbound delivery (atomic outbox persistence, direct-first + home-relay +
+ * {@link ForeignRelayPool} cross-relay forwarding, and windowed AES-256-GCM file transfers via
+ * {@link FileTransferHandler}).
  */
 public final class SessionManager implements AutoCloseable {
+
+    private static final Logger log = LoggerFactory.getLogger(SessionManager.class);
 
     // pre-m6h-hardening-plan.md finding B-2: this build's honest, current capability list -- not
     // "relay-spool"/"groups"/"mls" from the audit's own illustrative list, since none of those
@@ -199,6 +114,7 @@ public final class SessionManager implements AutoCloseable {
     private final DaemonEventListener listener;
     private final ExecutorService inboundExecutor;
     private final ExecutorService eventExecutor;
+    private final ExecutorService fileHashingExecutor;
     private final ScheduledExecutorService quarantineScheduler;
 
     // R-1: per-peer crypto lock ordering: peerCryptoLock -> SynchronizedSignalProtocolStore -> DB.
@@ -210,9 +126,7 @@ public final class SessionManager implements AutoCloseable {
 
     // F-5 / DR-4: memory-only per-peer quarantine queue for messages received while the sender's
     // Signal identity is still provisional (accessed exclusively on single-threaded inboundExecutor).
-    private final Map<String, PeerQuarantine> inboundQuarantines = new HashMap<>();
-    private volatile Duration quarantineTtl = DEFAULT_QUARANTINE_TTL;
-    private volatile int maxQuarantinedMessagesPerPeer = DEFAULT_MAX_QUARANTINED_MESSAGES_PER_PEER;
+    private final InboundIdentityQuarantine inboundQuarantine;
 
     // What each peer has told us it supports, keyed by PeerId.value(). Populated from either
     // direction of the B-2 handshake -- receiving an INIT records it (before replying), receiving
@@ -244,10 +158,19 @@ public final class SessionManager implements AutoCloseable {
     private volatile ConnectionStrategy connectionStrategy;
     private volatile OutboundMessageService outbound;
     private volatile RelaySession relaySession;
+    private volatile Supplier<RelaySession> relaySessionSupplier;
+    private volatile boolean relayConfigured;
     // F-9: notified after decrypting a PreKeyMessage so PreKeyManager can top up OPKs asynchronously.
     private volatile Runnable preKeyConsumedHook;
-    // F-8c / DR-10: receives relay STORED frames (future F-8b outbox hook).
+    // F-8b: notified when a new Signal session becomes ready so OutboxWorker can flush queued messages.
+    private volatile Runnable sessionEstablishedHook;
+    // F-8c / DR-10: receives relay STORED frames (F-8b outbox correlation + test hook).
     private volatile Consumer<RelayFrame> storedAckHook;
+    private final AtomicLong relayTrackingSeq = new AtomicLong(1L);
+    private final ConcurrentHashMap<Long, String> pendingRelaySends = new ConcurrentHashMap<>();
+    // F-6: optional route lookup so verified discovery addresses are preferred over embedded claims.
+    private volatile Function<PeerId, PeerRoute> routeLookup;
+    private volatile ForeignRelayPool foreignRelayPool;
     private volatile boolean closing = false;
 
     public SessionManager(PeerNetworkService network, StorageService storage, SignalProtocolStore signalStore,
@@ -264,11 +187,57 @@ public final class SessionManager implements AutoCloseable {
         this.listener = listener;
         this.inboundExecutor = Executors.newSingleThreadExecutor();
         this.eventExecutor = Executors.newSingleThreadExecutor();
+        this.fileHashingExecutor = Executors.newFixedThreadPool(2, r -> {
+            Thread thread = new Thread(r, "file-hashing-worker");
+            thread.setDaemon(true);
+            return thread;
+        });
         this.quarantineScheduler = Executors.newSingleThreadScheduledExecutor();
+        this.inboundQuarantine = new InboundIdentityQuarantine(
+                this.quarantineScheduler,
+                this.inboundExecutor,
+                DEFAULT_QUARANTINE_TTL,
+                DEFAULT_MAX_QUARANTINED_MESSAGES_PER_PEER);
     }
 
     public void setPreKeyConsumedHook(Runnable preKeyConsumedHook) {
         this.preKeyConsumedHook = preKeyConsumedHook;
+    }
+
+    /** F-8b: notified whenever a new Signal session is established (outbound or verified inbound). */
+    public void setSessionEstablishedHook(Runnable sessionEstablishedHook) {
+        this.sessionEstablishedHook = sessionEstablishedHook;
+    }
+
+    private void notifySessionEstablished() {
+        Runnable hook = this.sessionEstablishedHook;
+        if (hook != null) {
+            hook.run();
+        }
+    }
+
+    /** F-6: supplies verified discovery routes ({@code peer_routes}) to prefer over message-embedded addresses. */
+    public void setRouteLookup(Function<PeerId, PeerRoute> routeLookup) {
+        this.routeLookup = routeLookup;
+        fileTransferHandler.setRouteLookup(routeLookup);
+    }
+
+    /**
+     * Installs an outbound {@link ForeignRelayPool} so peers homed on a distinct relay receive
+     * messages and file chunks seamlessly even when direct NAT traversal is unavailable.
+     */
+    public void setForeignRelayPool(ForeignRelayPool foreignRelayPool) {
+        this.foreignRelayPool = foreignRelayPool;
+    }
+
+    /** F-10a: returns the recorded outbound path outcome for {@code peerId}, or {@code null} if unknown. */
+    public PeerPathTracker.PathOutcome pathOutcomeFor(PeerId peerId) {
+        ConnectionStrategy strategy = connectionStrategy;
+        if (strategy == null || peerId == null) {
+            return null;
+        }
+        PeerPathTracker.PeerPathStats stats = strategy.pathTracker().statsFor(peerId.value());
+        return stats != null ? stats.lastOutcome() : null;
     }
 
     /**
@@ -296,7 +265,7 @@ public final class SessionManager implements AutoCloseable {
      * overload to get that.
      */
     public void start(int listenPort, byte[] identityKeySeed) {
-        start(listenPort, identityKeySeed, null);
+        start(listenPort, identityKeySeed, (String) null);
     }
 
     /**
@@ -312,6 +281,44 @@ public final class SessionManager implements AutoCloseable {
      * 2-arg overload has no relay at all, so there is nothing for it to receive from one.
      */
     public void start(int listenPort, byte[] identityKeySeed, String relayMultiaddr) {
+        startCore(listenPort, identityKeySeed);
+        if (relayMultiaddr != null && !relayMultiaddr.isBlank()) {
+            this.relayConfigured = true;
+            this.relaySession = new RelaySession(network, relayMultiaddr, relayDownstreamHandler(),
+                    () -> emit(listener::onNetworkStatusChanged));
+            this.relaySession.setStoredAckHandler(this::handleStoredAck);
+            // A-4c: first dial happens off this thread, so a dead relay cannot hang startup.
+            this.relaySession.connectAsync();
+            this.relaySessionSupplier = () -> relaySession;
+            this.connectionStrategy = new ConnectionStrategy(network, 5_000, this::currentRelaySession);
+        } else {
+            this.relayConfigured = false;
+            this.relaySessionSupplier = () -> null;
+            this.connectionStrategy = new ConnectionStrategy(network, 5_000);
+        }
+        finishStart();
+    }
+
+    /**
+     * A-4b: starts the daemon listener and crypto/transfer subsystems using an externally managed
+     * active-{@link RelaySession} supplier (typically {@code RelayManager::activeSession}) so relay
+     * failover updates outbound routing, ACKs, and connectivity status live.
+     */
+    public void start(int listenPort, byte[] identityKeySeed, Supplier<RelaySession> relaySessionSupplier) {
+        startCore(listenPort, identityKeySeed);
+        if (relaySessionSupplier != null) {
+            this.relayConfigured = true;
+            this.relaySessionSupplier = relaySessionSupplier;
+            this.connectionStrategy = new ConnectionStrategy(network, 5_000, this::currentRelaySession);
+        } else {
+            this.relayConfigured = false;
+            this.relaySessionSupplier = () -> null;
+            this.connectionStrategy = new ConnectionStrategy(network, 5_000);
+        }
+        finishStart();
+    }
+
+    private void startCore(int listenPort, byte[] identityKeySeed) {
         network.start(listenPort, identityKeySeed, this::handleInboundEnvelope);
 
         this.identityKeySeed = identityKeySeed != null ? identityKeySeed.clone() : null;
@@ -321,45 +328,9 @@ public final class SessionManager implements AutoCloseable {
         this.clock = new HybridLogicalClock(ownPeerIdValue);
         this.receiptProcessor = newReceiptProcessor();
         this.sessions = new LibsignalSecureSessionService(signalStore, new SignalProtocolAddress(ownPeerIdValue, 1));
+    }
 
-        if (relayMultiaddr != null && !relayMultiaddr.isBlank()) {
-            // A-2: the actual sender for a DELIVER frame is frame.peerId(), never the peerId
-            // parameter RelayEventHandler.onFrame receives -- see handleRelayDeliveredFrame's own
-            // Javadoc for why (confirmed against RelayProtocol.Handler.onMessage directly). That
-            // parameter is deliberately unused here, not forwarded, so this seam can't reintroduce
-            // the mistake later.
-            RelayEventHandler relayDownstreamHandler = new RelayEventHandler() {
-                @Override
-                public void onConnected(PeerId peerId, RelayController controller) {
-                    // No-op: RelaySession's own InternalHandler already captures the controller
-                    // and drives reconnect bookkeeping. This seam only needs inbound application
-                    // frames -- see onFrame below.
-                }
-
-                @Override
-                public void onFrame(PeerId relayPeerId, RelayFrame frame) {
-                    handleRelayDeliveredFrame(frame);
-                }
-
-                @Override
-                public void onDisconnected(PeerId peerId, RelayController controller) {
-                    // No-op, same reasoning as onConnected.
-                }
-            };
-            this.relaySession = new RelaySession(network, relayMultiaddr, relayDownstreamHandler,
-                    () -> emit(listener::onNetworkStatusChanged));
-            this.relaySession.setStoredAckHandler(frame -> {
-                Consumer<RelayFrame> hook = storedAckHook;
-                if (hook != null) {
-                    hook.accept(frame);
-                }
-            });
-            // A-4c: first dial happens off this thread, so a dead relay cannot hang startup.
-            this.relaySession.connectAsync();
-            this.connectionStrategy = new ConnectionStrategy(network, 5_000, relaySession);
-        } else {
-            this.connectionStrategy = new ConnectionStrategy(network, 5_000);
-        }
+    private void finishStart() {
         this.outbound = new OutboundMessageService(connectionStrategy, Duration.ofSeconds(15));
 
         // See FileTransferHandler.EncryptAndSend's own Javadoc for why this is a functional
@@ -373,11 +344,62 @@ public final class SessionManager implements AutoCloseable {
         // 127.0.0.1); it allows loopback only -- every other refused class stays refused.
         boolean allowLoopback = Boolean.getBoolean("p2pchat.allowLoopbackDials");
         if (allowLoopback) {
-            System.err.println("[session-manager] WARNING: p2pchat.allowLoopbackDials is set -- peer-supplied "
-                    + "loopback addresses will be dialed. Development only.");
+            log.warn("p2pchat.allowLoopbackDials is set -- peer-supplied loopback addresses will be dialed (development only)");
         }
         this.dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), allowLoopback);
         fileTransferHandler.setDialPolicy(dialPolicy);
+    }
+
+    /** Returns the downstream handler feeding relay {@code DELIVER} frames into this session manager. */
+    public RelayEventHandler relayDownstreamHandler() {
+        return new RelayEventHandler() {
+            @Override
+            public void onConnected(PeerId peerId, RelayController controller) {
+                // RelaySession's InternalHandler owns controller registration & reconnect bookkeeping.
+            }
+
+            @Override
+            public void onFrame(PeerId relayPeerId, RelayFrame frame) {
+                handleRelayDeliveredFrame(frame);
+            }
+
+            @Override
+            public void onDisconnected(PeerId peerId, RelayController controller) {
+                // RelaySession's InternalHandler owns disconnect bookkeeping.
+            }
+        };
+    }
+
+    /** Delivers relay {@code STORED} acknowledgements (DR-10) to persisted outbox state and any hook. */
+    public void handleStoredAck(RelayFrame frame) {
+        long trackingId = RelayFrame.trackingIdOfStored(frame);
+        if (trackingId > 0) {
+            String trackedMessageId = pendingRelaySends.remove(trackingId);
+            if (trackedMessageId != null && storage != null && !closing) {
+                try {
+                    inboundExecutor.submit(() -> {
+                        if (closing) {
+                            return;
+                        }
+                        try {
+                            storage.markOutboxRelayStored(trackedMessageId);
+                        } catch (Exception e) {
+                            log.warn("failed to persist relay STORED for {}", trackedMessageId, e);
+                        }
+                    });
+                } catch (RejectedExecutionException ignored) {
+                    // shutting down
+                }
+            }
+        }
+        Consumer<RelayFrame> hook = storedAckHook;
+        if (hook != null) {
+            hook.accept(frame);
+        }
+    }
+
+    void awaitPendingInboundAndAckTasksForTesting() throws Exception {
+        inboundExecutor.submit(() -> { }).get(5, TimeUnit.SECONDS);
     }
 
     public PeerId localPeerId() {
@@ -388,6 +410,24 @@ public final class SessionManager implements AutoCloseable {
     public boolean hasSession(PeerId peerId) {
         requireStarted();
         return signalStore.containsSession(new SignalProtocolAddress(peerId.value(), 1));
+    }
+
+    /** Returns this daemon's own serialized Signal IdentityKey public bytes, or {@code null} in keyless test harnesses. */
+    public byte[] localSignalIdentityKeyBytes() {
+        if (signalStore == null) {
+            return null;
+        }
+        var kp = signalStore.getIdentityKeyPair();
+        return kp != null ? kp.getPublicKey().serialize() : null;
+    }
+
+    /** Returns the pinned Signal IdentityKey public bytes for {@code peerId}, or {@code null} if no session/identity exists yet. */
+    public byte[] remoteSignalIdentityKeyBytes(PeerId peerId) {
+        if (signalStore == null || peerId == null) {
+            return null;
+        }
+        IdentityKey key = signalStore.getIdentity(new SignalProtocolAddress(peerId.value(), 1));
+        return key != null ? key.serialize() : null;
     }
 
     /**
@@ -405,24 +445,158 @@ public final class SessionManager implements AutoCloseable {
      *         ChatSendResult}'s own Javadoc for why that changed and what its {@code messageId}
      *         field does and does not guarantee.
      */
+    /** Outcome of a single encrypted wire send attempt, shared by {@code sendChatMessage} and {@code OutboxWorker}. */
+    record ChatWireSendResult(ConnectivityStatus status, SendFailureReason failureReason) {
+    }
+
+    /**
+     * Explicitly resets pinned Signal identity and session state for {@code peerId}, clearing
+     * contact verification and stale cached pre-key bundle watermarks so a fresh PQXDH handshake
+     * can succeed after a peer device reinstall or key rotation.
+     */
+    public boolean resetPeerSession(PeerId peerId) {
+        requireStarted();
+        if (peerId == null) {
+            throw new IllegalArgumentException("peerId must not be null");
+        }
+        SignalProtocolAddress remote = new SignalProtocolAddress(peerId.value(), 1);
+        boolean cleared = false;
+        synchronized (cryptoLockFor(peerId.value())) {
+            if (signalStore instanceof ProvisionalIdentityStore provisionalStore) {
+                cleared = provisionalStore.deleteIdentityAndSession(remote);
+            } else if (signalStore != null) {
+                cleared = signalStore.containsSession(remote);
+                signalStore.deleteAllSessions(peerId.value());
+            }
+            peersWithVerifiedInboundReply.remove(peerId.value());
+            peerCapabilities.remove(peerId.value());
+        }
+        inboundExecutor.submit(() -> inboundQuarantine.remove(peerId.value()));
+        if (storage != null) {
+            storage.setContactVerified(peerId, false);
+            storage.clearPeerPreKeyBundle(peerId);
+        }
+        emit(listener::onNetworkStatusChanged);
+        return cleared;
+    }
+
     public CompletableFuture<ChatSendResult> sendChatMessage(PeerId targetPeerId, String directMultiaddr,
                                                               String relayMultiaddr, PreKeyBundle bundleIfNoSessionYet,
                                                               String conversationId, String text) {
+        return sendChatMessage(targetPeerId, directMultiaddr, relayMultiaddr, bundleIfNoSessionYet,
+                conversationId, text, null);
+    }
+
+    public CompletableFuture<ChatSendResult> sendChatMessage(PeerId targetPeerId, String directMultiaddr,
+                                                              String relayMultiaddr, PreKeyBundle bundleIfNoSessionYet,
+                                                              String conversationId, String text,
+                                                              String replyToMessageId) {
         requireStarted();
-        SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
+        if (replyToMessageId != null) {
+            UUID.fromString(replyToMessageId);
+        }
+        if (storage != null && storage.isPeerBlocked(targetPeerId)) {
+            return CompletableFuture.completedFuture(
+                    new ChatSendResult(null, ConnectivityStatus.UNREACHABLE, SendFailureReason.PEER_BLOCKED.name()));
+        }
         String messageId = UUID.randomUUID().toString();
+        HlcTimestamp timestamp = clock.now();
+        String timestampStr = timestamp.toString();
+        byte[] content = text.getBytes(StandardCharsets.UTF_8);
+        long createdAt = System.currentTimeMillis();
+
+        // F-8a: persist conversation, SENDING message, and outbox row atomically BEFORE session establish or send.
         try {
-            EncryptedFrame encryptedInit = null;
-            HlcTimestamp timestamp = clock.now();
-            byte[] content = text.getBytes(StandardCharsets.UTF_8);
-            EncryptedFrame frame;
-            synchronized (cryptoLockFor(targetPeerId.value())) {
-                if (bundleIfNoSessionYet != null && !signalStore.containsSession(remote)) {
+            storage.runInTransaction(() -> {
+                storage.saveConversation(new Conversation(
+                        conversationId, ConversationType.DIRECT, targetPeerId.value(), createdAt));
+                storage.saveMessage(new Message(
+                        messageId, conversationId, ownPeerId, DeviceId.DEFAULT, timestampStr,
+                        "text/plain", content, DeliveryState.SENDING, createdAt, replyToMessageId));
+                storage.saveOutboxEntry(new OutboxEntry(
+                        messageId, targetPeerId, 0, createdAt, null, false, 0, createdAt));
+                return null;
+            });
+        } catch (Exception storageError) {
+            log.error("send failed for peer {} messageId {} reason={}",
+                    targetPeerId, messageId, SendFailureReason.STORAGE, storageError);
+            emit(() -> listener.onDeliveryStateChanged(
+                    messageId, DeliveryState.FAILED, SendFailureReason.STORAGE.name()));
+            return CompletableFuture.completedFuture(
+                    new ChatSendResult(messageId, ConnectivityStatus.UNREACHABLE, SendFailureReason.STORAGE.name()));
+        }
+
+        return encryptAndSendChatWire(
+                messageId, targetPeerId, conversationId, timestamp, content, replyToMessageId,
+                directMultiaddr, relayMultiaddr, bundleIfNoSessionYet)
+                .thenApply(outcome -> {
+                    long now = System.currentTimeMillis();
+                    if (outcome.status() == ConnectivityStatus.UNREACHABLE) {
+                        SendFailureReason reason = outcome.failureReason() != null
+                                ? outcome.failureReason()
+                                : SendFailureReason.UNREACHABLE;
+                        safeUpdateDeliveryState(messageId, DeliveryState.FAILED);
+                        long nextAttemptAt = reason == SendFailureReason.UNTRUSTED_IDENTITY
+                                ? Long.MAX_VALUE
+                                : now + OutboxWorker.FIRST_RETRY_DELAY_MS;
+                        safeUpdateOutboxAttempt(messageId, 1, nextAttemptAt, reason.name(), 0);
+                        emit(() -> listener.onDeliveryStateChanged(
+                                messageId, DeliveryState.FAILED, reason.name()));
+                        return new ChatSendResult(messageId, ConnectivityStatus.UNREACHABLE, reason.name());
+                    }
+                    safeUpdateDeliveryState(messageId, DeliveryState.SENT);
+                    safeUpdateOutboxAttempt(
+                            messageId, 1, now + OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL.toMillis(), null, 0);
+                    return new ChatSendResult(messageId, outcome.status());
+                });
+    }
+
+    /**
+     * F-8b / DR-3: re-encrypts fresh ciphertext preserving the original {@code messageId} and
+     * {@code hlcTimestamp}, returning the typed outcome without writing storage directly.
+     */
+    CompletableFuture<ChatWireSendResult> resendPersistedChatMessage(
+            Message persistedMessage, PeerId targetPeerId,
+            String directMultiaddr, String relayMultiaddr, PreKeyBundle bundleIfNoSessionYet) {
+        requireStarted();
+        if (storage != null && storage.isPeerBlocked(targetPeerId)) {
+            return CompletableFuture.completedFuture(
+                    new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, SendFailureReason.PEER_BLOCKED));
+        }
+        try {
+            HlcTimestamp originalTimestamp = HlcTimestamp.parse(persistedMessage.hlcTimestamp());
+            return encryptAndSendChatWire(
+                    persistedMessage.messageId(), targetPeerId, persistedMessage.conversationId(),
+                    originalTimestamp, persistedMessage.plaintext(), persistedMessage.replyToMessageId(),
+                    directMultiaddr, relayMultiaddr, bundleIfNoSessionYet);
+        } catch (Exception e) {
+            log.warn("resend failed for peer {} messageId {} reason={}",
+                    targetPeerId, persistedMessage.messageId(), SendFailureReason.ENCRYPT_FAILED, e);
+            return CompletableFuture.completedFuture(
+                    new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, SendFailureReason.ENCRYPT_FAILED));
+        }
+    }
+
+    private CompletableFuture<ChatWireSendResult> encryptAndSendChatWire(
+            String messageId, PeerId targetPeerId, String conversationId,
+            HlcTimestamp timestamp, byte[] content, String replyToMessageId,
+            String directMultiaddr, String relayMultiaddr, PreKeyBundle bundleIfNoSessionYet) {
+        SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
+        EncryptedFrame encryptedInit = null;
+        EncryptedFrame frame;
+        synchronized (cryptoLockFor(targetPeerId.value())) {
+            try {
+                boolean hasSession = signalStore == null || signalStore.containsSession(remote);
+                if (!hasSession) {
+                    if (bundleIfNoSessionYet == null) {
+                        log.warn("send failed for peer {} messageId {} reason={}",
+                                targetPeerId, messageId, SendFailureReason.NO_SESSION_NO_BUNDLE);
+                        return CompletableFuture.completedFuture(
+                                new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, SendFailureReason.NO_SESSION_NO_BUNDLE));
+                    }
                     sessions.establishSession(remote, bundleIfNoSessionYet);
-                    // A session that didn't exist a moment ago now does -- see DaemonEventListener's
-                    // own Javadoc for why this fires bare, with no payload, rather than trying to
-                    // build the full network.status shape here.
                     emit(listener::onNetworkStatusChanged);
+                    notifySessionEstablished();
                     HandshakeInitPayload initPayload = new HandshakeInitPayload(
                             ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(targetPeerId));
                     encryptedInit = sessions.encrypt(remote, HandshakeMessageCodec.encode(initPayload));
@@ -432,39 +606,69 @@ public final class SessionManager implements AutoCloseable {
                         : null;
                 ChatMessagePayload payload = new ChatMessagePayload(
                         messageId, ownAddress, timestamp, conversationId, "text/plain",
-                        content, null, chatBindingSig);
+                        content, replyToMessageId, chatBindingSig);
                 frame = sessions.encrypt(remote, ChatMessageCodec.encode(payload));
+            } catch (Exception e) {
+                SendFailureReason reason = hasCause(e, UntrustedIdentityException.class)
+                        ? SendFailureReason.UNTRUSTED_IDENTITY
+                        : SendFailureReason.ENCRYPT_FAILED;
+                if (reason == SendFailureReason.UNTRUSTED_IDENTITY) {
+                    emit(() -> listener.onPeerIdentityChanged(targetPeerId, "OUTBOUND"));
+                }
+                log.warn("send failed for peer {} messageId {} reason={}",
+                        targetPeerId, messageId, reason, e);
+                return CompletableFuture.completedFuture(
+                        new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, reason));
             }
-            if (encryptedInit != null) {
-                sendEncryptedHandshakeFrame(targetPeerId.value(), directMultiaddr, relayMultiaddr, encryptedInit);
-            }
-            byte[] wire = EncryptedFrameCodec.encode(frame);
+        }
+        if (encryptedInit != null) {
+            sendEncryptedHandshakeFrame(targetPeerId.value(), directMultiaddr, relayMultiaddr, encryptedInit);
+        }
+        byte[] wire = EncryptedFrameCodec.encode(frame);
+        long trackingId = nextRelayTrackingId();
+        pendingRelaySends.put(trackingId, messageId);
+        boolean mismatch = isRelayMismatch(relayMultiaddr);
+        return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr, wire, "outbound chat", trackingId)
+                .handle((status, error) -> {
+                    if (error != null || status == null || status == ConnectivityStatus.UNREACHABLE) {
+                        pendingRelaySends.remove(trackingId);
+                        SendFailureReason reason = mismatch
+                                ? SendFailureReason.RELAY_MISMATCH
+                                : SendFailureReason.UNREACHABLE;
+                        log.warn("send failed for peer {} messageId {} reason={}{}",
+                                targetPeerId, messageId, reason,
+                                error != null ? " (" + error + ")" : "");
+                        return new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, reason);
+                    }
+                    if (status == ConnectivityStatus.DIRECT) {
+                        pendingRelaySends.remove(trackingId);
+                    }
+                    return new ChatWireSendResult(status, null);
+                });
+    }
 
-            storage.runInTransaction(() -> {
-                storage.saveConversation(new Conversation(
-                        conversationId, ConversationType.DIRECT, targetPeerId.value(), System.currentTimeMillis()));
-                storage.saveMessage(new Message(
-                        messageId, conversationId, ownPeerId, DeviceId.DEFAULT, timestamp.toString(),
-                        "text/plain", content, DeliveryState.SENDING, System.currentTimeMillis()));
-                return null;
-            });
+    private long nextRelayTrackingId() {
+        long trackingId = relayTrackingSeq.getAndIncrement();
+        if (trackingId > 1024L) {
+            pendingRelaySends.remove(trackingId - 1024L);
+        }
+        return trackingId;
+    }
 
-            return outbound.send(directMultiaddr, relayMultiaddr, targetPeerId.value(), wire)
-                    .thenApply(status -> {
-                        // The delivery_state a caller sees now actually reflects whether the
-                        // send worked, not just that an attempt was recorded.
-                        storage.updateDeliveryState(messageId,
-                                status == ConnectivityStatus.UNREACHABLE ? DeliveryState.FAILED : DeliveryState.SENT);
-                        return new ChatSendResult(messageId, status);
-                    });
+    private void safeUpdateDeliveryState(String messageId, DeliveryState newState) {
+        try {
+            storage.updateDeliveryState(messageId, newState);
         } catch (Exception e) {
-            // Same principle as ConnectionStrategy/OutboundMessageService: a failure this early
-            // (session establishment, encryption) still resolves to a definitive status rather
-            // than throwing out of this method. messageId is still reported -- it was generated
-            // above, before this try block -- but see ChatSendResult's own Javadoc for why this
-            // specific path means it was never actually persisted, unlike the ordinary
-            // UNREACHABLE case this catch block is NOT the only way to reach.
-            return CompletableFuture.completedFuture(new ChatSendResult(messageId, ConnectivityStatus.UNREACHABLE));
+            log.warn("failed to update delivery state for {} -> {}", messageId, newState, e);
+        }
+    }
+
+    private void safeUpdateOutboxAttempt(String messageId, int attempts, long nextAttemptAt,
+                                         String lastError, int sentResends) {
+        try {
+            storage.updateOutboxAttempt(messageId, attempts, nextAttemptAt, lastError, sentResends);
+        } catch (Exception e) {
+            log.warn("failed to update outbox state for {}", messageId, e);
         }
     }
 
@@ -486,18 +690,19 @@ public final class SessionManager implements AutoCloseable {
             }
             sendEncryptedHandshakeFrame(targetPeerIdValue, directMultiaddr, relayMultiaddr, frame);
         } catch (Exception e) {
-            System.err.println("[session-manager] failed to encrypt/send handshake hello to " + targetPeerIdValue + ": " + e);
+            log.warn("failed to encrypt/send handshake hello to {}", targetPeerIdValue, e);
         }
     }
 
-    private void sendEncryptedHandshakeFrame(String targetPeerIdValue, String directMultiaddr,
-                                             String relayMultiaddr, EncryptedFrame frame) {
-        outbound.send(directMultiaddr, relayMultiaddr, targetPeerIdValue, EncryptedFrameCodec.encode(frame))
+    private CompletableFuture<ConnectivityStatus> sendEncryptedHandshakeFrame(
+            String targetPeerIdValue, String directMultiaddr, String relayMultiaddr, EncryptedFrame frame) {
+        return sendOutbound(PeerId.of(targetPeerIdValue), directMultiaddr, relayMultiaddr,
+                EncryptedFrameCodec.encode(frame), "handshake")
                 .whenComplete((status, error) -> {
                     if (error != null) {
-                        System.err.println("[session-manager] failed to send handshake hello to " + targetPeerIdValue + ": " + error);
+                        log.warn("failed to send handshake hello to {}", targetPeerIdValue, error);
                     } else if (status == ConnectivityStatus.UNREACHABLE) {
-                        System.out.println("[session-manager] handshake hello to " + targetPeerIdValue + " could not be delivered (peer unreachable)");
+                        log.debug("handshake hello to {} could not be delivered (peer unreachable)", targetPeerIdValue);
                     }
                 });
     }
@@ -535,44 +740,162 @@ public final class SessionManager implements AutoCloseable {
      * @return a future that always resolves to a {@link FileSendResult}, matching {@link
      *         #sendChatMessage}'s own guarantee — never completes exceptionally.
      */
+    public record MarkReadResult(int markedCount, String hlcTimestamp) {
+    }
+
+    /**
+     * F-11f: offers {@code filePath} to {@code targetPeerId}. Pre-checks whether a Signal session
+     * exists (establishing one from {@code bundleIfNoSessionYet} if available, or failing with
+     * {@code "NO_SESSION"}), hashes the file on {@link #fileHashingExecutor} (F-12 / R-2), and
+     * registers the outgoing transfer only after offer encryption succeeds so failures leak nothing.
+     */
     public CompletableFuture<FileSendResult> sendFile(PeerId targetPeerId, String directMultiaddr,
                                                         String relayMultiaddr, Path filePath) {
+        return sendFile(targetPeerId, directMultiaddr, relayMultiaddr, null, filePath);
+    }
+
+    public CompletableFuture<FileSendResult> sendFile(PeerId targetPeerId, String directMultiaddr,
+                                                        String relayMultiaddr, PreKeyBundle bundleIfNoSessionYet,
+                                                        Path filePath) {
         requireStarted();
-        try {
-            if (!Files.isRegularFile(filePath)) {
-                return CompletableFuture.completedFuture(new FileSendResult(null, ConnectivityStatus.UNREACHABLE));
-            }
-            int chunkSize = FileChunker.DEFAULT_CHUNK_SIZE_BYTES;
-            long fileSize = Files.size(filePath);
-            int totalChunks = FileChunker.chunkCount(fileSize, chunkSize);
-            String fileHash = FileChunker.sha256HexOfFile(filePath);
-            FileKey fileKey = FileKey.generate();
-            String transferId = UUID.randomUUID().toString();
-
-            fileTransferHandler.registerOutgoingTransfer(
-                    transferId, filePath, fileKey, fileHash, chunkSize, targetPeerId, directMultiaddr, relayMultiaddr);
-
-            FileOfferPayload offer = new FileOfferPayload(transferId, ownAddress, filePath.getFileName().toString(),
-                    fileSize, fileHash, chunkSize, totalChunks, fileKey.bytes());
-
-            SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
-            EncryptedFrame frame;
-            synchronized (cryptoLockFor(targetPeerId.value())) {
-                frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(offer));
-            }
-            byte[] wire = EncryptedFrameCodec.encode(frame);
-
-            return outbound.send(directMultiaddr, relayMultiaddr, targetPeerId.value(), wire)
-                    .thenApply(status -> new FileSendResult(transferId, status));
-        } catch (Exception e) {
-            // Same principle as sendChatMessage: a failure this early still resolves to a
-            // definitive status rather than throwing out of this method. transferId is null here
-            // deliberately, not the local variable above (which may be unset depending on where
-            // the exception was thrown from) -- a caller receiving UNREACHABLE has no use for a
-            // transferId that may or may not correspond to anything FileTransferHandler actually
-            // registered, so this never reports one it isn't certain about.
-            return CompletableFuture.completedFuture(new FileSendResult(null, ConnectivityStatus.UNREACHABLE));
+        if (storage != null && storage.isPeerBlocked(targetPeerId)) {
+            return CompletableFuture.completedFuture(
+                    new FileSendResult(null, ConnectivityStatus.UNREACHABLE, SendFailureReason.PEER_BLOCKED.name()));
         }
+        if (filePath == null || !Files.isRegularFile(filePath)) {
+            return CompletableFuture.completedFuture(
+                    new FileSendResult(null, ConnectivityStatus.UNREACHABLE, "FILE_NOT_FOUND"));
+        }
+        SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
+        if (signalStore != null && !signalStore.containsSession(remote) && bundleIfNoSessionYet == null) {
+            log.warn("sendFile rejected for peer {}: reason=NO_SESSION", targetPeerId);
+            return CompletableFuture.completedFuture(
+                    new FileSendResult(null, ConnectivityStatus.UNREACHABLE, "NO_SESSION"));
+        }
+
+        return CompletableFuture.supplyAsync(() -> {
+            try {
+                int chunkSize = FileChunker.DEFAULT_CHUNK_SIZE_BYTES;
+                long fileSize = Files.size(filePath);
+                int totalChunks = FileChunker.chunkCount(fileSize, chunkSize);
+                String fileHash = FileChunker.sha256HexOfFile(filePath);
+                FileKey fileKey = FileKey.generate();
+                String transferId = UUID.randomUUID().toString();
+                FileOfferPayload offer = new FileOfferPayload(
+                        transferId, ownAddress, filePath.getFileName().toString(),
+                        fileSize, fileHash, chunkSize, totalChunks, fileKey.bytes());
+                byte[] offerBytes = FileTransferMessageCodec.encode(offer);
+
+                EncryptedFrame encryptedInit = null;
+                EncryptedFrame frame;
+                synchronized (cryptoLockFor(targetPeerId.value())) {
+                    if (signalStore != null && !signalStore.containsSession(remote)) {
+                        if (bundleIfNoSessionYet == null) {
+                            return new PreparedFileOffer(null, null, null, 0, null, null, "NO_SESSION");
+                        }
+                        sessions.establishSession(remote, bundleIfNoSessionYet);
+                        emit(listener::onNetworkStatusChanged);
+                        notifySessionEstablished();
+                        HandshakeInitPayload initPayload = new HandshakeInitPayload(
+                                ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(targetPeerId));
+                        encryptedInit = sessions.encrypt(remote, HandshakeMessageCodec.encode(initPayload));
+                    }
+                    frame = sessions.encrypt(remote, offerBytes);
+                }
+
+                // Register only after encryption succeeds so crypto/session errors never leak transfer slots.
+                fileTransferHandler.registerOutgoingTransfer(
+                        transferId, filePath, fileKey, fileHash, chunkSize,
+                        targetPeerId, directMultiaddr, relayMultiaddr);
+                return new PreparedFileOffer(transferId, frame, encryptedInit, chunkSize, fileKey, fileHash, null);
+            } catch (Exception e) {
+                SendFailureReason reason = hasCause(e, UntrustedIdentityException.class)
+                        ? SendFailureReason.UNTRUSTED_IDENTITY
+                        : SendFailureReason.ENCRYPT_FAILED;
+                if (reason == SendFailureReason.UNTRUSTED_IDENTITY) {
+                    emit(() -> listener.onPeerIdentityChanged(targetPeerId, "OUTBOUND"));
+                }
+                log.warn("sendFile failed for peer {} reason={}", targetPeerId, reason, e);
+                return new PreparedFileOffer(null, null, null, 0, null, null, reason.name());
+            }
+        }, fileHashingExecutor).thenCompose(prepared -> {
+            if (prepared.errorReason() != null) {
+                return CompletableFuture.completedFuture(
+                        new FileSendResult(null, ConnectivityStatus.UNREACHABLE, prepared.errorReason()));
+            }
+            CompletableFuture<ConnectivityStatus> handshakeStage = prepared.encryptedInit() != null
+                    ? sendEncryptedHandshakeFrame(
+                            targetPeerId.value(), directMultiaddr, relayMultiaddr, prepared.encryptedInit())
+                    : CompletableFuture.completedFuture(ConnectivityStatus.DIRECT);
+            byte[] wire = EncryptedFrameCodec.encode(prepared.offerFrame());
+            boolean mismatch = isRelayMismatch(relayMultiaddr);
+            return handshakeStage.handle((s, err) -> null).thenCompose(ignored ->
+                    sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr, wire, "outbound file offer")
+                            .thenApply(status -> new FileSendResult(
+                                    prepared.transferId(), status,
+                                    mismatch && status == ConnectivityStatus.UNREACHABLE ? "RELAY_MISMATCH" : null)));
+        });
+    }
+
+    private record PreparedFileOffer(
+            String transferId,
+            EncryptedFrame offerFrame,
+            EncryptedFrame encryptedInit,
+            int chunkSize,
+            FileKey fileKey,
+            String fileHash,
+            String errorReason) {
+    }
+
+    /**
+     * F-11f: cancels an active or pending file transfer locally and cleans up staging resources.
+     */
+    public boolean cancelFileTransfer(String transferId) {
+        requireStarted();
+        return fileTransferHandler.cancelFileTransfer(transferId);
+    }
+
+    /**
+     * F-4 / F-11f: marks incoming messages from {@code targetPeerId} in {@code conversationId}
+     * up to {@code requestedUpToHlcTimestamp} (or latest message when omitted) as {@code READ}
+     * locally and transmits an encrypted {@link ReadReceiptPayload} when a session exists.
+     */
+    public CompletableFuture<MarkReadResult> markConversationRead(
+            PeerId targetPeerId, String directMultiaddr, String relayMultiaddr,
+            String conversationId, String requestedUpToHlcTimestamp) {
+        requireStarted();
+        String watermark = requestedUpToHlcTimestamp;
+        if (watermark == null || watermark.isBlank()) {
+            var latest = storage.queryMessagesBefore(conversationId, null, 1);
+            if (!latest.messages().isEmpty()) {
+                watermark = latest.messages().get(0).hlcTimestamp();
+            }
+        }
+        if (watermark == null || watermark.isBlank()) {
+            return CompletableFuture.completedFuture(new MarkReadResult(0, null));
+        }
+        HlcTimestamp parsedWatermark = HlcTimestamp.parse(watermark);
+        List<String> changed = storage.markMessagesReadUpTo(conversationId, targetPeerId, watermark);
+        for (String messageId : changed) {
+            emit(() -> listener.onDeliveryStateChanged(messageId, DeliveryState.READ));
+        }
+        SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
+        if (signalStore == null || signalStore.containsSession(remote)) {
+            try {
+                byte[] receiptWire = ChatMessageCodec.encode(
+                        new ReadReceiptPayload(ConversationIds.direct(ownPeerId, targetPeerId), parsedWatermark));
+                EncryptedFrame receiptFrame;
+                synchronized (cryptoLockFor(targetPeerId.value())) {
+                    receiptFrame = sessions.encrypt(remote, receiptWire);
+                }
+                return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr,
+                        EncryptedFrameCodec.encode(receiptFrame), "read receipt")
+                        .thenApply(ignored -> new MarkReadResult(changed.size(), parsedWatermark.toString()));
+            } catch (Exception e) {
+                log.warn("failed to encrypt/send read receipt to {}", targetPeerId, e);
+            }
+        }
+        return CompletableFuture.completedFuture(new MarkReadResult(changed.size(), parsedWatermark.toString()));
     }
 
     /**
@@ -614,7 +937,30 @@ public final class SessionManager implements AutoCloseable {
     }
 
     private void processInboundEnvelope(PeerId sender, byte[] wireData, long spoolId) {
+        processInboundEnvelope(sender, wireData, spoolId, null);
+    }
+
+    /**
+     * Processes a {@code DELIVER} frame received over an open {@link ForeignRelayPool} stream,
+     * routing any terminal {@code ACK(spoolId)} back to that foreign relay stream rather than the
+     * home relay.
+     */
+    public void handleForeignRelayDeliveredFrame(RelayController foreignController, RelayFrame frame) {
+        if (closing || frame == null || frame.type() != RelayFrameType.DELIVER) {
+            return;
+        }
+        inboundExecutor.submit(() -> processInboundEnvelope(
+                PeerId.of(frame.peerId()), frame.payload(), frame.spoolId(), foreignController));
+    }
+
+    private void processInboundEnvelope(
+            PeerId sender, byte[] wireData, long spoolId, RelayController ackOverrideController) {
         if (closing || Thread.currentThread().isInterrupted()) {
+            return;
+        }
+        if (storage != null && storage.isPeerBlocked(sender)) {
+            log.debug("dropping inbound envelope from blocked peer {} before decryption", sender);
+            ackIfSpooled(spoolId, ackOverrideController);
             return;
         }
         final DispatchedMessage dispatched;
@@ -650,18 +996,21 @@ public final class SessionManager implements AutoCloseable {
                     try {
                         hook.run();
                     } catch (Exception hookError) {
-                        System.err.println("[session-manager] pre-key consumed hook failed: " + hookError);
+                        log.warn("pre-key consumed hook failed", hookError);
                     }
                 }
             }
 
             dispatched = ApplicationMessageRouter.dispatch(plaintext);
         } catch (Exception e) {
-            System.err.println("[session-manager] failed to process inbound envelope from " + sender + ": " + e);
+            if (hasCause(e, UntrustedIdentityException.class)) {
+                emit(() -> listener.onPeerIdentityChanged(sender, "INBOUND"));
+            }
+            log.warn("failed to process inbound envelope from {}", sender, e);
             if (!closing && !hasSqlCause(e)) {
                 // F-8c: definitively malformed/corrupt/duplicate crypto or wire bytes never recover
                 // on retry, so acknowledge spooled copy terminally. Transient SQL/shutdown errors do not ACK.
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
             }
             return;
         }
@@ -670,7 +1019,7 @@ public final class SessionManager implements AutoCloseable {
         try {
             if (signalStore == null) {
                 handleDispatchedMessage(sender, dispatched);
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
                 return;
             }
 
@@ -681,16 +1030,17 @@ public final class SessionManager implements AutoCloseable {
                 if (bindingSignature != null && remoteSignalIdentityKey != null
                         && !Ed25519RecordKeys.verifyIdentityBinding(
                                 sender.value(), ownPeerId.value(), remoteSignalIdentityKey, bindingSignature)) {
-                    System.err.println("[session-manager] REJECTED invalid F-5 identity-binding signature from " + sender);
-                    ackIfSpooled(spoolId);
+                    log.warn("REJECTED invalid F-5 identity-binding signature from {}", sender);
+                    ackIfSpooled(spoolId, ackOverrideController);
                     return;
                 }
                 peersWithVerifiedInboundReply.add(sender.value());
                 if (!hadSessionBefore) {
                     emit(listener::onNetworkStatusChanged);
+                    notifySessionEstablished();
                 }
                 handleDispatchedMessage(sender, dispatched);
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
                 return;
             }
 
@@ -705,19 +1055,19 @@ public final class SessionManager implements AutoCloseable {
                     }
                     peersWithVerifiedInboundReply.add(sender.value());
                     emit(listener::onNetworkStatusChanged);
-                    PeerQuarantine released = inboundQuarantines.remove(sender.value());
-                    if (released != null) {
-                        for (QuarantinedEnvelope queued : released.messages) {
-                            handleDispatchedMessage(sender, queued.message);
-                            ackIfSpooled(queued.spoolId);
-                        }
+                    notifySessionEstablished();
+                    List<InboundIdentityQuarantine.QuarantinedEnvelope> released =
+                            inboundQuarantine.release(sender.value());
+                    for (InboundIdentityQuarantine.QuarantinedEnvelope queued : released) {
+                        handleDispatchedMessage(sender, queued.message());
+                        ackIfSpooled(queued.spoolId(), queued.ackController());
                     }
                     handleDispatchedMessage(sender, dispatched);
                 } else {
                     rejectProvisionalPeer(sender, remote, provisionalStore,
                             "forged or mismatched F-5 identity-binding signature");
                 }
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
                 return;
             }
 
@@ -725,16 +1075,22 @@ public final class SessionManager implements AutoCloseable {
             if (dispatched instanceof DispatchedMessage.Handshake) {
                 rejectProvisionalPeer(sender, remote, provisionalStore,
                         "missing mandatory F-5 identity-binding signature on handshake");
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
                 return;
             }
 
-            quarantineMessageOnInboundThread(sender, dispatched, spoolId);
+            inboundQuarantine.enqueue(
+                    sender,
+                    dispatched,
+                    spoolId,
+                    ackOverrideController,
+                    this::expireQuarantinesOnInboundThread,
+                    this::ackIfSpooled);
         } catch (Exception e) {
-            System.err.println("[session-manager] failed while handling decoded message from " + sender + ": " + e);
+            log.warn("failed while handling decoded message from {}", sender, e);
             if (!closing && !hasSqlCause(e) && hasCause(e, GeneralSecurityException.class)) {
                 // E.g. AEADBadTagException on tampered file chunk — permanently undecryptable.
-                ackIfSpooled(spoolId);
+                ackIfSpooled(spoolId, ackOverrideController);
             }
             // Otherwise (e.g. transient SQL/storage error): do NOT ACK so relay preserves message.
         }
@@ -757,9 +1113,9 @@ public final class SessionManager implements AutoCloseable {
             case DispatchedMessage.Chat chat -> handleChatMessage(sender, chat.message());
             case DispatchedMessage.FileTransfer file -> handleFileTransferMessage(sender, file.message());
             case DispatchedMessage.Handshake handshake -> handleHandshakeMessage(sender, handshake.message());
-            case DispatchedMessage.Unknown unknown -> System.out.println(
-                    "[session-manager] ignoring reserved/unrecognized application message marker "
-                            + unknown.marker() + " from " + sender + " (docs/adr/0001 category 1: \"ignore and log\")");
+            case DispatchedMessage.Unknown unknown -> log.info(
+                    "ignoring reserved/unrecognized application message marker {} from {} (ADR-0001 category 1)",
+                    unknown.marker(), sender);
         }
     }
 
@@ -806,17 +1162,19 @@ public final class SessionManager implements AutoCloseable {
     private void handleHandshakeMessage(PeerId sender, HandshakeWireMessage message) {
         switch (message) {
             case HandshakeInitPayload init -> {
+                recordInboundFallbackRouteIfUnknown(sender, init.senderAddress());
                 peerCapabilities.put(sender.value(), init.supportedCapabilities());
-                System.out.println("[session-manager] peer " + sender + " declared capabilities: " + init.supportedCapabilities());
+                log.debug("peer {} declared capabilities: {}", sender, init.supportedCapabilities());
                 SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
-                // F-6: init.senderAddress() is the peer's own claim about where to reach it.
-                sendHandshakeHello(remote, sender.value(),
-                        dialPolicy.filter(sender, init.senderAddress(), "handshake reply"), null,
+                // F-6: prefer verified discovery route over peer-supplied init.senderAddress().
+                String replyDirect = preferredInboundDialAddress(sender, init.senderAddress(), "handshake reply");
+                sendHandshakeHello(remote, sender.value(), replyDirect, null,
                         new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(sender)));
             }
             case HandshakeResponsePayload response -> {
+                recordInboundFallbackRouteIfUnknown(sender, response.senderAddress());
                 peerCapabilities.put(sender.value(), response.supportedCapabilities());
-                System.out.println("[session-manager] peer " + sender + " declared capabilities: " + response.supportedCapabilities());
+                log.debug("peer {} declared capabilities: {}", sender, response.supportedCapabilities());
             }
         }
     }
@@ -848,13 +1206,14 @@ public final class SessionManager implements AutoCloseable {
         try {
             clock.checkDrift(chat.hlcTimestamp());
         } catch (HybridLogicalClock.RemoteTimestampRejectedException e) {
-            System.err.println("[session-manager] REJECTED message " + chat.messageId() + " from " + sender
-                    + " -- implausible timestamp (" + e.direction() + "): " + e.getMessage());
+            log.warn("REJECTED message {} from {} -- implausible timestamp ({}): {}",
+                    chat.messageId(), sender, e.direction(), e.getMessage());
             return;
         }
 
         SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
         String conversationId = ConversationIds.direct(ownPeerId, sender);
+        recordInboundFallbackRouteIfUnknown(sender, chat.senderAddress());
 
         // M5d dedup, consolidated here rather than duplicated per demo Main: architecture-spec
         // §15's "duplicate message delivery... -> dedup on message_id at the storage layer
@@ -879,7 +1238,8 @@ public final class SessionManager implements AutoCloseable {
                 Message message = new Message(
                         chat.messageId(), conversationId, sender, DeviceId.DEFAULT,
                         chat.hlcTimestamp().toString(), // the ORIGINAL author's timestamp, not clock.update()'s return value
-                        chat.contentType(), chat.content(), DeliveryState.DELIVERED, System.currentTimeMillis());
+                        chat.contentType(), chat.content(), DeliveryState.DELIVERED,
+                        System.currentTimeMillis(), chat.replyToMessageId());
                 storage.saveMessage(message);
                 return message;
             });
@@ -900,19 +1260,43 @@ public final class SessionManager implements AutoCloseable {
             synchronized (cryptoLockFor(sender.value())) {
                 receiptFrame = sessions.encrypt(remote, receiptWire);
             }
-            // F-6: chat.senderAddress() is the peer's own claim; a refused one means relay only.
-            String receiptAddress = dialPolicy.filter(sender, chat.senderAddress(), "delivery receipt");
-            outbound.send(receiptAddress, null, sender.value(), EncryptedFrameCodec.encode(receiptFrame));
+            // F-6: prefer verified discovery route over message-embedded senderAddress().
+            String receiptAddress = preferredInboundDialAddress(sender, chat.senderAddress(), "delivery receipt");
+            sendOutbound(sender, receiptAddress, null, EncryptedFrameCodec.encode(receiptFrame), "delivery receipt");
         } catch (Exception e) {
-            System.err.println("[session-manager] failed to send delivery receipt to " + sender + ": " + e);
+            log.warn("failed to send delivery receipt to {}", sender, e);
         }
     }
 
     private void handleFileTransferMessage(PeerId sender, com.p2pchat.filetransfer.wire.FileTransferMessage message) {
         switch (message) {
-            case FileOfferPayload offer -> fileTransferHandler.onFileOffer(sender, offer);
+            case FileOfferPayload offer -> {
+                recordInboundFallbackRouteIfUnknown(sender, offer.senderAddress());
+                fileTransferHandler.onFileOffer(sender, offer);
+            }
             case FileChunkRequestPayload request -> fileTransferHandler.onFileChunkRequest(sender, request);
             case FileChunkPayload chunk -> fileTransferHandler.onFileChunk(sender, chunk);
+        }
+    }
+
+    /**
+     * Seeds a {@code peer_routes} entry for an inbound-initiated peer when no verified discovery
+     * route exists yet, enabling direct/relay replies and accurate {@code connectedPeers} reporting
+     * without ever overwriting an existing discovery-verified route (preserving F-6).
+     */
+    private void recordInboundFallbackRouteIfUnknown(PeerId sender, String embeddedSenderAddress) {
+        if (storage == null || sender == null) {
+            return;
+        }
+        try {
+            if (storage.getPeerRoute(sender) != null) {
+                return;
+            }
+            String validDirect = dialPolicy.filterRoute(sender, embeddedSenderAddress, "inbound route seed");
+            storage.upsertPeerRoute(new PeerRoute(
+                    sender, validDirect, activeRelayMultiaddr(), null, null, System.currentTimeMillis()));
+        } catch (RuntimeException e) {
+            log.debug("could not seed inbound fallback route for {}: {}", sender, e.getMessage());
         }
     }
 
@@ -952,7 +1336,7 @@ public final class SessionManager implements AutoCloseable {
         this.clock = clock;
         this.sessions = sessions;
         this.receiptProcessor = newReceiptProcessor();
-        this.connectionStrategy = new ConnectionStrategy(network, 5_000);
+        this.connectionStrategy = new ConnectionStrategy(network, 5_000, this::currentRelaySession);
         this.outbound = new OutboundMessageService(connectionStrategy, Duration.ofSeconds(15));
         // F-6: the many tests built on this hook use made-up loopback/10.x addresses and are about
         // something else, so they get an explicit permit-all. A test that IS about address policy
@@ -962,8 +1346,7 @@ public final class SessionManager implements AutoCloseable {
 
     /** F-5 test hook: overrides quarantine TTL and cap. */
     void setQuarantineLimitsForTesting(Duration ttl, int maxMessagesPerPeer) {
-        this.quarantineTtl = ttl;
-        this.maxQuarantinedMessagesPerPeer = maxMessagesPerPeer;
+        this.inboundQuarantine.setLimits(ttl, maxMessagesPerPeer);
     }
 
     /**
@@ -974,20 +1357,31 @@ public final class SessionManager implements AutoCloseable {
      * {@code false}.
      */
     public boolean isRelayConnected() {
-        RelaySession session = relaySession;
+        RelaySession session = currentRelaySession();
         return session != null && session.isConnected();
+    }
+
+    public boolean hasRelayConfigured() {
+        return relayConfigured || currentRelaySession() != null;
+    }
+
+    public String activeRelayMultiaddr() {
+        RelaySession session = currentRelaySession();
+        return session != null ? session.relayMultiaddr() : null;
+    }
+
+    private RelaySession currentRelaySession() {
+        Supplier<RelaySession> supplier = relaySessionSupplier;
+        return supplier != null ? supplier.get() : relaySession;
     }
 
     /** F-11e / F-8c test hook: installs a relay session without going through {@code start}. */
     void setRelaySessionForTesting(RelaySession relaySession) {
         this.relaySession = relaySession;
+        this.relayConfigured = relaySession != null;
+        this.relaySessionSupplier = () -> relaySession;
         if (relaySession != null) {
-            relaySession.setStoredAckHandler(frame -> {
-                Consumer<RelayFrame> hook = storedAckHook;
-                if (hook != null) {
-                    hook.accept(frame);
-                }
-            });
+            relaySession.setStoredAckHandler(this::handleStoredAck);
         }
     }
 
@@ -1000,6 +1394,14 @@ public final class SessionManager implements AutoCloseable {
     void setDialPolicyForTesting(DialPolicy dialPolicy) {
         this.dialPolicy = dialPolicy;
         fileTransferHandler.setDialPolicy(dialPolicy);
+    }
+
+    /** Resets per-peer direct backoff cleanly in fast clock-injected tests. */
+    void resetDirectBackoffForTesting(PeerId peerId) {
+        ConnectionStrategy strategy = connectionStrategy;
+        if (strategy != null && peerId != null) {
+            strategy.pathTracker().recordDirectSuccess(peerId.value());
+        }
     }
 
     // Same logic as ChatListenerMain's own private helpers (M5c) -- not extracted to a shared
@@ -1034,10 +1436,67 @@ public final class SessionManager implements AutoCloseable {
             synchronized (cryptoLockFor(targetPeerId.value())) {
                 frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(message));
             }
-            return outbound.send(directMultiaddr, relayMultiaddr, targetPeerId.value(), EncryptedFrameCodec.encode(frame));
+            return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr,
+                    EncryptedFrameCodec.encode(frame), "file transfer");
         } catch (Exception e) {
+            log.warn("failed to encrypt/send file transfer message {} to {}",
+                    message.getClass().getSimpleName(), targetPeerId, e);
             return CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE);
         }
+    }
+
+    private CompletableFuture<ConnectivityStatus> sendOutbound(
+            PeerId targetPeerId, String directMultiaddr, String relayMultiaddr, byte[] wire, String purpose) {
+        return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr, wire, purpose, 0L);
+    }
+
+    private CompletableFuture<ConnectivityStatus> sendOutbound(
+            PeerId targetPeerId, String directMultiaddr, String relayMultiaddr,
+            byte[] wire, String purpose, long trackingId) {
+        String allowedDirect = dialPolicy.filterRoute(targetPeerId, directMultiaddr, purpose);
+        if (isRelayMismatch(relayMultiaddr)) {
+            ForeignRelayPool pool = this.foreignRelayPool;
+            if (pool == null) {
+                return outbound.sendDirectOnly(allowedDirect, targetPeerId.value(), wire);
+            }
+            return outbound.sendDirectOnly(allowedDirect, targetPeerId.value(), wire)
+                    .thenCompose(directStatus -> {
+                        if (directStatus == ConnectivityStatus.DIRECT) {
+                            return CompletableFuture.completedFuture(ConnectivityStatus.DIRECT);
+                        }
+                        return pool.forward(relayMultiaddr, targetPeerId.value(), wire, trackingId)
+                                .thenApply(forwarded -> {
+                                    if (Boolean.TRUE.equals(forwarded)) {
+                                        ConnectionStrategy strategy = this.connectionStrategy;
+                                        if (strategy != null) {
+                                            strategy.pathTracker().recordRelayOnly(
+                                                    targetPeerId.value(), PeerPathTracker.PathOutcome.RELAYED);
+                                        }
+                                        return ConnectivityStatus.RELAYED;
+                                    }
+                                    return ConnectivityStatus.UNREACHABLE;
+                                });
+                    });
+        }
+        return outbound.send(allowedDirect, relayMultiaddr, targetPeerId.value(), wire, trackingId);
+    }
+
+    private String preferredInboundDialAddress(PeerId sender, String embeddedAddress, String purpose) {
+        Function<PeerId, PeerRoute> lookup = routeLookup;
+        PeerRoute verifiedRoute = lookup != null ? lookup.apply(sender) : null;
+        return dialPolicy.filterPreferred(
+                sender,
+                verifiedRoute != null ? verifiedRoute.directMultiaddr() : null,
+                embeddedAddress,
+                purpose);
+    }
+
+    private boolean isRelayMismatch(String contactRelayMultiaddr) {
+        if (contactRelayMultiaddr == null || contactRelayMultiaddr.isBlank()) {
+            return false;
+        }
+        String ownRelay = activeRelayMultiaddr();
+        return ownRelay != null && MultiaddrPeerIds.isDistinctRelayPeer(contactRelayMultiaddr, ownRelay);
     }
 
     private Object cryptoLockFor(String peerIdValue) {
@@ -1065,11 +1524,19 @@ public final class SessionManager implements AutoCloseable {
         };
     }
 
-    private void ackIfSpooled(long spoolId) {
+    private void ackIfSpooled(long spoolId, RelayController ackOverrideController) {
         if (spoolId <= 0 || closing) {
             return;
         }
-        RelaySession session = relaySession;
+        if (ackOverrideController != null) {
+            try {
+                ackOverrideController.send(RelayFrame.ack(spoolId));
+            } catch (RuntimeException e) {
+                log.debug("failed to send foreign relay ACK for spoolId {}: {}", spoolId, e.getMessage());
+            }
+            return;
+        }
+        RelaySession session = currentRelaySession();
         if (session != null) {
             session.sendAck(spoolId);
         }
@@ -1088,85 +1555,28 @@ public final class SessionManager implements AutoCloseable {
         return false;
     }
 
-    private void quarantineMessageOnInboundThread(PeerId sender, DispatchedMessage dispatched, long spoolId) {
-        long now = System.currentTimeMillis();
-        String key = sender.value();
-        PeerQuarantine quarantine = inboundQuarantines.get(key);
-        if (quarantine == null) {
-            quarantine = new PeerQuarantine(now);
-            inboundQuarantines.put(key, quarantine);
-            long delayMs = Math.max(1L, quarantineTtl.toMillis() + 5L);
-            quarantineScheduler.schedule(() -> inboundExecutor.submit(this::expireQuarantinesOnInboundThread),
-                    delayMs, TimeUnit.MILLISECONDS);
-        }
-        if (quarantine.messages.size() >= maxQuarantinedMessagesPerPeer) {
-            System.err.println("[session-manager] quarantine capacity (" + maxQuarantinedMessagesPerPeer
-                    + ") reached for provisional peer " + sender + "; dropping message");
-            ackIfSpooled(spoolId);
-            return;
-        }
-        quarantine.messages.addLast(new QuarantinedEnvelope(dispatched, spoolId));
-    }
-
     private void expireQuarantinesOnInboundThread() {
-        if (inboundQuarantines.isEmpty() || !(signalStore instanceof ProvisionalIdentityStore provisionalStore)) {
-            return;
-        }
-        long cutoffMs = System.currentTimeMillis() - quarantineTtl.toMillis();
-        var it = inboundQuarantines.entrySet().iterator();
-        while (it.hasNext()) {
-            var entry = it.next();
-            if (entry.getValue().firstQueuedAtEpochMs <= cutoffMs) {
-                String peerIdValue = entry.getKey();
-                PeerQuarantine expired = entry.getValue();
-                it.remove();
-                PeerId peerId = PeerId.of(peerIdValue);
-                SignalProtocolAddress remote = new SignalProtocolAddress(peerIdValue, 1);
-                peerCapabilities.remove(peerIdValue);
-                boolean removed;
-                synchronized (cryptoLockFor(peerIdValue)) {
-                    removed = provisionalStore.deleteIdentityAndSessionIfProvisional(remote);
-                }
-                for (QuarantinedEnvelope qe : expired.messages) {
-                    ackIfSpooled(qe.spoolId);
-                }
-                if (removed) {
-                    emit(listener::onNetworkStatusChanged);
-                }
-                System.err.println("[session-manager] discarded expired F-5 quarantine and provisional identity for " + peerId);
-            }
-        }
+        ProvisionalIdentityStore provisionalStore =
+                signalStore instanceof ProvisionalIdentityStore store ? store : null;
+        inboundQuarantine.sweepExpired(
+                provisionalStore,
+                this::cryptoLockFor,
+                peerCapabilities::remove,
+                this::ackIfSpooled,
+                () -> emit(listener::onNetworkStatusChanged));
     }
 
     private void rejectProvisionalPeer(PeerId sender, SignalProtocolAddress remote,
                                        ProvisionalIdentityStore provisionalStore, String reason) {
-        PeerQuarantine removedQueue = inboundQuarantines.remove(sender.value());
-        peerCapabilities.remove(sender.value());
-        boolean removed;
-        synchronized (cryptoLockFor(sender.value())) {
-            removed = provisionalStore.deleteIdentityAndSessionIfProvisional(remote);
-        }
-        if (removedQueue != null) {
-            for (QuarantinedEnvelope qe : removedQueue.messages) {
-                ackIfSpooled(qe.spoolId);
-            }
-        }
-        if (removed) {
-            emit(listener::onNetworkStatusChanged);
-        }
-        System.err.println("[session-manager] REJECTED provisional peer " + sender + ": " + reason);
-    }
-
-    private record QuarantinedEnvelope(DispatchedMessage message, long spoolId) {
-    }
-
-    private static final class PeerQuarantine {
-        final long firstQueuedAtEpochMs;
-        final Deque<QuarantinedEnvelope> messages = new ArrayDeque<>();
-
-        PeerQuarantine(long firstQueuedAtEpochMs) {
-            this.firstQueuedAtEpochMs = firstQueuedAtEpochMs;
-        }
+        inboundQuarantine.rejectPeer(
+                sender,
+                remote,
+                provisionalStore,
+                reason,
+                this::cryptoLockFor,
+                peerCapabilities::remove,
+                this::ackIfSpooled,
+                () -> emit(listener::onNetworkStatusChanged));
     }
 
     /**
@@ -1180,7 +1590,7 @@ public final class SessionManager implements AutoCloseable {
             try {
                 listenerCall.run();
             } catch (Exception e) {
-                System.err.println("[session-manager] DaemonEventListener threw: " + e);
+                log.warn("DaemonEventListener threw", e);
             }
         });
     }
@@ -1191,6 +1601,7 @@ public final class SessionManager implements AutoCloseable {
         quarantineScheduler.shutdownNow();
         inboundExecutor.shutdown();
         eventExecutor.shutdown();
+        fileHashingExecutor.shutdownNow();
         try {
             inboundExecutor.awaitTermination(2, TimeUnit.SECONDS);
         } catch (InterruptedException e) {
@@ -1200,7 +1611,7 @@ public final class SessionManager implements AutoCloseable {
             try {
                 closeable.close();
             } catch (Exception e) {
-                System.err.println("[session-manager] error closing file transfer handler: " + e);
+                log.warn("error closing file transfer handler", e);
             }
         }
         if (outbound != null) {
@@ -1212,7 +1623,7 @@ public final class SessionManager implements AutoCloseable {
         try {
             network.stop();
         } catch (Exception e) {
-            System.err.println("[session-manager] error stopping network: " + e);
+            log.warn("error stopping network", e);
         }
     }
 }

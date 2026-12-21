@@ -11,28 +11,35 @@ import com.p2pchat.daemon.contact.InviteCodeCodec;
 import com.p2pchat.daemon.crypto.PreKeyManager;
 import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
-import com.p2pchat.daemon.discovery.DiscoveryClient;
+import com.p2pchat.daemon.discovery.DiscoveryClientPool;
 import com.p2pchat.daemon.discovery.DiscoveryPublisher;
+import com.p2pchat.daemon.relay.RelayManager;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.daemon.rpc.JsonRpcRouter;
 import com.p2pchat.daemon.session.DefaultFileTransferHandler;
 import com.p2pchat.daemon.session.FileTransferHandler;
 import com.p2pchat.daemon.session.ForwardingDaemonEventListener;
+import com.p2pchat.daemon.session.OutboxWorker;
 import com.p2pchat.daemon.session.SessionManager;
 import com.p2pchat.daemon.ws.DaemonWebSocketServer;
 import com.p2pchat.daemon.ws.RpcAuthToken;
+import com.p2pchat.discovery.DiscoveryHandles;
 import com.p2pchat.discovery.DiscoveryRecord;
 import com.p2pchat.discovery.DiscoveryRecordCodec;
 import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.identity.Identity;
 import com.p2pchat.identity.IdentityService;
 import com.p2pchat.identity.JavaIdentityService;
+import com.p2pchat.model.security.VaultKeyManager;
 import com.p2pchat.network.DialableAddressResolver;
+import com.p2pchat.network.ForeignRelayPool;
 import com.p2pchat.network.Libp2pNetworkService;
 import com.p2pchat.network.PeerNetworkService;
 import com.p2pchat.storage.SqliteDatabase;
 import com.p2pchat.storage.SqliteStorageService;
 import com.p2pchat.storage.StorageService;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -41,37 +48,67 @@ import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.List;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
- * The daemon's real entry point (pre-m6h-hardening-plan.md A-4e / M6h): a composition root that
- * builds every component, wires them together, and runs until interrupted. Unlike the milestone
- * demo {@code Main}s, it takes no positional arguments; everything comes from {@link ConfigLoader}.
+ * Production composition root for {@code node-daemon}.
  *
- * <p><b>Phases</b>, in order, each logged: load config, open identity and storage, start the
- * network (the relay dial happens in the background and never blocks this), build the discovery
- * client/publisher, build the JSON-RPC router and WebSocket server, announce, then wait.
- * Anything started is registered for shutdown, so a failure part-way through, or Ctrl+C, releases
- * everything that was acquired, in reverse order.
- *
- * <p><b>Deliberate v1 simplifications</b>, each tracked in the hardening plan rather than hidden:
- * <ul>
- *   <li>First run creates the identity automatically from {@code identity.displayName} (default
- *       "anonymous"); the "start uninitialized, create over RPC" flow is F-11a.
- *   <li>Pre-key lifecycle (F-9): {@link PreKeyManager} maintains a 20-key OPK pool, tops up below
- *       the low-water mark (cooldown rate-limited), and rotates signed/Kyber pre-keys every 7 days
- *       (with 30-day retention).
- *   <li>Exactly one relay is used (the first configured); an invite's own discovery address
- *       ({@code d}) is not yet honoured: lookups always go to the configured relay (A-4d item 1,
- *       A-4b).
- *   <li>Logging is {@code System.out} with a {@code [daemon]} prefix; a logging framework is F-11d.
- * </ul>
+ * <p>Loads configuration via {@link ConfigLoader}, starts the authenticated loopback WebSocket
+ * JSON-RPC v1 server and HTTP {@code /health} endpoint, and transitions cleanly across
+ * {@code UNINITIALIZED} (fresh data dir awaiting {@code identity.create}), {@code LOCKED}
+ * (passphrase-protected key vault awaiting {@code vault.unlock}), and {@code READY} (active
+ * libp2p host, {@link RelayManager}, {@link ForeignRelayPool}, {@link DiscoveryPublisher},
+ * {@link PreKeyManager}, {@link OutboxWorker}, and {@link SessionManager}).
  */
 public final class DaemonMain {
 
     /** The WebSocket path from architecture-spec §7: {@code ws://127.0.0.1:<port>/v1?token=...}. */
     static final String RPC_PATH = "/v1";
 
+    private static volatile Logger log;
+
     private DaemonMain() {
+    }
+
+    /** Clean lifecycle handle for both {@link #main} and programmatic integration/E2E tests. */
+    static final class RunningDaemon implements AutoCloseable {
+        private final JsonRpcRouter router;
+        private final DaemonWebSocketServer rpcServer;
+        private final AutoCloseable shutdownAction;
+        private volatile SessionManager sessionManager;
+        private volatile RelayManager relayManager;
+        private volatile OutboxWorker outboxWorker;
+
+        RunningDaemon(JsonRpcRouter router, DaemonWebSocketServer rpcServer, AutoCloseable shutdownAction) {
+            this.router = router;
+            this.rpcServer = rpcServer;
+            this.shutdownAction = shutdownAction;
+        }
+
+        JsonRpcRouter router() {
+            return router;
+        }
+
+        DaemonWebSocketServer rpcServer() {
+            return rpcServer;
+        }
+
+        SessionManager sessionManager() {
+            return sessionManager;
+        }
+
+        RelayManager relayManager() {
+            return relayManager;
+        }
+
+        OutboxWorker outboxWorker() {
+            return outboxWorker;
+        }
+
+        @Override
+        public void close() throws Exception {
+            shutdownAction.close();
+        }
     }
 
     public static void main(String[] args) {
@@ -98,160 +135,353 @@ public final class DaemonMain {
             return 2;
         }
 
-        Deque<AutoCloseable> resources = new ArrayDeque<>();
-        AtomicBoolean shutDown = new AtomicBoolean();
-        Runnable shutdown = () -> {
-            if (!shutDown.compareAndSet(false, true)) {
-                return;
-            }
-            log("shutting down");
-            while (!resources.isEmpty()) {
-                try {
-                    resources.pop().close();
-                } catch (Exception e) {
-                    System.err.println("[daemon] error while shutting down: " + e);
-                }
-            }
-        };
-        Runtime.getRuntime().addShutdownHook(new Thread(shutdown, "daemon-shutdown"));
-
+        System.setProperty("p2pchat.logDir", loaded.config().dataDir().resolve("logs").toString());
+        Logger logger = logger();
+        RunningDaemon daemon;
         try {
-            runDaemon(loaded, resources);
+            daemon = startLoaded(loaded, logger);
         } catch (Exception e) {
-            System.err.println("[daemon] fatal: " + e);
-            shutdown.run();
+            logger.error("fatal startup failure", e);
             return 1;
         }
+
+        Thread shutdownThread = new Thread(() -> {
+            try {
+                daemon.close();
+            } catch (Exception e) {
+                logger.error("error while shutting down", e);
+            }
+        }, "daemon-shutdown");
+        Runtime.getRuntime().addShutdownHook(shutdownThread);
 
         try {
             Thread.currentThread().join(); // run until the JVM is told to stop
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
         }
-        shutdown.run();
+        try {
+            Runtime.getRuntime().removeShutdownHook(shutdownThread);
+        } catch (IllegalStateException ignored) {
+            // JVM shutdown already in progress
+        }
+        try {
+            daemon.close();
+        } catch (Exception e) {
+            logger.error("error while shutting down", e);
+        }
         return 0;
     }
 
-    private static void runDaemon(ConfigLoader.Loaded loaded, Deque<AutoCloseable> resources) throws Exception {
-        DaemonConfig config = loaded.config();
-        Path dataDir = config.dataDir();
+    static RunningDaemon startLoaded(ConfigLoader.Loaded loaded) throws Exception {
+        System.setProperty("p2pchat.logDir", loaded.config().dataDir().resolve("logs").toString());
+        return startLoaded(loaded, logger());
+    }
 
-        // Phase 1: configuration
-        log("configuration: " + loaded.configFile() + (loaded.createdDefaultFile() ? " (created with defaults)" : ""));
-        for (String warning : loaded.warnings()) {
-            log("warning: " + warning);
-        }
-        log("data directory: " + dataDir);
-        Files.createDirectories(dataDir);
+    private static RunningDaemon startLoaded(ConfigLoader.Loaded loaded, Logger logger) throws Exception {
+        Deque<AutoCloseable> resources = new ArrayDeque<>();
+        Object resourcesLock = new Object();
+        AtomicReference<DaemonWebSocketServer> rpcServerRef = new AtomicReference<>();
+        AtomicBoolean shutDown = new AtomicBoolean();
+        AutoCloseable shutdown = () -> {
+            if (!shutDown.compareAndSet(false, true)) {
+                return;
+            }
+            logger.info("shutting down");
+            DaemonWebSocketServer server = rpcServerRef.getAndSet(null);
+            if (server != null) {
+                try {
+                    server.close();
+                } catch (Exception e) {
+                    logger.warn("error while closing RPC server", e);
+                }
+            }
+            synchronized (resourcesLock) {
+                while (!resources.isEmpty()) {
+                    try {
+                        resources.pop().close();
+                    } catch (Exception e) {
+                        logger.warn("error while closing daemon resource", e);
+                    }
+                }
+            }
+        };
 
-        // Phase 2: identity and storage
-        IdentityService identityService = new JavaIdentityService(dataDir);
-        Identity identity;
-        if (identityService.hasIdentity()) {
-            identity = identityService.loadIdentity();
-        } else {
-            identity = identityService.createIdentity(config.displayName());
-            log("created a new identity for \"" + identity.displayName() + "\"");
+        try {
+            DaemonConfig config = loaded.config();
+            Path dataDir = config.dataDir();
+
+            // Phase 1: configuration & WebSocket bootstrap
+            logger.info("configuration: {}{}",
+                    loaded.configFile(), loaded.createdDefaultFile() ? " (created with defaults)" : "");
+            for (String warning : loaded.warnings()) {
+                logger.warn("config warning: {}", warning);
+            }
+            logger.info("data directory: {}", dataDir);
+            Files.createDirectories(dataDir);
+            Files.createDirectories(config.tokenFile().toAbsolutePath().getParent());
+
+            ForwardingDaemonEventListener listener = new ForwardingDaemonEventListener();
+            JavaIdentityService identityService = new JavaIdentityService(dataDir);
+            AtomicReference<RunningDaemon> runningRef = new AtomicReference<>();
+            AtomicReference<JsonRpcRouter> routerRef = new AtomicReference<>();
+
+            boolean hasIdentity = identityService.hasIdentity();
+            boolean startLocked = hasIdentity
+                    && VaultKeyManager.isPassphraseProtected(dataDir)
+                    && (loaded.vaultPassphrase() == null || loaded.vaultPassphrase().isEmpty());
+
+            JsonRpcRouter router;
+            if (startLocked) {
+                router = JsonRpcRouter.locked(identityService, dataDir, vaultMasterKey -> {
+                    identityService.setVaultMasterKey(vaultMasterKey);
+                    Identity existing = identityService.loadIdentity();
+                    return initializeReadyRuntime(config, dataDir, existing, vaultMasterKey, listener,
+                            routerRef.get(), runningRef, resources, resourcesLock, logger);
+                });
+            } else {
+                router = JsonRpcRouter.uninitialized(identityService, dataDir, identity -> {
+                    byte[] vaultMasterKey = VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir);
+                    identityService.setVaultMasterKey(vaultMasterKey);
+                    return initializeReadyRuntime(config, dataDir, identity, vaultMasterKey, listener,
+                            routerRef.get(), runningRef, resources, resourcesLock, logger);
+                });
+            }
+            router.setConfiguredDefaultDisplayName(config.displayName());
+            routerRef.set(router);
+            listener.setDelegate(router);
+
+            String token = RpcAuthToken.generateAndPersist(config.tokenFile());
+            DaemonWebSocketServer rpcServer = new DaemonWebSocketServer(
+                    RPC_PATH,
+                    router,
+                    config.allowedOrigins(),
+                    token,
+                    () -> "{\"status\":\"ok\",\"state\":\"" + router.lifecycleState().name() + "\"}");
+            rpcServerRef.set(rpcServer);
+            router.attachEventBroadcaster(rpcServer::broadcast);
+
+            RunningDaemon running = new RunningDaemon(router, rpcServer, shutdown);
+            runningRef.set(running);
+
+            if (hasIdentity) {
+                if (startLocked) {
+                    logger.info("daemon starting in LOCKED state — call vault.unlock over RPC to unlock key vault");
+                } else {
+                    byte[] vaultMasterKey = VaultKeyManager.isPassphraseProtected(dataDir)
+                            ? VaultKeyManager.unlockWithPassphrase(dataDir, loaded.vaultPassphrase().toCharArray())
+                            : VaultKeyManager.loadOrCreateUnlockedMasterKey(dataDir);
+                    identityService.setVaultMasterKey(vaultMasterKey);
+                    router.setActiveVaultMasterKey(vaultMasterKey);
+                    Identity existing = identityService.loadIdentity();
+                    initializeReadyRuntime(config, dataDir, existing, vaultMasterKey, listener, router,
+                            runningRef, resources, resourcesLock, logger);
+                }
+            } else {
+                logger.info("daemon starting in UNINITIALIZED state — call identity.create over RPC to initialize");
+            }
+
+            rpcServer.start(config.rpcPort());
+            logger.info("RPC: ws://127.0.0.1:{}{} (token in {})", config.rpcPort(), RPC_PATH, config.tokenFile());
+            logger.info("{} ready. Press Ctrl+C to stop.", router.lifecycleState().name());
+            return running;
+        } catch (Exception e) {
+            shutdown.close();
+            throw e;
         }
-        byte[] identitySeed = identityService.rawPrivateKeySeed();
+    }
+
+    private static com.p2pchat.model.PeerId initializeReadyRuntime(
+            DaemonConfig config,
+            Path dataDir,
+            Identity identity,
+            byte[] vaultMasterKey,
+            ForwardingDaemonEventListener listener,
+            JsonRpcRouter router,
+            AtomicReference<RunningDaemon> runningRef,
+            Deque<AutoCloseable> resources,
+            Object resourcesLock,
+            Logger logger) throws Exception {
+        byte[] identitySeed = new JavaIdentityService(dataDir, vaultMasterKey).rawPrivateKeySeed();
         byte[] rawPublicKey = Ed25519RecordKeys.rawPublicKeyFromX509(identity.publicKey());
 
-        SignalIdentity signalIdentity = SignalIdentityVault.loadOrCreate(dataDir);
+        SignalIdentity signalIdentity = SignalIdentityVault.loadOrCreate(dataDir, vaultMasterKey);
+        router.setActiveVaultMasterKey(vaultMasterKey);
         SqliteDatabase database = SqliteDatabase.openOrCreate(dataDir);
-        resources.push(database);
+        pushResource(resources, resourcesLock, database);
         var signalStore = new SynchronizedSignalProtocolStore(
                 new SqliteSignalProtocolStore(database, signalIdentity.keyPair(), signalIdentity.registrationId()));
         StorageService storage = new SqliteStorageService(database);
 
-        // Phase 3: network and sessions. SessionManager.start never blocks on the relay (A-4c).
         PeerNetworkService network = new Libp2pNetworkService();
-        ForwardingDaemonEventListener listener = new ForwardingDaemonEventListener();
-        FileTransferHandler fileTransferHandler = new DefaultFileTransferHandler(storage, listener,
+        DefaultFileTransferHandler defaultFileTransferHandler = new DefaultFileTransferHandler(storage, listener,
                 DefaultFileTransferHandler.DEFAULT_OUTGOING_TRANSFER_TTL, config.maxAcceptedFileSizeBytes());
+        FileTransferHandler fileTransferHandler = defaultFileTransferHandler;
         SessionManager sessions = new SessionManager(network, storage, signalStore, fileTransferHandler, listener);
+        AtomicReference<OutboxWorker> outboxRef = new AtomicReference<>();
+        RelayManager relayManager = new RelayManager(
+                network,
+                config.relays(),
+                storage,
+                sessions.relayDownstreamHandler(),
+                sessions::handleStoredAck,
+                () -> {
+                    listener.onNetworkStatusChanged();
+                    OutboxWorker worker = outboxRef.get();
+                    if (worker != null && sessions.isRelayConnected()) {
+                        worker.onRelayConnected();
+                    }
+                },
+                () -> { },
+                RelayManager.DEFAULT_CONNECT_TIMEOUT,
+                Duration.ofSeconds(config.failoverAfterSeconds()),
+                DaemonMain::log);
 
-        String relay = config.primaryRelay();
         PreKeyManager preKeyManager = new PreKeyManager(signalStore);
-        if (relay != null) {
-            // F-9: ensure the OPK pool, signed EC pre-key, and Kyber last-resort pre-key exist
-            // before accepting connections; idempotent across restarts and republishes.
+        if (relayManager.hasConfiguredRelays()) {
             preKeyManager.ensurePoolReadyAndEncode();
         }
 
-        sessions.start(config.listenPort(), identitySeed, relay);
-        resources.push(sessions::close);
+        sessions.start(config.listenPort(), identitySeed,
+                relayManager.hasConfiguredRelays()
+                        ? (java.util.function.Supplier<com.p2pchat.network.RelaySession>) relayManager::activeSession
+                        : null);
+        pushResource(resources, resourcesLock, sessions::close);
+        ForeignRelayPool foreignRelayPool = new ForeignRelayPool(
+                network, sessions::handleStoredAck, sessions::handleForeignRelayDeliveredFrame);
+        sessions.setForeignRelayPool(foreignRelayPool);
+        pushResource(resources, resourcesLock, foreignRelayPool);
+        pushResource(resources, resourcesLock, relayManager);
         String ownAddress = DialableAddressResolver.resolve(network.listenAddresses());
-        log("peer id: " + sessions.localPeerId().value());
+        logger.info("peer id: {}", sessions.localPeerId().value());
 
-        // Phase 4: discovery (only meaningful with a relay, which hosts the discovery service)
-        DiscoveryClient discovery = null;
+        DiscoveryClientPool discoveryPool = new DiscoveryClientPool(
+                network::connectToDiscovery, Duration.ofSeconds(3), Duration.ofSeconds(3));
+        pushResource(resources, resourcesLock, discoveryPool);
+
         DiscoveryPublisher publisher = null;
-        if (relay != null) {
-            discovery = new DiscoveryClient(relay, network::connectToDiscovery,
-                    Duration.ofSeconds(3), Duration.ofSeconds(3));
-            resources.push(discovery);
+        if (relayManager.hasConfiguredRelays()) {
             Duration ttl = Duration.ofHours(config.recordTtlHours());
-            publisher = new DiscoveryPublisher(discovery, () -> {
+            DiscoveryPublisher.PublishTarget publishTarget = new DiscoveryPublisher.PublishTarget() {
+                @Override
+                public String targetAddress() {
+                    return relayManager.activeRelay();
+                }
+
+                @Override
+                public java.util.concurrent.CompletableFuture<Void> publish(byte[] signedRecord) {
+                    return discoveryPool.publish(relayManager.activeRelay(), signedRecord);
+                }
+            };
+            publisher = new DiscoveryPublisher(publishTarget, () -> {
+                String activeRelay = relayManager.activeRelay();
+                if (activeRelay == null) {
+                    throw new IllegalStateException("no active relay selected yet");
+                }
                 byte[] poolBytes = preKeyManager.ensurePoolReadyAndEncode();
                 long sequence = storage.nextDaemonSequence("discovery.sequence");
                 long now = System.currentTimeMillis();
                 DiscoveryRecord record = new DiscoveryRecord(
-                        List.of(ownAddress), poolBytes, relay, now + ttl.toMillis(), sequence, now);
-                return DiscoveryRecordCodec.encodeSigned(record, rawPublicKey, identitySeed);
+                        List.of(ownAddress), poolBytes, activeRelay, now + ttl.toMillis(), sequence, now);
+                String localHandle = DiscoveryHandles.normalizeOrNull(storage.getDaemonState("identity.handle"));
+                var extensions = DiscoveryHandles.buildExtensions(localHandle, identity.displayName());
+                return DiscoveryRecordCodec.encodeSigned(record, rawPublicKey, identitySeed, extensions);
             }, Duration.ofHours(config.refreshHours()), Duration.ofSeconds(2), Duration.ofSeconds(60),
-                    DaemonMain::log);
-            resources.push(publisher);
+                    DaemonMain::log, listener::onNetworkStatusChanged);
+            pushResource(resources, resourcesLock, publisher);
             DiscoveryPublisher publisherForHook = publisher;
             sessions.setPreKeyConsumedHook(
                     () -> preKeyManager.maybeReplenishAfterConsume(publisherForHook::requestPublish));
-            // The relay's registry is in memory: when our relay session (re)connects, our record may
-            // be gone, so republish immediately instead of waiting for the next refresh.
-            listener.setNetworkStatusHook(() -> {
-                if (sessions.isRelayConnected()) {
-                    publisherForHook.requestPublish();
-                }
-            });
+            relayManager.setOnRelayChanged(publisherForHook::requestPublish);
+            relayManager.startAsync();
             publisher.start();
         } else {
-            log("no relay configured: running direct-only. Adding contacts needs a relay's discovery "
-                    + "service, so contacts.add will report NO_DISCOVERY_SERVER until one is configured.");
+            relayManager.startAsync();
+            logger.info("no relay configured: running direct-only");
         }
 
-        // Phase 5: JSON-RPC
         PeerRoutingTable routingTable = new PeerRoutingTable(storage);
-        DiscoveryClient lookupClient = discovery;
-        ContactService contactService = new ContactService(
-                targetPeerId -> lookupClient != null
-                        ? lookupClient.lookup(targetPeerId)
-                        : java.util.concurrent.CompletableFuture.failedFuture(
-                                new IllegalStateException("no relay (discovery server) configured")),
-                storage, routingTable, relay);
-        JsonRpcRouter router = new JsonRpcRouter(
-                identityService, dataDir, sessions, network, storage, routingTable, contactService);
-        router.setInviteDiscoveryAddress(relay);
-        listener.setDelegate(router);
+        sessions.setRouteLookup(routingTable::get);
+        ContactService contactService = ContactService.withDynamicRelay(
+                discoveryPool::lookup,
+                storage,
+                routingTable,
+                relayManager::activeRelay,
+                ContactService.DEFAULT_LOOKUP_TIMEOUT,
+                System::currentTimeMillis);
+        contactService.setOwnPeerId(sessions.localPeerId());
+        pushResource(resources, resourcesLock, contactService);
 
-        Files.createDirectories(config.tokenFile().toAbsolutePath().getParent());
-        String token = RpcAuthToken.generateAndPersist(config.tokenFile());
-        DaemonWebSocketServer rpcServer =
-                new DaemonWebSocketServer(RPC_PATH, router, config.allowedOrigins(), token);
-        router.attachEventBroadcaster(rpcServer::broadcast);
-        rpcServer.start(config.rpcPort());
-        resources.push(rpcServer);
+        OutboxWorker outboxWorker = new OutboxWorker(
+                storage, sessions, routingTable, listener, contactService::refreshRoute, DaemonMain::log);
+        outboxRef.set(outboxWorker);
+        pushResource(resources, resourcesLock, outboxWorker);
+        sessions.setSessionEstablishedHook(outboxWorker::triggerNow);
+        outboxWorker.start();
+        if (sessions.isRelayConnected()) {
+            outboxWorker.onRelayConnected();
+        }
 
-        // Phase 6: announce
+        java.util.concurrent.ScheduledExecutorService transferHousekeeper =
+                java.util.concurrent.Executors.newSingleThreadScheduledExecutor(r -> {
+                    Thread thread = new Thread(r, "file-transfer-housekeeper");
+                    thread.setDaemon(true);
+                    return thread;
+                });
+        transferHousekeeper.scheduleWithFixedDelay(() -> {
+            try {
+                defaultFileTransferHandler.expirePendingOffers();
+                defaultFileTransferHandler.retryStalledIncomingWindows(15_000L, 4);
+            } catch (Exception e) {
+                logger.debug("file-transfer housekeeping sweep error", e);
+            }
+        }, 15L, 15L, java.util.concurrent.TimeUnit.SECONDS);
+        pushResource(resources, resourcesLock, transferHousekeeper::shutdownNow);
+
+        router.setInviteDiscoveryAddressSupplier(relayManager::activeRelay);
+        router.setRelayStatusSupplier(relayManager::status);
+        router.setLastDiscoveryPublishMillisSupplier(
+                publisher != null ? publisher::lastSuccessMillis : () -> 0L);
+        if (publisher != null) {
+            router.setDiscoveryRepublishTrigger(publisher::requestPublish);
+        }
+        router.completeInitialization(sessions, network, storage, routingTable, contactService, outboxWorker);
+
+        RunningDaemon running = runningRef.get();
+        if (running != null) {
+            running.sessionManager = sessions;
+            running.relayManager = relayManager;
+            running.outboxWorker = outboxWorker;
+        }
+
+        String initialRelay = relayManager.activeRelay();
         String inviteCode = InviteCodeCodec.encode(
-                new InviteCode(sessions.localPeerId(), relay, identity.displayName()));
-        log("display name: " + identity.displayName());
-        log("listening on: " + ownAddress);
-        log(relay != null ? "relay: " + relay + " (connecting in the background)" : "relay: none (direct-only)");
-        log("RPC: ws://127.0.0.1:" + config.rpcPort() + RPC_PATH + "  (token in " + config.tokenFile() + ")");
-        log("invite code: " + inviteCode);
-        log("ready. Press Ctrl+C to stop.");
+                new InviteCode(sessions.localPeerId(), initialRelay, identity.displayName()));
+        logger.info("display name: {}", identity.displayName());
+        logger.info("listening on: {}", ownAddress);
+        logger.info(initialRelay != null
+                ? "relay: {} (connecting in background)"
+                : "relay: none (direct-only)", initialRelay);
+        logger.info("invite code: {}", inviteCode);
+        return sessions.localPeerId();
+    }
+
+    private static void pushResource(Deque<AutoCloseable> resources, Object lock, AutoCloseable closeable) {
+        synchronized (lock) {
+            resources.push(closeable);
+        }
+    }
+
+    private static Logger logger() {
+        Logger current = log;
+        if (current == null) {
+            current = LoggerFactory.getLogger(DaemonMain.class);
+            log = current;
+        }
+        return current;
     }
 
     private static void log(String message) {
-        System.out.println("[daemon] " + message);
+        logger().info("{}", message);
     }
 
     private static void printUsage() {
@@ -264,9 +494,10 @@ public final class DaemonMain {
                   --rpc-port <n>        JSON-RPC WebSocket port on 127.0.0.1 (default 9400)
                   --relay <multiaddr>   relay to use, e.g. /ip4/1.2.3.4/tcp/9100/p2p/12D3Koo...
                                         (overrides the config file's relay list)
+                  --vault-passphrase <p> optional passphrase to unlock a passphrase-protected vault at startup
                   -h, --help            show this help
 
-                Environment: P2PCHAT_CONFIG, P2PCHAT_DATA_DIR.
+                Environment: P2PCHAT_CONFIG, P2PCHAT_DATA_DIR, P2PCHAT_VAULT_PASSPHRASE.
                 Precedence: command-line flag > environment variable > config file > default.
                 """);
     }

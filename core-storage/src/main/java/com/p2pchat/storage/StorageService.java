@@ -1,11 +1,14 @@
 package com.p2pchat.storage;
 
 import com.p2pchat.model.PeerId;
+import com.p2pchat.storage.model.BlockedPeer;
 import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.Conversation;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.MessageHistoryPage;
+import com.p2pchat.storage.model.OutboxEntry;
 import com.p2pchat.storage.model.Pagination;
 import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
@@ -63,6 +66,13 @@ public interface StorageService {
     /** Returns messages in a conversation, oldest first, after {@code page}'s cursor (or from the start, if null/blank), up to {@code page}'s limit. */
     List<Message> queryMessages(String conversationId, Pagination page);
 
+    /**
+     * F-11c: returns the newest {@code limit} messages (or up to {@code limit} messages strictly older
+     * than {@code beforeHlcTimestamp} when provided), ordered ascending for display, plus
+     * {@code nextBefore} when older messages remain.
+     */
+    MessageHistoryPage queryMessagesBefore(String conversationId, String beforeHlcTimestamp, int limit);
+
     /** Inserts a contact. */
     void saveContact(Contact contact);
 
@@ -95,6 +105,23 @@ public interface StorageService {
      * if no file transfer record with this ID exists.
      */
     TransferState getTransferState(String transferId);
+
+    /** Updates the destination {@code local_path} recorded on a {@code file_transfers} row once accepted. */
+    default void updateTransferLocalPath(String transferId, String localPath) {
+    }
+
+    /** Loads a single persisted {@link FileTransfer} by id, or {@code null} if absent. */
+    default FileTransfer getFileTransfer(String transferId) {
+        return null;
+    }
+
+    /**
+     * Lists persisted {@link FileTransfer} rows ordered chronologically ({@code created_at ASC}),
+     * filtered to {@code conversationId} when non-null or across all conversations when {@code null}.
+     */
+    default List<FileTransfer> listFileTransfers(String conversationId) {
+        return List.of();
+    }
 
     /**
      * Resets chunk tracking and transfer state for {@code transferId} — deletes all rows from
@@ -232,6 +259,57 @@ public interface StorageService {
     Contact getContact(PeerId peerId);
 
     /**
+     * Updates the safety-number verification flag on an existing contact.
+     *
+     * @return {@code true} if a contact row existed for {@code peerId}, {@code false} otherwise.
+     */
+    default boolean setContactVerified(PeerId peerId, boolean verified) {
+        throw new UnsupportedOperationException("setContactVerified not implemented");
+    }
+
+    /**
+     * Updates an existing contact's display name when non-blank, preserving {@code verified} and {@code added_at}.
+     */
+    default void updateContactDisplayName(PeerId peerId, String displayName) {
+        // optional default no-op for lightweight test doubles
+    }
+
+    /** Adds or updates a peer on the persistent blocklist. */
+    default void blockPeer(PeerId peerId, String reason, long blockedAt) {
+        throw new UnsupportedOperationException("blockPeer not implemented");
+    }
+
+    /** Removes a peer from the persistent blocklist; returns {@code true} if the peer was blocked. */
+    default boolean unblockPeer(PeerId peerId) {
+        return false;
+    }
+
+    /** Returns {@code true} if {@code peerId} is currently on the persistent blocklist. */
+    default boolean isPeerBlocked(PeerId peerId) {
+        return false;
+    }
+
+    /** Lists all currently blocked peers ordered by {@code blocked_at DESC}. */
+    default List<BlockedPeer> listBlockedPeers() {
+        return List.of();
+    }
+
+    /**
+     * Clears cached pre-key bundle bytes and discovery sequence watermark for {@code peerId} so a
+     * fresh discovery lookup after a remote device reinstall/session reset can accept sequence 1.
+     */
+    default void clearPeerPreKeyBundle(PeerId peerId) {
+    }
+
+    /**
+     * Reschedules all pending/failed outbox entries for {@code targetPeerId} (including previously
+     * held {@code UNTRUSTED_IDENTITY} entries) after an explicit user-authorized session reset.
+     */
+    default int rescheduleAllOutboxForPeer(PeerId targetPeerId, long dueAtMillis) {
+        return 0;
+    }
+
+    /**
      * M6g-2: records (or refreshes) what this daemon currently knows about reaching {@code
      * observed.peerId()}. Merge semantics, not a blind overwrite: any field left {@code null} on
      * {@code observed} preserves whatever this daemon already had stored for that field, rather
@@ -267,6 +345,34 @@ public interface StorageService {
      * in {@code daemon_state}. Starts at {@code 1} when {@code key} is absent.
      */
     long nextDaemonSequence(String key);
+
+    /** F-8b: inserts or replaces an outbox retry record for an outbound message. */
+    void saveOutboxEntry(OutboxEntry entry);
+
+    /** F-8b: loads the outbox entry for {@code messageId}, or {@code null} if absent. */
+    OutboxEntry getOutboxEntry(String messageId);
+
+    /** F-8b: lists due outbox entries whose {@code next_attempt_at <= nowMillis}, ordered oldest first. */
+    List<OutboxEntry> listDueOutboxEntries(long nowMillis, int limit);
+
+    /** F-8b: updates attempt count, next scheduled retry timestamp, last error, and {@code SENT} resend count. */
+    void updateOutboxAttempt(String messageId, int attempts, long nextAttemptAt, String lastError, int sentResends);
+
+    /** F-8b / DR-10: marks the outbox entry as confirmed stored/forwarded by the relay ({@code STORED} ack). */
+    void markOutboxRelayStored(String messageId);
+
+    /** F-8b: removes an outbox entry once delivered, expired, or permanently settled. */
+    void deleteOutboxEntry(String messageId);
+
+    /** F-8b: resets due timestamp for unconfirmed {@code SENDING} rows at startup recovery so crashed sends retry immediately. */
+    int rescheduleStuckSendingOnStartup(long dueAtMillis);
+
+    /**
+     * F-8b: accelerates retryable failed/sending outbox entries (excluding {@code Long.MAX_VALUE}
+     * non-retryable holds like {@code UNTRUSTED_IDENTITY} and excluding already-{@code SENT} rows)
+     * so offline-queued messages flush immediately when transport/relay reconnects.
+     */
+    int rescheduleRetryableFailures(long dueAtMillis);
 
     /**
      * Runs {@code work} inside a single SQLite transaction, committing on normal return and rolling

@@ -8,6 +8,7 @@ import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
 import com.p2pchat.storage.model.FileTransfer;
 import com.p2pchat.storage.model.Message;
+import com.p2pchat.storage.model.OutboxEntry;
 import com.p2pchat.storage.model.Pagination;
 import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
@@ -533,5 +534,72 @@ class SqliteStorageServiceTest {
         SqliteStorageService reopened = new SqliteStorageService(database);
         assertThat(reopened.getDaemonState("custom.key")).isEqualTo("custom-val");
         assertThat(reopened.nextDaemonSequence("discovery.sequence")).isEqualTo(3L);
+    }
+
+    @Test
+    void outboxEntryPersistsTracksRelayStoredReschedulesSendingAndDeletesOnDeliveredOrRead() {
+        PeerId bob = new PeerId("peer-bob");
+        storageService.saveConversation(new Conversation("c-outbox", ConversationType.DIRECT, bob.value(), 1000L));
+        storageService.saveMessage(new Message("m-1", "c-outbox", new PeerId("peer-me"), new DeviceId("0"),
+                "0000000000000001000-00001", "text/plain", "hi".getBytes(), DeliveryState.SENDING, 1000L));
+        storageService.saveOutboxEntry(new OutboxEntry("m-1", bob, 0, 10_000L, null, false, 0, 1000L));
+
+        assertThat(storageService.rescheduleStuckSendingOnStartup(1_500L)).isEqualTo(1);
+        assertThat(storageService.listDueOutboxEntries(1_500L, 10)).hasSize(1);
+
+        storageService.updateOutboxAttempt("m-1", 1, 6_000L, "UNREACHABLE", 0);
+        storageService.markOutboxRelayStored("m-1");
+        OutboxEntry stored = storageService.getOutboxEntry("m-1");
+        assertThat(stored.attempts()).isEqualTo(1);
+        assertThat(stored.relayStored()).isTrue();
+        assertThat(stored.lastError()).isEqualTo("UNREACHABLE");
+
+        storageService.updateDeliveryState("m-1", DeliveryState.DELIVERED);
+        assertThat(storageService.getOutboxEntry("m-1")).isNull();
+    }
+
+    @Test
+    void queryMessagesBeforeReturnsNewestAscendingAndPagesBackward() {
+        storageService.saveConversation(new Conversation("c-hist", ConversationType.DIRECT, "peer-bob", 1000L));
+        for (int i = 1; i <= 5; i++) {
+            storageService.saveMessage(new Message(
+                    "m-" + i, "c-hist", new PeerId("peer-me"), new DeviceId("0"),
+                    String.format("000000000000000%04d-0000000000-p", i * 100),
+                    "text/plain", ("msg-" + i).getBytes(), DeliveryState.SENT, i * 100L));
+        }
+
+        var page1 = storageService.queryMessagesBefore("c-hist", null, 3);
+        assertThat(page1.messages()).extracting(Message::messageId).containsExactly("m-3", "m-4", "m-5");
+        assertThat(page1.nextBefore()).isEqualTo(page1.messages().get(0).hlcTimestamp());
+
+        var page2 = storageService.queryMessagesBefore("c-hist", page1.nextBefore(), 3);
+        assertThat(page2.messages()).extracting(Message::messageId).containsExactly("m-1", "m-2");
+        assertThat(page2.nextBefore()).isNull();
+    }
+
+    @Test
+    void listConversationsKeepsActiveChatsAheadOfNewerEmptyConversationsAndHandlesShortHlc() {
+        storageService.saveConversation(new Conversation("c-active", ConversationType.DIRECT, "Active", 100L));
+        storageService.saveConversation(new Conversation("c-brand-new-empty", ConversationType.DIRECT, "Empty", 99_999L));
+        storageService.saveMessage(new Message("m-short", "c-active", new PeerId("sender"), new DeviceId("0"),
+                "1000-1", "text/plain", "hi".getBytes(), DeliveryState.SENT, 1000L));
+
+        assertThat(storageService.listConversations())
+                .extracting(Conversation::conversationId)
+                .containsExactly("c-active", "c-brand-new-empty");
+    }
+
+    @Test
+    void setContactVerifiedAndUpdateDisplayNamePersistChanges() {
+        PeerId peer = new PeerId("peer-verify");
+        assertThat(storageService.setContactVerified(peer, true)).isFalse();
+
+        storageService.saveContact(new Contact(peer, "Old Name", false, 500L));
+        assertThat(storageService.setContactVerified(peer, true)).isTrue();
+        storageService.updateContactDisplayName(peer, "New Name");
+
+        Contact updated = storageService.getContact(peer);
+        assertThat(updated.verified()).isTrue();
+        assertThat(updated.displayName()).isEqualTo("New Name");
     }
 }

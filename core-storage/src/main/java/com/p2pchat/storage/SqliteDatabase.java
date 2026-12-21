@@ -119,12 +119,7 @@ public final class SqliteDatabase implements AutoCloseable {
      * item, not a core-storage one.
      */
     private static void preCreateOwnerOnly(Path dbFile) throws IOException {
-        if (Files.exists(dbFile) || !dbFile.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            return;
-        }
-        Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
-        FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(ownerOnly);
-        Files.createFile(dbFile, attr);
+        com.p2pchat.model.security.SecureFileIO.preCreateOwnerOnly(dbFile);
     }
 
     /**

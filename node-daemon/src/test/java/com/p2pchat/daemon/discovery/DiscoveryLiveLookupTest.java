@@ -85,7 +85,9 @@ class DiscoveryLiveLookupTest {
         PeerRoutingTable routing = new PeerRoutingTable(storage);
         discoveryClient = new DiscoveryClient(relayAddr, clientNet::connectToDiscovery,
                 Duration.ofSeconds(3), Duration.ofSeconds(3));
-        ContactService contactService = new ContactService(discoveryClient::lookup, storage, routing, relayAddr);
+        ContactService contactService = new ContactService(
+                (discoveryAddress, targetPeerId) -> discoveryClient.lookup(targetPeerId),
+                storage, routing, relayAddr);
 
         String userGarbageInvite =
                 "eyJwIjoiMTJEM0tvb1dEZ1IzenBjcDdjZ2pMMXpjUVdrd1hmSGF4cWtmb0g2MkRDOHczOVZENXZuayIsImQiOiIvaXA2Lzo6L3RjcC85MTAwL3AycC8xMkQzS29vV0NoVVJYeHZ3MmRSQnJVMlJCWnl6YlZ0elR4WGpkSHg1N05ycFRrODk4N0VEIiwibiI6ImFub255bW91cyJ9";

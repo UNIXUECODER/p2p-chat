@@ -318,6 +318,18 @@ public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore
     }
 
     @Override
+    public boolean deleteIdentityAndSession(SignalProtocolAddress address) {
+        synchronized (lock) {
+            if (delegate instanceof ProvisionalIdentityStore provisionalStore) {
+                return provisionalStore.deleteIdentityAndSession(address);
+            }
+            boolean hadSession = delegate.containsSession(address);
+            delegate.deleteSession(address);
+            return hadSession;
+        }
+    }
+
+    @Override
     public void storeSenderKey(SignalProtocolAddress sender, UUID distributionId, SenderKeyRecord record) {
         synchronized (lock) {
             delegate.storeSenderKey(sender, distributionId, record);

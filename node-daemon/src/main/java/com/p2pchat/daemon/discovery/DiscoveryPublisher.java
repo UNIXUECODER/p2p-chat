@@ -1,6 +1,8 @@
 package com.p2pchat.daemon.discovery;
 
 import java.time.Duration;
+import java.util.Objects;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
@@ -35,14 +37,22 @@ public final class DiscoveryPublisher implements AutoCloseable {
         byte[] buildSignedRecord() throws Exception;
     }
 
+    /** Dynamic publish target so active relay failovers redirect discovery writes seamlessly (A-4b). */
+    public interface PublishTarget {
+        String targetAddress();
+
+        CompletableFuture<Void> publish(byte[] signedRecord);
+    }
+
     private static final Duration PUBLISH_TIMEOUT = Duration.ofSeconds(20);
 
-    private final DiscoveryClient client;
+    private final PublishTarget target;
     private final RecordSource source;
     private final Duration refresh;
     private final Duration retryInitial;
     private final Duration retryMax;
     private final Consumer<String> log;
+    private final Runnable onPublishSuccess;
 
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "discovery-publisher");
@@ -60,12 +70,34 @@ public final class DiscoveryPublisher implements AutoCloseable {
 
     public DiscoveryPublisher(DiscoveryClient client, RecordSource source, Duration refresh,
                               Duration retryInitial, Duration retryMax, Consumer<String> log) {
-        this.client = client;
-        this.source = source;
-        this.refresh = refresh;
-        this.retryInitial = retryInitial;
-        this.retryMax = retryMax;
-        this.log = log;
+        this(clientTarget(Objects.requireNonNull(client, "client must not be null")),
+                source, refresh, retryInitial, retryMax, log, () -> { });
+    }
+
+    public DiscoveryPublisher(PublishTarget target, RecordSource source, Duration refresh,
+                              Duration retryInitial, Duration retryMax, Consumer<String> log,
+                              Runnable onPublishSuccess) {
+        this.target = Objects.requireNonNull(target, "target must not be null");
+        this.source = Objects.requireNonNull(source, "source must not be null");
+        this.refresh = Objects.requireNonNull(refresh, "refresh must not be null");
+        this.retryInitial = Objects.requireNonNull(retryInitial, "retryInitial must not be null");
+        this.retryMax = Objects.requireNonNull(retryMax, "retryMax must not be null");
+        this.log = log != null ? log : ignored -> { };
+        this.onPublishSuccess = onPublishSuccess != null ? onPublishSuccess : () -> { };
+    }
+
+    private static PublishTarget clientTarget(DiscoveryClient client) {
+        return new PublishTarget() {
+            @Override
+            public String targetAddress() {
+                return client.discoveryAddress();
+            }
+
+            @Override
+            public CompletableFuture<Void> publish(byte[] signedRecord) {
+                return client.publish(signedRecord);
+            }
+        };
     }
 
     /** Begins publishing; returns immediately. */
@@ -103,13 +135,19 @@ public final class DiscoveryPublisher implements AutoCloseable {
         long generationAtStart = requestGeneration.get();
         try {
             byte[] record = source.buildSignedRecord();
-            client.publish(record).get(PUBLISH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
+            String destination = target.targetAddress();
+            target.publish(record).get(PUBLISH_TIMEOUT.toMillis(), TimeUnit.MILLISECONDS);
             if (consecutiveFailures > 0 || lastSuccessMillis == 0) {
-                log.accept("published discovery record to " + client.discoveryAddress());
+                log.accept("published discovery record to " + destination);
             }
             consecutiveFailures = 0;
             lastError = null;
             lastSuccessMillis = System.currentTimeMillis();
+            try {
+                onPublishSuccess.run();
+            } catch (RuntimeException ignored) {
+                // Best-effort status hook
+            }
             // A request that arrived while this publish was running must still be honoured.
             scheduleIn(requestGeneration.get() != generationAtStart ? Duration.ZERO : refresh);
         } catch (Exception e) {

@@ -12,7 +12,10 @@ import com.p2pchat.model.PeerId;
 import com.p2pchat.network.ConnectivityStatus;
 import com.p2pchat.storage.StorageService;
 import com.p2pchat.storage.model.FileTransfer;
+import com.p2pchat.storage.model.PeerRoute;
 import com.p2pchat.storage.model.TransferState;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.io.IOException;
 import java.io.RandomAccessFile;
@@ -32,6 +35,7 @@ import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.function.Function;
 
 /**
  * M6g-3: consolidates {@code FileSenderMain}/{@code FileReceiverMain}'s (M4c/M4d) proven chunk
@@ -96,6 +100,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  */
 public final class DefaultFileTransferHandler implements FileTransferHandler, AutoCloseable {
 
+    private static final Logger log = LoggerFactory.getLogger(DefaultFileTransferHandler.class);
+
     public static final Duration DEFAULT_OUTGOING_TRANSFER_TTL = Duration.ofHours(24);
     // pre-m6h-hardening-plan.md finding C-3: "add a configurable maximum accepted file size,
     // surface offers over it to the UI rather than silently accepting." No UI exists yet to
@@ -143,6 +149,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
 
     // F-6: strict by default, so a handler nobody configured can never dial a hostile address.
     private volatile DialPolicy dialPolicy = DialPolicy.strict(new DialPolicy.SystemLocalSubnets(), false);
+    private volatile Function<PeerId, PeerRoute> routeLookup;
     private volatile int chunkWindowSize = DEFAULT_CHUNK_WINDOW_SIZE;
     private volatile PeerId ownPeerId;
     private volatile String ownAddress;
@@ -154,6 +161,14 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
     // not yet accepted) and accepted/in-progress (outputFile set). Completion state itself lives
     // in storage (missingChunks), not here -- mirrors FileReceiverMain's own ReceivingTransfer.
     private final Map<String, IncomingTransfer> incomingTransfers = new ConcurrentHashMap<>();
+    // D-6 / F-11f: bounded FIFO memory of recently cancelled transferIds to stop late chunk loops cleanly.
+    private final Set<String> cancelledTransfers = Collections.synchronizedSet(
+            Collections.newSetFromMap(new java.util.LinkedHashMap<>(64, 0.75f, false) {
+                @Override
+                protected boolean removeEldestEntry(Map.Entry<String, Boolean> eldest) {
+                    return size() > 4096;
+                }
+            }));
 
     public DefaultFileTransferHandler(StorageService storage, DaemonEventListener eventListener) {
         this(storage, eventListener, DEFAULT_OUTGOING_TRANSFER_TTL, DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES);
@@ -176,6 +191,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         this.dialPolicy = Objects.requireNonNull(dialPolicy, "dialPolicy");
     }
 
+    @Override
+    public void setRouteLookup(Function<PeerId, PeerRoute> routeLookup) {
+        this.routeLookup = routeLookup;
+    }
+
     /** Configures how many missing chunks are requested per batch (tests may use a small value). */
     public void setChunkWindowSize(int chunkWindowSize) {
         if (chunkWindowSize < 1) {
@@ -196,10 +216,10 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             int cancelled = storage.cancelStaleOfferedTransfers(
                     System.currentTimeMillis() - pendingOfferLimits.ttl().toMillis());
             if (cancelled > 0) {
-                System.out.println("[file] cancelled " + cancelled + " stale unaccepted offer(s) from a previous run");
+                log.info("cancelled {} stale unaccepted offer(s) from a previous run", cancelled);
             }
         } catch (RuntimeException e) {
-            System.err.println("[file] could not clean up stale offers at startup: " + e.getMessage());
+            log.warn("could not clean up stale offers at startup: {}", e.getMessage());
         }
     }
 
@@ -229,6 +249,19 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         int totalChunks = FileChunker.chunkCount(sourceFileSize, chunkSize);
         outgoingTransfers.put(transferId, new OutgoingTransfer(
                 sourceFile, fileKey, fileHash, chunkSize, totalChunks, targetPeerId, targetDirectMultiaddr, targetRelayMultiaddr));
+        PeerId localPeer = this.ownPeerId;
+        if (storage != null && localPeer != null && targetPeerId != null) {
+            try {
+                String conversationId = ConversationIds.direct(localPeer, targetPeerId);
+                storage.saveFileMetadata(new FileTransfer(
+                        transferId, conversationId, sourceFile.getFileName().toString(),
+                        sourceFileSize, fileHash, chunkSize, totalChunks,
+                        TransferState.OFFERED, sourceFile.toAbsolutePath().toString(),
+                        System.currentTimeMillis(), "OUTGOING", targetPeerId));
+            } catch (RuntimeException e) {
+                log.debug("could not persist outgoing transfer metadata for {}: {}", transferId, e.getMessage());
+            }
+        }
     }
 
     private void evictExpiredOutgoingTransfers() {
@@ -236,38 +269,48 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         outgoingTransfers.entrySet().removeIf(entry -> entry.getValue().lastActivityEpochMs < cutoff);
     }
 
+    /** D-6: evicts stalled/abandoned accepted incoming transfers past TTL to prevent unbounded map/FD leaks. */
+    private void evictStaleIncomingTransfers() {
+        long cutoff = System.currentTimeMillis() - outgoingTransferTtl.toMillis();
+        for (var entry : incomingTransfers.entrySet()) {
+            IncomingTransfer transfer = entry.getValue();
+            if (transfer.outputFile == null || transfer.lastActivityEpochMs >= cutoff) {
+                continue;
+            }
+            synchronized (transfer) {
+                if (incomingTransfers.remove(entry.getKey(), transfer)) {
+                    closeStagingHandle(transfer);
+                } else {
+                    continue;
+                }
+            }
+            storage.updateTransferState(entry.getKey(), TransferState.FAILED);
+            eventListener.onFileTransferProgress(entry.getKey(), 0, transfer.totalChunks, TransferState.FAILED);
+        }
+    }
+
     @Override
     public void onFileOffer(PeerId sender, FileOfferPayload offer) {
         String rejection = validateOffer(offer);
         if (rejection != null) {
-            // Rejected before any state is created -- no IncomingTransfer, no storage row, no
-            // event fired. See DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES's own Javadoc on why this
-            // is "logged, not surfaced to a UI" for now: there is no UI yet to surface it to.
-            System.out.println("[file] rejecting offer " + offer.transferId() + " from " + sender + ": " + rejection);
+            log.warn("rejecting offer {} from {}: {}", offer.transferId(), sender, rejection);
             return;
         }
 
         IncomingTransfer existing = incomingTransfers.get(offer.transferId());
         if (existing != null && existing.outputFile != null) {
-            // Already accepted and (maybe) in progress -- a re-offer here is a sender retry, not
-            // a reason to discard the save path this daemon already chose. See this class's own
-            // Javadoc for why blindly overwriting would be a real correctness bug, not a
-            // hypothetical one.
-            System.out.println("[file] duplicate offer for already-accepted transfer " + offer.transferId() + " - ignoring");
+            log.debug("duplicate offer for already-accepted transfer {} - ignoring", offer.transferId());
             return;
         }
 
-        // F-7d: expired offers must not hold a cap slot, so sweep first.
         expirePendingOffers();
         IncomingTransfer pending = incomingTransfers.get(offer.transferId());
         if (pending != null && !pending.senderPeerId.equals(sender)) {
-            // R-3: a pending offer belongs to the peer that made it. Another peer re-offering the same
-            // transferId must not be able to replace its sender, key and address.
-            System.out.println("[file] offer " + offer.transferId() + " from " + sender
-                    + " collides with a pending offer from " + pending.senderPeerId + " - ignoring");
+            log.warn("offer {} from {} collides with a pending offer from {} - ignoring",
+                    offer.transferId(), sender, pending.senderPeerId);
             return;
         }
-        if (pending == null) { // a repeat of a pending offer from its own sender is a refresh, not a new slot
+        if (pending == null) {
             PendingOfferLimits limits = pendingOfferLimits;
             int pendingFromSender = 0;
             int pendingTotal = 0;
@@ -280,25 +323,24 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                 }
             }
             if (pendingFromSender >= limits.maxPerSender()) {
-                System.out.println("[file] dropping offer " + offer.transferId() + " from " + sender + ": "
-                        + pendingFromSender + " unaccepted offers already pending from this peer (cap "
-                        + limits.maxPerSender() + ")");
+                log.warn("dropping offer {} from {}: {} unaccepted offers already pending from this peer (cap {})",
+                        offer.transferId(), sender, pendingFromSender, limits.maxPerSender());
                 return;
             }
             if (pendingTotal >= limits.maxTotal()) {
-                System.out.println("[file] dropping offer " + offer.transferId() + " from " + sender + ": "
-                        + pendingTotal + " unaccepted offers already pending in total (cap " + limits.maxTotal() + ")");
+                log.warn("dropping offer {} from {}: {} unaccepted offers already pending in total (cap {})",
+                        offer.transferId(), sender, pendingTotal, limits.maxTotal());
                 return;
             }
         }
 
         TransferState persistedState = storage.getTransferState(offer.transferId());
         if (persistedState == TransferState.COMPLETED) {
-            System.out.println("[file] duplicate offer for already-COMPLETED transfer " + offer.transferId() + " - ignoring");
+            log.debug("duplicate offer for already-COMPLETED transfer {} - ignoring", offer.transferId());
             return;
         }
         if (persistedState == TransferState.FAILED) {
-            System.out.println("[file] re-offer for previously-FAILED transfer " + offer.transferId() + " - resetting chunk state for retry");
+            log.info("re-offer for previously-FAILED transfer {} - resetting chunk state for retry", offer.transferId());
             storage.resetChunkState(offer.transferId());
         }
 
@@ -310,10 +352,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         String conversationId = ConversationIds.direct(ownPeerId, sender);
         storage.saveFileMetadata(new FileTransfer(
                 offer.transferId(), conversationId, offer.fileName(), offer.fileSize(), offer.fileHash(),
-                offer.chunkSize(), offer.totalChunks(), TransferState.OFFERED, null, System.currentTimeMillis()));
+                offer.chunkSize(), offer.totalChunks(), TransferState.OFFERED, null,
+                System.currentTimeMillis(), "INCOMING", sender));
 
-        System.out.println("[file] offer received: \"" + offer.fileName() + "\" (" + offer.fileSize()
-                + " bytes, " + offer.totalChunks() + " chunks) from " + sender + " - awaiting accept");
+        log.info("offer received: \"{}\" ({} bytes, {} chunks) from {} - awaiting accept",
+                offer.fileName(), offer.fileSize(), offer.totalChunks(), sender);
 
         eventListener.onFileOfferReceived(offer.transferId(), sender, offer.fileName(), offer.fileSize());
     }
@@ -390,8 +433,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             }
             storage.updateTransferState(entry.getKey(), TransferState.CANCELLED);
             eventListener.onFileTransferProgress(entry.getKey(), 0, transfer.totalChunks, TransferState.CANCELLED);
-            System.out.println("[file] offer " + entry.getKey() + " from " + transfer.senderPeerId
-                    + " expired unaccepted - cancelled");
+            log.info("offer {} from {} expired unaccepted - cancelled", entry.getKey(), transfer.senderPeerId);
             expired++;
         }
         return expired;
@@ -400,27 +442,41 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
     @Override
     public void acceptFileTransfer(String transferId, Path savePath) {
         expirePendingOffers(); // F-7d: an offer past its TTL is gone, exactly as if it were unknown
+        evictStaleIncomingTransfers();
         IncomingTransfer transfer = incomingTransfers.get(transferId);
         if (transfer == null) {
-            System.out.println("[file] acceptFileTransfer for unknown/expired offer " + transferId + " - ignoring");
+            log.debug("acceptFileTransfer for unknown/expired offer {} - ignoring", transferId);
             return;
         }
         synchronized (transfer) {
             if (transfer.outputFile != null) {
-                System.out.println("[file] acceptFileTransfer called for already-accepted transfer " + transferId + " - ignoring");
+                log.debug("acceptFileTransfer called for already-accepted transfer {} - ignoring", transferId);
                 return;
             }
             if (incomingTransfers.get(transferId) != transfer) {
-                System.out.println("[file] acceptFileTransfer for offer " + transferId + " that expired meanwhile - ignoring");
+                log.debug("acceptFileTransfer for offer {} that expired meanwhile - ignoring", transferId);
                 return;
             }
             transfer.outputFile = savePath;
             transfer.stagingFile = stagingPathFor(savePath);
         }
+        storage.updateTransferLocalPath(transferId, savePath.toAbsolutePath().toString());
         storage.updateTransferState(transferId, TransferState.ACCEPTED);
 
         List<Integer> missing = storage.missingChunks(transferId, transfer.totalChunks);
         if (missing.isEmpty()) {
+            if (transfer.totalChunks == 0 && encryptAndSend != null) {
+                // Zero-byte file: send empty FileChunkRequestPayload ("I already have everything")
+                // so the sender transitions its outgoing transfer from OFFERED -> COMPLETED.
+                PeerRoute route = routeLookup != null ? routeLookup.apply(transfer.senderPeerId) : null;
+                String dialAddress = dialPolicy.filterPreferred(
+                        transfer.senderPeerId,
+                        route != null ? route.directMultiaddr() : null,
+                        transfer.senderAddress,
+                        "zero-byte file completion ack");
+                encryptAndSend.encryptAndSend(
+                        transfer.senderPeerId, dialAddress, null, new FileChunkRequestPayload(transferId, new int[0]));
+            }
             completeTransfer(transferId, transfer);
             return;
         }
@@ -432,6 +488,60 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
         storage.updateTransferState(transferId, TransferState.IN_PROGRESS);
         drainWindowRequests(transferId, transfer);
+    }
+
+    @Override
+    public boolean cancelFileTransfer(String transferId) {
+        if (transferId == null || transferId.isBlank()) {
+            return false;
+        }
+        cancelledTransfers.add(transferId);
+        OutgoingTransfer outgoing = outgoingTransfers.remove(transferId);
+        if (outgoing != null) {
+            outgoing.cancelled = true;
+            int sentCount;
+            synchronized (outgoing.sentChunkIndices) {
+                sentCount = Math.min(outgoing.totalChunks, outgoing.sentChunkIndices.size());
+            }
+            storage.updateTransferState(transferId, TransferState.CANCELLED);
+            eventListener.onFileTransferProgress(transferId, sentCount, outgoing.totalChunks, TransferState.CANCELLED);
+            return true;
+        }
+        IncomingTransfer incoming = incomingTransfers.remove(transferId);
+        if (incoming != null) {
+            int receivedCount = 0;
+            synchronized (incoming) {
+                incoming.cancelled = true;
+                incoming.pendingRequestQueue.clear();
+                incoming.activeWindow.clear();
+                closeStagingHandle(incoming);
+                if (incoming.stagingFile != null) {
+                    try {
+                        Files.deleteIfExists(incoming.stagingFile);
+                    } catch (IOException ignored) {
+                        // best-effort cleanup
+                    }
+                }
+            }
+            try {
+                receivedCount = Math.min(incoming.totalChunks, storage.countReceivedChunks(transferId));
+            } catch (RuntimeException ignored) {
+                // ignore if not tracked yet
+            }
+            storage.updateTransferState(transferId, TransferState.CANCELLED);
+            eventListener.onFileTransferProgress(transferId, receivedCount, incoming.totalChunks, TransferState.CANCELLED);
+            return true;
+        }
+        TransferState existingState = storage.getTransferState(transferId);
+        if (existingState != null
+                && existingState != TransferState.COMPLETED
+                && existingState != TransferState.FAILED
+                && existingState != TransferState.CANCELLED) {
+            storage.updateTransferState(transferId, TransferState.CANCELLED);
+            eventListener.onFileTransferProgress(transferId, 0, 0, TransferState.CANCELLED);
+            return true;
+        }
+        return false;
     }
 
     private void drainWindowRequests(String transferId, IncomingTransfer transfer) {
@@ -453,14 +563,19 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                 }
                 batch = polled.stream().mapToInt(Integer::intValue).toArray();
                 transfer.dispatchingWindow = true;
+                transfer.lastWindowRequestEpochMs = System.currentTimeMillis();
+                transfer.windowRetryAttempts = 0;
             }
             try {
                 FileChunkRequestPayload request = new FileChunkRequestPayload(transferId, batch);
-                // F-6: transfer.senderAddress is whatever the offering peer wrote into its offer, so it is
-                // a claim, not a fact. A refused address becomes null, which the send path treats as "no
-                // direct attempt, use the relay" -- the transfer is not failed, it just never dials a
-                // hostile address.
-                String dialAddress = dialPolicy.filter(transfer.senderPeerId, transfer.senderAddress, "file chunk request");
+                // F-6: prefer verified discovery route if present and valid; otherwise validate
+                // message-embedded senderAddress and fall back to relay when refused.
+                PeerRoute route = routeLookup != null ? routeLookup.apply(transfer.senderPeerId) : null;
+                String dialAddress = dialPolicy.filterPreferred(
+                        transfer.senderPeerId,
+                        route != null ? route.directMultiaddr() : null,
+                        transfer.senderAddress,
+                        "file chunk request");
                 encryptAndSend.encryptAndSend(transfer.senderPeerId, dialAddress, null, request);
             } finally {
                 synchronized (transfer) {
@@ -470,23 +585,85 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
     }
 
+    /**
+     * Periodically invoked by {@code DaemonMain} to re-request chunks for in-progress transfers
+     * whose active window stalled (e.g. due to a transient relay/direct drop), or fail the transfer
+     * cleanly once {@code maxRetries} is exhausted.
+     */
+    public int retryStalledIncomingWindows(long stallThresholdMs, int maxRetries) {
+        if (encryptAndSend == null || stallThresholdMs <= 0) {
+            return 0;
+        }
+        long now = System.currentTimeMillis();
+        int retried = 0;
+        for (var entry : incomingTransfers.entrySet()) {
+            String transferId = entry.getKey();
+            IncomingTransfer transfer = entry.getValue();
+            int[] toRetry = null;
+            boolean exhausted = false;
+            synchronized (transfer) {
+                if (transfer.cancelled || transfer.outputFile == null || transfer.dispatchingWindow
+                        || transfer.activeWindow.isEmpty()) {
+                    continue;
+                }
+                long lastSignal = Math.max(transfer.lastActivityEpochMs, transfer.lastWindowRequestEpochMs);
+                if (now - lastSignal < stallThresholdMs) {
+                    continue;
+                }
+                if (transfer.windowRetryAttempts >= maxRetries) {
+                    exhausted = true;
+                    transfer.activeWindow.clear();
+                    transfer.pendingRequestQueue.clear();
+                    closeStagingHandle(transfer);
+                } else {
+                    transfer.windowRetryAttempts++;
+                    transfer.lastWindowRequestEpochMs = now;
+                    toRetry = transfer.activeWindow.stream().sorted().mapToInt(Integer::intValue).toArray();
+                }
+            }
+            if (exhausted) {
+                incomingTransfers.remove(transferId, transfer);
+                int received = Math.min(transfer.totalChunks, storage.countReceivedChunks(transferId));
+                storage.updateTransferState(transferId, TransferState.FAILED);
+                eventListener.onFileTransferProgress(transferId, received, transfer.totalChunks, TransferState.FAILED);
+                log.warn("incoming transfer {} stalled after {} retries - marked FAILED", transferId, maxRetries);
+            } else if (toRetry != null && toRetry.length > 0) {
+                PeerRoute route = routeLookup != null ? routeLookup.apply(transfer.senderPeerId) : null;
+                String dialAddress = dialPolicy.filterPreferred(
+                        transfer.senderPeerId,
+                        route != null ? route.directMultiaddr() : null,
+                        transfer.senderAddress,
+                        "file chunk window retry");
+                encryptAndSend.encryptAndSend(
+                        transfer.senderPeerId, dialAddress, null, new FileChunkRequestPayload(transferId, toRetry));
+                retried++;
+            }
+        }
+        return retried;
+    }
+
     @Override
     public void onFileChunkRequest(PeerId sender, FileChunkRequestPayload request) {
         OutgoingTransfer transfer = outgoingTransfers.get(request.transferId());
         if (transfer == null) {
-            System.out.println("[file] chunk request for unknown transfer " + request.transferId() + " - ignoring");
+            log.debug("chunk request for unknown transfer {} - ignoring", request.transferId());
             return;
         }
-        // F-13f: only the peer this transfer was offered to may ask for its chunks. A transferId
-        // is a random UUID known only to the two parties, so this is defence in depth -- but it
-        // costs one comparison and means a transferId alone never lets a third party interact.
         if (!transfer.targetPeerId.equals(sender)) {
-            System.out.println("[file] chunk request for transfer " + request.transferId() + " from " + sender
-                    + ", which is not the peer it was offered to - ignoring");
+            log.warn("chunk request for transfer {} from {}, which is not the peer it was offered to - ignoring",
+                    request.transferId(), sender);
             return;
         }
         transfer.lastActivityEpochMs = System.currentTimeMillis();
-        System.out.println("[file] chunk request received: " + request.missingChunkIndices().length + " chunk(s) requested");
+        log.debug("chunk request received: {} chunk(s) requested", request.missingChunkIndices().length);
+        if (transfer.totalChunks == 0 && request.missingChunkIndices().length == 0) {
+            outgoingTransfers.remove(request.transferId(), transfer);
+            if (storage != null) {
+                storage.updateTransferState(request.transferId(), TransferState.COMPLETED);
+            }
+            eventListener.onFileTransferProgress(request.transferId(), 0, 0, TransferState.COMPLETED);
+            return;
+        }
 
         // Found alongside C-3, not named by the audit itself -- the mirror-image gap on the
         // sending side. missingChunkIndices() is exactly as wire-supplied and attacker-controlled
@@ -527,19 +704,24 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         CompletableFuture<?> chain = CompletableFuture.completedFuture(null);
         for (int chunkIndex : request.missingChunkIndices()) {
             if (chunkIndex < 0 || chunkIndex >= transfer.totalChunks) {
-                System.out.println("[file] ignoring out-of-range chunk request: index=" + chunkIndex
-                        + " totalChunks=" + transfer.totalChunks + " transferId=" + request.transferId());
+                log.warn("ignoring out-of-range chunk request: index={} totalChunks={} transferId={}",
+                        chunkIndex, transfer.totalChunks, request.transferId());
                 continue;
             }
             chain = chain.thenCompose(ignored -> {
+                if (transfer.cancelled || cancelledTransfers.contains(request.transferId())) {
+                    return CompletableFuture.completedFuture(null);
+                }
                 byte[] plaintextChunk = FileChunker.readChunk(transfer.sourceFile, chunkIndex, transfer.chunkSize);
                 byte[] aad = ChunkCipher.aad(request.transferId(), transfer.fileHash, chunkIndex, transfer.chunkSize);
                 EncryptedChunk encrypted = ChunkCipher.encrypt(transfer.fileKey, chunkIndex, plaintextChunk, aad);
                 FileChunkPayload chunkPayload = new FileChunkPayload(
                         request.transferId(), chunkIndex, encrypted.nonce(), encrypted.ciphertext());
-                System.out.println("[file] sending chunk " + chunkIndex);
+                log.debug("sending chunk {}", chunkIndex);
+                String allowedDirect = dialPolicy.filterRoute(
+                        transfer.targetPeerId, transfer.targetDirectMultiaddr, "file chunk");
                 return encryptAndSend.encryptAndSend(
-                        transfer.targetPeerId, transfer.targetDirectMultiaddr, transfer.targetRelayMultiaddr, chunkPayload)
+                        transfer.targetPeerId, allowedDirect, transfer.targetRelayMultiaddr, chunkPayload)
                         .thenAccept(status -> {
                             if (status == ConnectivityStatus.UNREACHABLE) {
                                 anyUnreachable.set(true);
@@ -567,15 +749,29 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                 synchronized (transfer.sentChunkIndices) {
                     current = Math.min(transfer.totalChunks, transfer.sentChunkIndices.size());
                 }
-                if (anyUnreachable.get()) {
+                if (transfer.cancelled || anyUnreachable.get()) {
+                    TransferState failOrCancel = transfer.cancelled ? TransferState.CANCELLED : TransferState.FAILED;
+                    if (storage != null) {
+                        storage.updateTransferState(request.transferId(), failOrCancel);
+                    }
                     eventListener.onFileTransferProgress(
-                            request.transferId(), current, transfer.totalChunks, TransferState.FAILED);
+                            request.transferId(), current, transfer.totalChunks, failOrCancel);
                 } else if (!intermediateWindow) {
+                    if (current >= transfer.totalChunks) {
+                        outgoingTransfers.remove(request.transferId(), transfer);
+                        if (storage != null) {
+                            storage.updateTransferState(request.transferId(), TransferState.COMPLETED);
+                        }
+                    } else if (storage != null) {
+                        storage.updateTransferState(request.transferId(), TransferState.IN_PROGRESS);
+                    }
                     eventListener.onFileTransferProgress(
                             request.transferId(), transfer.totalChunks, transfer.totalChunks, TransferState.COMPLETED);
+                } else if (storage != null) {
+                    storage.updateTransferState(request.transferId(), TransferState.IN_PROGRESS);
                 }
             }).exceptionally(ex -> {
-                System.out.println("[file] chunk-send chain for transfer " + request.transferId() + " failed: " + ex);
+                log.warn("chunk-send chain for transfer {} failed", request.transferId(), ex);
                 int current;
                 synchronized (transfer.sentChunkIndices) {
                     current = Math.min(transfer.totalChunks, transfer.sentChunkIndices.size());
@@ -590,14 +786,14 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
     @Override
     public void onFileChunk(PeerId sender, FileChunkPayload chunk) {
         IncomingTransfer transfer = incomingTransfers.get(chunk.transferId());
-        if (transfer == null) {
-            System.out.println("[file] chunk for unknown transfer " + chunk.transferId() + " - ignoring");
+        if (transfer == null || transfer.cancelled || cancelledTransfers.contains(chunk.transferId())) {
+            log.debug("chunk for unknown/cancelled transfer {} - ignoring", chunk.transferId());
             return;
         }
-        // F-13f: only the peer that made the offer may send its chunks (see onFileChunkRequest).
+        transfer.lastActivityEpochMs = System.currentTimeMillis();
         if (!transfer.senderPeerId.equals(sender)) {
-            System.out.println("[file] chunk for transfer " + chunk.transferId() + " from " + sender
-                    + ", which is not the peer that offered it - ignoring");
+            log.warn("chunk for transfer {} from {}, which is not the peer that offered it - ignoring",
+                    chunk.transferId(), sender);
             return;
         }
 
@@ -606,46 +802,30 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             destination = transfer.outputFile;
         }
         if (destination == null) {
-            // Either genuinely unknown, or a chunk arriving for a transfer this daemon hasn't
-            // (or hasn't yet) accepted -- in normal operation a peer only ever sends chunks in
-            // response to a request this daemon itself sent from acceptFileTransfer, so this
-            // path means a stale/unsolicited send, not something to act on.
-            System.out.println("[file] chunk for not-yet-accepted transfer " + chunk.transferId() + " - ignoring");
+            log.debug("chunk for not-yet-accepted transfer {} - ignoring", chunk.transferId());
             return;
         }
 
-        // pre-m6h-hardening-plan.md finding C-3, the specific case it names: chunkIndex is
-        // wire-supplied and was used directly in a seek() offset with no bounds check at all.
-        // Checked before decrypting, not just before the seek -- cheaper to reject an obviously
-        // invalid index than to spend a decrypt on it first, and there's no reason chunkIndex
-        // needs the plaintext to validate.
         if (chunk.chunkIndex() < 0 || chunk.chunkIndex() >= transfer.totalChunks) {
-            System.out.println("[file] rejecting chunk with out-of-range index=" + chunk.chunkIndex()
-                    + " totalChunks=" + transfer.totalChunks + " transferId=" + chunk.transferId());
+            log.warn("rejecting chunk with out-of-range index={} totalChunks={} transferId={}",
+                    chunk.chunkIndex(), transfer.totalChunks, chunk.transferId());
             return;
         }
 
         EncryptedChunk encrypted = new EncryptedChunk(chunk.chunkIndex(), chunk.nonce(), chunk.ciphertext());
         byte[] aad = ChunkCipher.aad(chunk.transferId(), transfer.fileHash, chunk.chunkIndex(), transfer.chunkSize);
-        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted, aad); // throws (unchecked) on tamper -- caught by SessionManager's own outer catch, same as any other malformed inbound data
+        byte[] plaintext = ChunkCipher.decrypt(transfer.fileKey, encrypted, aad);
 
-        // The other half of C-3: a chunk whose plaintext is longer than chunkSize would, without
-        // this check, have overwritten the start of the *next* chunk's region on disk --
-        // raf.write() at offset chunkIndex*chunkSize doesn't know or care where chunk
-        // (chunkIndex+1) begins. This can't happen from an honest sender (FileChunker.readChunk
-        // never returns more than chunkSize bytes) but nothing before this fix stopped a
-        // malicious one from claiming a normal chunkIndex/nonce while smuggling oversized
-        // plaintext in the ciphertext.
         if (plaintext.length > transfer.chunkSize) {
-            System.out.println("[file] rejecting chunk " + chunk.chunkIndex() + ": decrypted length "
-                    + plaintext.length + " exceeds chunkSize " + transfer.chunkSize + " transferId=" + chunk.transferId());
+            log.warn("rejecting chunk {}: decrypted length {} exceeds chunkSize {} transferId={}",
+                    chunk.chunkIndex(), plaintext.length, transfer.chunkSize, chunk.transferId());
             return;
         }
 
         try {
             writeChunkToStaging(transfer, chunk.chunkIndex(), plaintext);
         } catch (Exception e) {
-            System.out.println("[file] FAILED to write chunk " + chunk.chunkIndex() + " to disk: " + e);
+            log.warn("FAILED to write chunk {} to disk", chunk.chunkIndex(), e);
             return;
         }
 
@@ -655,8 +835,8 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             transfer.activeWindow.remove(chunk.chunkIndex());
         }
 
-        System.out.println("[file] chunk " + chunk.chunkIndex() + " received, decrypted, and written to disk ("
-                + received + "/" + transfer.totalChunks + ")");
+        log.debug("chunk {} received, decrypted, and written to disk ({}/{})",
+                chunk.chunkIndex(), received, transfer.totalChunks);
         eventListener.onFileTransferProgress(chunk.transferId(), received, transfer.totalChunks, TransferState.IN_PROGRESS);
 
         if (received >= transfer.totalChunks
@@ -677,6 +857,9 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
         try {
             Path hashSource;
+            if (destination != null && destination.getParent() != null) {
+                Files.createDirectories(destination.getParent());
+            }
             if (destination != null && transfer.totalChunks == 0) {
                 // F-13a: a zero-byte file never receives a chunk, so nothing ever wrote the
                 // destination. Create it empty, or truncate it if the user chose an existing
@@ -710,11 +893,11 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             TransferState finalState = hashMatches ? TransferState.COMPLETED : TransferState.FAILED;
             storage.updateTransferState(transferId, finalState);
 
-            System.out.println("[file] transfer " + transferId + " complete: " + destination
-                    + " - " + (hashMatches ? "hash verified" : "HASH MISMATCH, marked FAILED"));
+            log.info("transfer {} complete: {} - {}", transferId, destination,
+                    hashMatches ? "hash verified" : "HASH MISMATCH, marked FAILED");
             eventListener.onFileTransferProgress(transferId, transfer.totalChunks, transfer.totalChunks, finalState);
         } catch (Exception e) {
-            System.out.println("[file] FAILED to finalize transfer " + transferId + ": " + e);
+            log.warn("FAILED to finalize transfer {}", transferId, e);
             storage.updateTransferState(transferId, TransferState.FAILED);
             eventListener.onFileTransferProgress(transferId, transfer.totalChunks, transfer.totalChunks, TransferState.FAILED);
         } finally {
@@ -725,6 +908,14 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             // Historical record remains in storage (file_transfers table).
             incomingTransfers.remove(transferId);
         }
+    }
+
+    public int activeOutgoingTransferCount() {
+        return outgoingTransfers.size();
+    }
+
+    public int activeIncomingTransferCount() {
+        return incomingTransfers.size();
     }
 
     @Override
@@ -754,6 +945,9 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
                         Path target = transfer.stagingFile != null ? transfer.stagingFile : transfer.outputFile;
                         if (target == null) {
                             throw new IOException("No destination path configured for transfer");
+                        }
+                        if (target.getParent() != null) {
+                            Files.createDirectories(target.getParent());
                         }
                         transfer.stagingHandle = new RandomAccessFile(target.toFile(), "rw");
                     }
@@ -786,7 +980,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
             try {
                 handle.close();
             } catch (IOException e) {
-                System.err.println("[file] failed to close staging handle: " + e.getMessage());
+                log.warn("failed to close staging handle: {}", e.getMessage());
             }
         }
     }
@@ -803,6 +997,7 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         final String targetRelayMultiaddr;
         final long createdAtEpochMs;
         volatile long lastActivityEpochMs;
+        volatile boolean cancelled;
         final Set<Integer> sentChunkIndices = Collections.synchronizedSet(new HashSet<>());
 
         OutgoingTransfer(Path sourceFile, FileKey fileKey, String fileHash, int chunkSize, int totalChunks,
@@ -830,12 +1025,16 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         final int chunkSize;
         final FileKey fileKey;
         final long offeredAtEpochMs = System.currentTimeMillis();
+        volatile long lastActivityEpochMs = this.offeredAtEpochMs;
+        volatile boolean cancelled;
         volatile Path outputFile; // null until acceptFileTransfer is called
         volatile Path stagingFile; // .part sibling used during transfer so sync/AV tools do not lock final destination
         RandomAccessFile stagingHandle; // guarded by synchronized(this)
         final Deque<Integer> pendingRequestQueue = new ArrayDeque<>();
         final Set<Integer> activeWindow = new HashSet<>();
         boolean dispatchingWindow;
+        long lastWindowRequestEpochMs;
+        int windowRetryAttempts;
 
         IncomingTransfer(PeerId senderPeerId, String senderAddress, String fileName, String fileHash,
                           int totalChunks, int chunkSize, FileKey fileKey) {

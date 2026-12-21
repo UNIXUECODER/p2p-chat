@@ -8,8 +8,14 @@ build/
 *.key
 *.meta
 *.pub
+*.reg
+*.part
 *.b64
 *.log
+node-daemon/client*/
+node-daemon/test-direct/
+node-daemon/.p2p*/
+relay-server/.p2p*/
 .idea/
 *.iml
 test-transfer-file.txt
@@ -19,3 +25,4 @@ client-desktop/dist/
 client-desktop/dist-electron/
 client-desktop/release/
 *.tsbuildinfo
+docs/Resume_*

@@ -101,10 +101,29 @@ public final class OutboundMessageService implements AutoCloseable {
      */
     public CompletableFuture<ConnectivityStatus> send(String directMultiaddr, String relayMultiaddr,
                                                         String targetPeerId, byte[] data) {
+        return dispatchSend(() -> connectionStrategy.send(directMultiaddr, relayMultiaddr, targetPeerId, data));
+    }
+
+    /** DR-10 overload forwarding {@code trackingId} for relay {@code STORED} correlation. */
+    public CompletableFuture<ConnectivityStatus> send(String directMultiaddr, String relayMultiaddr,
+                                                        String targetPeerId, byte[] data, long trackingId) {
+        return dispatchSend(() -> connectionStrategy.send(
+                directMultiaddr, relayMultiaddr, targetPeerId, data, trackingId));
+    }
+
+    /**
+     * F-10c: tries only the direct address (respecting path backoff), never forwarding into a
+     * mismatched active relay.
+     */
+    public CompletableFuture<ConnectivityStatus> sendDirectOnly(String directMultiaddr,
+                                                                  String targetPeerId, byte[] data) {
+        return dispatchSend(() -> connectionStrategy.sendDirectOnly(directMultiaddr, targetPeerId, data));
+    }
+
+    private CompletableFuture<ConnectivityStatus> dispatchSend(java.util.function.Supplier<ConnectivityStatus> attempt) {
         try {
             return CompletableFuture
-                    .supplyAsync(() -> connectionStrategy.send(directMultiaddr, relayMultiaddr, targetPeerId, data),
-                            executor)
+                    .supplyAsync(attempt, executor)
                     .orTimeout(overallTimeout.toMillis(), TimeUnit.MILLISECONDS)
                     .exceptionally(error -> ConnectivityStatus.UNREACHABLE);
         } catch (RejectedExecutionException e) {

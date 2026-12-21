@@ -25,8 +25,13 @@ import com.p2pchat.network.ConnectivityStatus;
  *                    failed before a transfer id was even generated. Matches {@code
  *                    sendChatMessage}'s own established shape of "always resolves, a failure just
  *                    means less of the result is populated" rather than a separate failure type.
- * @param status      identical meaning to {@link SessionManager#sendChatMessage}'s own return
- *                     value — never null.
+ * @param status        identical meaning to {@link SessionManager#sendChatMessage}'s own return
+ *                      value — never null.
+ * @param failureReason optional machine-readable reason when delivery fails locally (e.g.
+ *                      {@code "RELAY_MISMATCH"} under F-10c), or {@code null} otherwise.
  */
-public record FileSendResult(String transferId, ConnectivityStatus status) {
+public record FileSendResult(String transferId, ConnectivityStatus status, String failureReason) {
+    public FileSendResult(String transferId, ConnectivityStatus status) {
+        this(transferId, status, null);
+    }
 }

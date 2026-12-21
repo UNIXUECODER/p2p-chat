@@ -128,6 +128,25 @@ class HandshakeAuthHandlerTest {
         assertThat(channel.isOpen()).isTrue();
     }
 
+    @Test
+    void healthEndpointResponds200JsonWithoutRequiringToken() {
+        RecordingHandler recorder = new RecordingHandler();
+        EmbeddedChannel channel = new EmbeddedChannel(
+                new HandshakeAuthHandler(Set.of(), TOKEN, () -> "{\"status\":\"ok\",\"state\":\"READY\"}"),
+                recorder);
+
+        channel.writeInbound(request("/health", null));
+
+        assertThat(recorder.received).isEmpty();
+        Object outbound = channel.readOutbound();
+        assertThat(outbound).isInstanceOf(FullHttpResponse.class);
+        FullHttpResponse response = (FullHttpResponse) outbound;
+        assertThat(response.status()).isEqualTo(HttpResponseStatus.OK);
+        assertThat(response.content().toString(java.nio.charset.StandardCharsets.UTF_8))
+                .isEqualTo("{\"status\":\"ok\",\"state\":\"READY\"}");
+        response.release();
+    }
+
     private static void assertRejectedWith403(EmbeddedChannel channel) {
         Object outbound = channel.readOutbound();
         assertThat(outbound).isInstanceOf(FullHttpResponse.class);

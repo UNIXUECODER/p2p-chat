@@ -2,6 +2,8 @@ package com.p2pchat.daemon.contact;
 
 import com.p2pchat.storage.model.Contact;
 
+import java.util.List;
+
 /**
  * What {@link ContactService#addContact} resolves to — always, never a failed future. Matches
  * {@code SessionManager.sendChatMessage}'s own established convention (see that method's
@@ -15,7 +17,18 @@ import com.p2pchat.storage.model.Contact;
  */
 public sealed interface ContactAddResult {
 
-    record Added(Contact contact) implements ContactAddResult {
+    record Added(Contact contact, List<String> warnings, String conversationId) implements ContactAddResult {
+        public Added {
+            warnings = warnings == null ? List.of() : List.copyOf(warnings);
+        }
+
+        public Added(Contact contact, List<String> warnings) {
+            this(contact, warnings, null);
+        }
+
+        public Added(Contact contact) {
+            this(contact, List.of(), null);
+        }
     }
 
     record Failed(Reason reason, String message) implements ContactAddResult {

@@ -166,4 +166,28 @@ public record JsonRpcRequest(JsonValue id, String method, JsonObject params) {
             throw new JsonRpcParamException("\"" + field + "\" must be an integer");
         }
     }
+
+    /** @throws JsonRpcParamException if {@code field} is missing, {@code null}, or not a boolean. */
+    public boolean requireBoolean(String field) throws JsonRpcParamException {
+        if (!params.has(field) || params.get(field).isNull()) {
+            throw new JsonRpcParamException("\"" + field + "\" is required");
+        }
+        try {
+            return params.get(field).asBoolean();
+        } catch (IllegalStateException e) {
+            throw new JsonRpcParamException("\"" + field + "\" must be a boolean");
+        }
+    }
+
+    /** @return {@code defaultValue} if {@code field} is missing or {@code null}; throws if present but not a boolean. */
+    public boolean optionalBoolean(String field, boolean defaultValue) throws JsonRpcParamException {
+        if (!params.has(field) || params.get(field).isNull()) {
+            return defaultValue;
+        }
+        try {
+            return params.get(field).asBoolean();
+        } catch (IllegalStateException e) {
+            throw new JsonRpcParamException("\"" + field + "\" must be a boolean");
+        }
+    }
 }

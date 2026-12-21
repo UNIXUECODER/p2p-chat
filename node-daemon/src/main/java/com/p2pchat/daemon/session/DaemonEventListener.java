@@ -54,6 +54,11 @@ public interface DaemonEventListener {
     default void onDeliveryStateChanged(String messageId, DeliveryState newState) {
     }
 
+    /** Overload carrying an optional machine-readable failure reason (e.g. {@code RELAY_MISMATCH}, F-8a/F-10c). */
+    default void onDeliveryStateChanged(String messageId, DeliveryState newState, String failureReason) {
+        onDeliveryStateChanged(messageId, newState);
+    }
+
     /** Fires once per incoming file offer, before any accept/reject decision has been made. */
     default void onFileOfferReceived(String transferId, PeerId sender, String fileName, long fileSize) {
     }
@@ -64,6 +69,10 @@ public interface DaemonEventListener {
 
     /** Fires when a Signal session with a peer transitions from not-existing to existing — see this interface's own Javadoc for why the payload is deliberately empty. */
     default void onNetworkStatusChanged() {
+    }
+
+    /** Fires when Signal detects a remote peer's identity key changed ({@code UntrustedIdentityException}). */
+    default void onPeerIdentityChanged(PeerId peer, String direction) {
     }
 
     /** A listener that does nothing — for callers (tests, or a daemon run with no RPC layer attached yet) that don't need one. */

@@ -113,7 +113,25 @@ public final class DiscoveryRecordCodec {
      * peer-ID binding is the actual MITM defense, so it's checked before the merely-hygienic
      * expiry check.
      */
+    /** Authenticated result of verifying a signed discovery record without knowing the PeerId up front (e.g. {@code @handle} lookup). */
+    public record VerifiedDiscoveryRecord(
+            PeerId peerId,
+            DiscoveryRecord record,
+            String handle,
+            String displayName,
+            List<WireExtension> extensions) {
+    }
+
     public static DiscoveryRecord verifyAndDecode(byte[] wire, PeerId expectedPeerId, long nowMillis)
+            throws DiscoveryRecordException {
+        return verifySignedForPeer(wire, expectedPeerId, nowMillis).record();
+    }
+
+    /**
+     * Verifies signature, peer-ID binding, and expiry against {@code expectedPeerId}, returning the
+     * full {@link SignedDiscoveryRecord} (including signed DR-7 extensions).
+     */
+    public static SignedDiscoveryRecord verifySignedForPeer(byte[] wire, PeerId expectedPeerId, long nowMillis)
             throws DiscoveryRecordException {
         SignedDiscoveryRecord signed = decodeUnverified(wire);
 
@@ -131,7 +149,41 @@ public final class DiscoveryRecordCodec {
             throw new DiscoveryRecordException(DiscoveryRecordException.Reason.EXPIRED,
                     "Discovery record expired at " + signed.record().expiresAt() + ", now " + nowMillis);
         }
-        return signed.record();
+        return signed;
+    }
+
+    /**
+     * Verifies a signed discovery record resolved by {@code @handle}: checks the Ed25519 signature,
+     * derives the authentic {@link PeerId} from the embedded public key, enforces non-expiry, and
+     * verifies that the signed {@link DiscoveryHandles#EXTENSION_HANDLE} matches {@code expectedHandle}
+     * (preventing a malicious relay from substituting another peer's record on a handle lookup).
+     */
+    public static VerifiedDiscoveryRecord verifyAndDecodeHandle(
+            byte[] wire, String expectedHandle, long nowMillis) throws DiscoveryRecordException {
+        String normalizedExpected;
+        try {
+            normalizedExpected = DiscoveryHandles.normalizeHandle(expectedHandle);
+        } catch (IllegalArgumentException e) {
+            throw new DiscoveryRecordException(DiscoveryRecordException.Reason.MALFORMED, e.getMessage(), e);
+        }
+        SignedDiscoveryRecord signed = decodeUnverified(wire);
+        if (!signed.verifySignature()) {
+            throw new DiscoveryRecordException(DiscoveryRecordException.Reason.BAD_SIGNATURE,
+                    "Discovery record signature does not verify against its embedded public key");
+        }
+        if (signed.record().isExpired(nowMillis)) {
+            throw new DiscoveryRecordException(DiscoveryRecordException.Reason.EXPIRED,
+                    "Discovery record expired at " + signed.record().expiresAt() + ", now " + nowMillis);
+        }
+        String signedHandle = DiscoveryHandles.extractHandleOrNull(signed.extensions());
+        if (!normalizedExpected.equals(signedHandle)) {
+            throw new DiscoveryRecordException(DiscoveryRecordException.Reason.PEER_ID_MISMATCH,
+                    "Discovery record signed handle @" + signedHandle
+                            + " does not match queried handle @" + normalizedExpected);
+        }
+        PeerId peerId = PeerId.of(signed.derivedPeerId());
+        String displayName = DiscoveryHandles.extractDisplayNameOrNull(signed.extensions());
+        return new VerifiedDiscoveryRecord(peerId, signed.record(), signedHandle, displayName, signed.extensions());
     }
 
     /**
@@ -181,7 +233,7 @@ public final class DiscoveryRecordCodec {
             }
 
             // DR-7: trailing extensions sit inside the signed region before publicKey + signature.
-            WireExtensions.readBlock(in, Set.of());
+            List<WireExtension> extensions = WireExtensions.readBlock(in, Set.of());
             int signedEndOffset = wire.length - in.available();
             byte[] canonicalSignedBytes = Arrays.copyOfRange(wire, 1, signedEndOffset);
 
@@ -202,7 +254,7 @@ public final class DiscoveryRecordCodec {
 
             DiscoveryRecord record = new DiscoveryRecord(
                     addresses, preKeyBundle, relayMultiaddr, expiresAt, sequence, issuedAt);
-            return new SignedDiscoveryRecord(record, publicKey, signature, canonicalSignedBytes);
+            return new SignedDiscoveryRecord(record, publicKey, signature, canonicalSignedBytes, extensions);
         } catch (DiscoveryRecordException e) {
             throw e;
         } catch (IOException | RuntimeException e) {

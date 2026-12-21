@@ -32,7 +32,8 @@ import static org.assertj.core.api.Assertions.assertThatThrownBy;
  */
 class SqliteRelaySpoolTest {
 
-    private static final List<String> RELAY_MIGRATIONS = List.of("V001__relay_spool.sql", "V002__spool_ack.sql");
+    private static final List<String> RELAY_MIGRATIONS =
+            List.of("V001__relay_spool.sql", "V002__spool_ack.sql", "V003__spool_indexes.sql");
 
     private SqliteDatabase database;
     private SqliteRelaySpool spool;
@@ -345,6 +346,39 @@ class SqliteRelaySpoolTest {
             // Attempt 21 finds 0 eligible and physically prunes the exhausted row.
             assertThat(upgradedSpool.fetchEligibleForDelivery("bob").join()).isEmpty();
             assertThat(upgradedSpool.fetchForTarget("bob").join()).isEmpty();
+        }
+    }
+
+    @Test
+    void globalAndPerSenderQuotasStopSpoolAmplificationAcrossDistinctTargets(@TempDir Path isolatedDir) throws Exception {
+        MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATIONS);
+        var limits = new SqliteRelaySpool.SpoolLimits(
+                SqliteRelaySpool.DEFAULT_TTL,
+                50,                         // per target count
+                1024 * 1024L,               // per target bytes
+                64 * 1024,                  // frame max
+                20,
+                2,                          // per-sender max count (Alice capped at 2)
+                100L,                       // per-sender max bytes
+                3,                          // global max count (spool capped at 3 across ALL targets!)
+                1024 * 1024L);              // global max bytes
+        try (SqliteDatabase isolatedDb = SqliteDatabase.openOrCreate(isolatedDir, "limits.sqlite", relayMigrations);
+             SqliteRelaySpool boundedSpool = new SqliteRelaySpool(isolatedDb.connection(), limits)) {
+            assertThat(boundedSpool.enqueue("target-1", "alice", "m1".getBytes(StandardCharsets.UTF_8)).join())
+                    .isEqualTo(EnqueueResult.ACCEPTED);
+            assertThat(boundedSpool.enqueue("target-2", "alice", "m2".getBytes(StandardCharsets.UTF_8)).join())
+                    .isEqualTo(EnqueueResult.ACCEPTED);
+            // Alice's 3rd message to target-3 hits per-sender count limit (2), even though target-3 is empty!
+            assertThat(boundedSpool.enqueue("target-3", "alice", "m3".getBytes(StandardCharsets.UTF_8)).join())
+                    .isEqualTo(EnqueueResult.REJECTED_QUOTA_EXCEEDED);
+
+            // Different sender Bob can still take the 3rd global slot.
+            assertThat(boundedSpool.enqueue("target-3", "bob", "b1".getBytes(StandardCharsets.UTF_8)).join())
+                    .isEqualTo(EnqueueResult.ACCEPTED);
+
+            // Fourth message from Carol to a brand-new target hits the global count cap (3).
+            assertThat(boundedSpool.enqueue("target-4", "carol", "c1".getBytes(StandardCharsets.UTF_8)).join())
+                    .isEqualTo(EnqueueResult.REJECTED_QUOTA_EXCEEDED);
         }
     }
 

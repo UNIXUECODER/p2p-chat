@@ -39,7 +39,7 @@ final class DaemonWebSocketFrameHandler extends SimpleChannelInboundHandler<WebS
         // BinaryWebSocketFrame arriving would mean a client doing something this protocol
         // doesn't define; closing rather than silently ignoring it is the more honest response.
         if (frame instanceof TextWebSocketFrame textFrame) {
-            WebSocketSession session = sessions.get(ctx.channel().id().asShortText());
+            WebSocketSession session = sessions.get(ctx.channel().id().asLongText());
             if (session != null) {
                 textHandler.onMessage(session, textFrame.text());
             }
@@ -59,7 +59,7 @@ final class DaemonWebSocketFrameHandler extends SimpleChannelInboundHandler<WebS
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        WebSocketSession session = sessions.remove(ctx.channel().id().asShortText());
+        WebSocketSession session = sessions.remove(ctx.channel().id().asLongText());
         if (session != null) {
             textHandler.onDisconnect(session);
         }

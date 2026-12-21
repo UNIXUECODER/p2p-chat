@@ -17,9 +17,9 @@ public final class WebSocketSession {
         this.channel = channel;
     }
 
-    /** A stable identifier for this connection — Netty's own channel id, already unique. */
+    /** A globally unique identifier for this connection — Netty's long channel id. */
     public String id() {
-        return channel.id().asShortText();
+        return channel.id().asLongText();
     }
 
     /**

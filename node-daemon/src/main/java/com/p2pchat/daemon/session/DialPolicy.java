@@ -1,15 +1,21 @@
 package com.p2pchat.daemon.session;
 
 import com.p2pchat.model.PeerId;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import java.net.InetAddress;
 import java.net.InterfaceAddress;
 import java.net.NetworkInterface;
 import java.net.SocketException;
+import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
+import java.util.function.LongSupplier;
 import java.util.regex.Pattern;
 
 /**
@@ -52,6 +58,8 @@ import java.util.regex.Pattern;
  * and discovery records) can use the same rules.
  */
 public final class DialPolicy {
+
+    private static final Logger log = LoggerFactory.getLogger(DialPolicy.class);
 
     /** The subnets this node's own network interfaces are attached to. Injected so tests don't depend on the host. */
     public interface LocalSubnets {
@@ -113,6 +121,9 @@ public final class DialPolicy {
         }
     }
 
+    public static final int DEFAULT_MAX_PEER_DIALS_PER_WINDOW = 12;
+    public static final Duration DEFAULT_DIAL_RATE_WINDOW = Duration.ofSeconds(10);
+
     private static final Pattern IPV4 =
             Pattern.compile("^(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})\\.(0|[1-9][0-9]{0,2})$");
     private static final Pattern IPV6_CHARS = Pattern.compile("^[0-9A-Fa-f:.]+$");
@@ -121,11 +132,16 @@ public final class DialPolicy {
     private final LocalSubnets localSubnets;
     private final boolean allowLoopback;
     private final boolean permitAll;
+    private final PeerDialRateLimiter rateLimiter;
 
-    private DialPolicy(LocalSubnets localSubnets, boolean allowLoopback, boolean permitAll) {
+    private DialPolicy(LocalSubnets localSubnets, boolean allowLoopback, boolean permitAll,
+                       int maxPeerDialsPerWindow, Duration dialRateWindow, LongSupplier clock) {
         this.localSubnets = localSubnets;
         this.allowLoopback = allowLoopback;
         this.permitAll = permitAll;
+        this.rateLimiter = maxPeerDialsPerWindow > 0 && dialRateWindow != null && !dialRateWindow.isZero()
+                ? new PeerDialRateLimiter(maxPeerDialsPerWindow, dialRateWindow.toMillis(), clock)
+                : null;
     }
 
     /**
@@ -135,7 +151,19 @@ public final class DialPolicy {
      *                      machine with no LAN can still talk. Everything else stays blocked.
      */
     public static DialPolicy strict(LocalSubnets localSubnets, boolean allowLoopback) {
-        return new DialPolicy(Objects.requireNonNull(localSubnets, "localSubnets"), allowLoopback, false);
+        return strict(localSubnets, allowLoopback,
+                DEFAULT_MAX_PEER_DIALS_PER_WINDOW, DEFAULT_DIAL_RATE_WINDOW, System::currentTimeMillis);
+    }
+
+    /** Strict policy with configurable per-peer dial rate limiting (F-6). */
+    public static DialPolicy strict(LocalSubnets localSubnets, boolean allowLoopback,
+                                    int maxPeerDialsPerWindow, Duration dialRateWindow, LongSupplier clock) {
+        if (maxPeerDialsPerWindow < 1) {
+            throw new IllegalArgumentException("maxPeerDialsPerWindow must be positive");
+        }
+        return new DialPolicy(Objects.requireNonNull(localSubnets, "localSubnets"), allowLoopback, false,
+                maxPeerDialsPerWindow, Objects.requireNonNull(dialRateWindow, "dialRateWindow"),
+                Objects.requireNonNull(clock, "clock"));
     }
 
     /**
@@ -143,25 +171,90 @@ public final class DialPolicy {
      * the name is deliberately blunt so its use is obvious in review. Never use it in production wiring.
      */
     public static DialPolicy permitAll() {
-        return new DialPolicy(List::of, true, true);
+        return new DialPolicy(List::of, true, true, 0, Duration.ZERO, System::currentTimeMillis);
     }
 
     /**
-     * The call-site API: returns {@code address} if the daemon may dial it, otherwise {@code null}
-     * (after logging why) -- which the send path treats as "no direct address, use the relay".
-     * A {@code null} or blank address returns {@code null} without logging: there is nothing to dial.
+     * The call-site API for inbound peer-supplied addresses: returns {@code address} if the daemon
+     * may dial it (passing both address validation and per-peer rate limiting), otherwise {@code null}.
      */
     public String filter(PeerId authenticatedSender, String address, String purpose) {
+        return filterInternal(authenticatedSender, address, purpose, true);
+    }
+
+    /**
+     * F-6: prefers a verified discovery-route address ({@code verifiedDirectAddress}) over a
+     * message-embedded {@code senderAddress}, validating whichever candidate is used.
+     */
+    public String filterPreferred(PeerId authenticatedSender, String verifiedDirectAddress,
+                                  String messageEmbeddedAddress, String purpose) {
+        if (verifiedDirectAddress != null && !verifiedDirectAddress.isBlank()) {
+            String verifiedAllowed = filterInternal(authenticatedSender, verifiedDirectAddress,
+                    purpose + " (verified route)", true);
+            if (verifiedAllowed != null) {
+                return verifiedAllowed;
+            }
+        }
+        return filterInternal(authenticatedSender, messageEmbeddedAddress, purpose, true);
+    }
+
+    /**
+     * F-10b: applies the same address-scope and canonical-literal policy to stored discovery routes
+     * ({@code peer_routes}) before initiating an outbound direct dial, without burning the inbound
+     * peer-triggered rate-limit budget.
+     */
+    public String filterRoute(PeerId targetPeer, String routeAddress, String purpose) {
+        return filterInternal(targetPeer, routeAddress, purpose, false);
+    }
+
+    private String filterInternal(PeerId peer, String address, String purpose, boolean applyRateLimit) {
         if (address == null || address.isBlank()) {
             return null;
         }
-        Decision decision = evaluate(authenticatedSender, address);
-        if (decision.allowed()) {
-            return address;
+        Decision decision = evaluate(peer, address);
+        if (!decision.allowed()) {
+            log.warn("not dialing address for {} ({}): {} (address={})",
+                    purpose, peer, decision.reason(), sanitise(address));
+            return null;
         }
-        System.err.println("[dial-policy] not dialing peer-supplied address for " + purpose + " from "
-                + authenticatedSender + ": " + decision.reason() + " (address=" + sanitise(address) + ")");
-        return null;
+        if (applyRateLimit && rateLimiter != null && peer != null && !rateLimiter.tryAcquire(peer.value())) {
+            log.warn("dial rate limit exceeded for {} ({}) -- falling back to relay", purpose, peer);
+            return null;
+        }
+        return address;
+    }
+
+    private static final class PeerDialRateLimiter {
+        private static final int MAX_PEERS = 4096;
+        private final int maxDials;
+        private final long windowMs;
+        private final LongSupplier clock;
+        private final Map<String, long[]> windows = new LinkedHashMap<>(16, 0.75f, true) {
+            @Override
+            protected boolean removeEldestEntry(Map.Entry<String, long[]> eldest) {
+                return size() > MAX_PEERS;
+            }
+        };
+
+        PeerDialRateLimiter(int maxDials, long windowMs, LongSupplier clock) {
+            this.maxDials = maxDials;
+            this.windowMs = windowMs;
+            this.clock = clock;
+        }
+
+        synchronized boolean tryAcquire(String peerId) {
+            long now = clock.getAsLong();
+            long[] state = windows.get(peerId);
+            if (state == null || now - state[0] >= windowMs) {
+                windows.put(peerId, new long[]{now, 1L});
+                return true;
+            }
+            if (state[1] >= maxDials) {
+                return false;
+            }
+            state[1]++;
+            return true;
+        }
     }
 
     public Decision evaluate(PeerId authenticatedSender, String address) {

@@ -173,6 +173,27 @@ public final class SqliteSignalProtocolStore implements ManagedPreKeyStore, Prov
     }
 
     @Override
+    public boolean deleteIdentityAndSession(SignalProtocolAddress address) {
+        String key = addressKey(address);
+        return database.inTransaction(() -> {
+            int deletedId;
+            int deletedSess;
+            try (PreparedStatement s1 = database.connection().prepareStatement(
+                    "DELETE FROM signal_identities WHERE address = ?");
+                 PreparedStatement s2 = database.connection().prepareStatement(
+                         "DELETE FROM signal_sessions WHERE address = ?")) {
+                s1.setString(1, key);
+                deletedId = s1.executeUpdate();
+                s2.setString(1, key);
+                deletedSess = s2.executeUpdate();
+            } catch (SQLException e) {
+                throw new RuntimeException("Failed to reset Signal identity and session for " + key, e);
+            }
+            return (deletedId + deletedSess) > 0;
+        });
+    }
+
+    @Override
     public IdentityChange saveIdentity(SignalProtocolAddress address, IdentityKey identityKey) {
         IdentityKey existing = getIdentity(address);
         byte[] newBytes = identityKey.serialize();

@@ -45,6 +45,10 @@ class RpcJsonMapperTest {
         assertThat(json.get("displayName").asString()).isEqualTo("Bob");
         assertThat(json.get("verified").asBoolean()).isTrue();
         assertThat(json.get("addedAt").asLong()).isEqualTo(2000L);
+        assertThat(json.has("warnings")).isFalse();
+
+        JsonObject warned = RpcJsonMapper.contactJson(contact, List.of("RELAY_MISMATCH: test"));
+        assertThat(warned.get("warnings").asArray().get(0).asString()).contains("RELAY_MISMATCH");
     }
 
     @Test
@@ -108,6 +112,22 @@ class RpcJsonMapperTest {
                 .isEqualTo("/ip4/127.0.0.1/tcp/9300/p2p/12D3KooWMe");
         assertThat(json.get("relayConnected").asBoolean()).isFalse();
         assertThat(json.get("connectedPeerCount").asLong()).isEqualTo(2L);
+        assertThat(json.get("relayState").asString()).isEqualTo("NONE_CONFIGURED");
+        assertThat(json.get("activeRelay").isNull()).isTrue();
+        assertThat(json.get("lastDiscoveryPublishAt").isNull()).isTrue();
+    }
+
+    @Test
+    void networkStatusJsonIncludesA4fRelayStateActiveRelayAndLastPublish() {
+        JsonObject json = RpcJsonMapper.networkStatusJson(
+                PeerId.of("12D3KooWMe"), "Me",
+                new String[]{"/ip4/127.0.0.1/tcp/9300/p2p/12D3KooWMe"},
+                true, 1, "FAILED_OVER", "/ip4/127.0.0.1/tcp/9102/p2p/Relay2", 1_700_000_000_000L);
+
+        assertThat(json.get("relayConnected").asBoolean()).isTrue();
+        assertThat(json.get("relayState").asString()).isEqualTo("FAILED_OVER");
+        assertThat(json.get("activeRelay").asString()).isEqualTo("/ip4/127.0.0.1/tcp/9102/p2p/Relay2");
+        assertThat(json.get("lastDiscoveryPublishAt").asLong()).isEqualTo(1_700_000_000_000L);
     }
 
     @Test

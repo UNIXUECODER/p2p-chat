@@ -77,8 +77,8 @@ public final class ChatMessageCodec {
     }
 
     public static ChatWireMessage decode(byte[] wire) {
-        if (wire.length < 2) {
-            throw new IllegalArgumentException("Chat message too short: " + wire.length + " bytes");
+        if (wire == null || wire.length < 2) {
+            throw new IllegalArgumentException("Chat message too short: " + (wire == null ? "null" : wire.length + " bytes"));
         }
         ByteBuffer buf = ByteBuffer.wrap(wire);
         byte marker = buf.get();
@@ -86,12 +86,16 @@ public final class ChatMessageCodec {
         if (version != PROTOCOL_VERSION) {
             throw new UnsupportedProtocolVersionException(version, PROTOCOL_VERSION);
         }
-        return switch (marker) {
-            case CHAT_MESSAGE_MARKER -> decodeChatMessage(buf);
-            case DELIVERY_RECEIPT_MARKER -> decodeDeliveryReceipt(buf);
-            case READ_RECEIPT_MARKER -> decodeReadReceipt(buf);
-            default -> throw new IllegalArgumentException("Unknown chat message marker: " + marker);
-        };
+        try {
+            return switch (marker) {
+                case CHAT_MESSAGE_MARKER -> decodeChatMessage(buf);
+                case DELIVERY_RECEIPT_MARKER -> decodeDeliveryReceipt(buf);
+                case READ_RECEIPT_MARKER -> decodeReadReceipt(buf);
+                default -> throw new IllegalArgumentException("Unknown chat message marker: " + marker);
+            };
+        } catch (java.nio.BufferUnderflowException e) {
+            throw new IllegalArgumentException("Truncated chat wire message", e);
+        }
     }
 
     private static byte[] encodeChatMessage(ChatMessagePayload chat, java.util.List<WireExtension> extensions) {
@@ -151,7 +155,14 @@ public final class ChatMessageCodec {
             throw new IllegalArgumentException("Truncated chat message: missing reply flag");
         }
         byte replyFlag = buf.get();
-        String replyToMessageId = (replyFlag == HAS_REPLY) ? getString(buf) : null;
+        String replyToMessageId;
+        if (replyFlag == HAS_REPLY) {
+            replyToMessageId = getString(buf);
+        } else if (replyFlag == NO_REPLY) {
+            replyToMessageId = null;
+        } else {
+            throw new IllegalArgumentException("Invalid reply flag: " + replyFlag);
+        }
         if (!buf.hasRemaining()) {
             throw new IllegalArgumentException("Truncated chat message: missing identity-binding flag");
         }

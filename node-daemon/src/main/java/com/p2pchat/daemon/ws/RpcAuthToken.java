@@ -48,25 +48,7 @@ public final class RpcAuthToken {
         byte[] randomBytes = new byte[TOKEN_BYTES];
         new SecureRandom().nextBytes(randomBytes);
         String token = HexFormat.of().formatHex(randomBytes);
-        writeOwnerOnly(tokenFile, token.getBytes(StandardCharsets.UTF_8));
+        com.p2pchat.model.security.SecureFileIO.writeOwnerOnly(tokenFile, token.getBytes(StandardCharsets.UTF_8));
         return token;
-    }
-
-    // Third copy of this exact helper -- see JavaIdentityService/SignalIdentityVault/
-    // SqliteDatabase's own copies (pre-m6h-hardening-plan.md finding C-2) for why it's duplicated
-    // rather than shared: this module doesn't depend on either of those, and the alternative is
-    // manufacturing a coupling point for five lines of code.
-    private static void writeOwnerOnly(Path path, byte[] bytes) throws IOException {
-        if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            Files.write(path, bytes); // documented gap on non-POSIX filesystems, e.g. Windows
-            return;
-        }
-        Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
-        FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(ownerOnly);
-        try (SeekableByteChannel channel = Files.newByteChannel(path,
-                EnumSet.of(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE),
-                attr)) {
-            channel.write(ByteBuffer.wrap(bytes));
-        }
     }
 }

@@ -1,16 +1,13 @@
 package com.p2pchat.identity;
 
+import com.p2pchat.model.security.KeyVaultCipher;
+import com.p2pchat.model.security.SecureFileIO;
+import com.p2pchat.model.security.VaultKeyManager;
+
 import java.io.IOException;
-import java.nio.ByteBuffer;
-import java.nio.channels.SeekableByteChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.StandardCopyOption;
-import java.nio.file.StandardOpenOption;
-import java.nio.file.attribute.FileAttribute;
-import java.nio.file.attribute.PosixFilePermission;
-import java.nio.file.attribute.PosixFilePermissions;
 import java.security.GeneralSecurityException;
 import java.security.KeyFactory;
 import java.security.KeyPair;
@@ -20,18 +17,33 @@ import java.security.NoSuchAlgorithmException;
 import java.security.PrivateKey;
 import java.security.spec.EdECPrivateKeySpec;
 import java.security.spec.PKCS8EncodedKeySpec;
-import java.util.EnumSet;
-import java.util.Set;
+import java.util.Arrays;
 
 public class JavaIdentityService implements IdentityService {
 
     /** F-13b: longest accepted display name, in Unicode code points. */
     public static final int MAX_DISPLAY_NAME_LENGTH = 64;
 
+    private static final String IDENTITY_KEY_PURPOSE = "identity.key";
+
     private final Path baseDir;
+    private volatile byte[] vaultMasterKey;
 
     public JavaIdentityService(Path baseDir) {
+        this(baseDir, null);
+    }
+
+    public JavaIdentityService(Path baseDir, byte[] vaultMasterKey) {
         this.baseDir = baseDir;
+        this.vaultMasterKey = vaultMasterKey != null ? vaultMasterKey.clone() : null;
+    }
+
+    /** Supplies the unlocked 32-byte vault master key (used after {@code vault.unlock}). */
+    public void setVaultMasterKey(byte[] vaultMasterKey) {
+        if (vaultMasterKey != null && vaultMasterKey.length != KeyVaultCipher.MASTER_KEY_BYTES) {
+            throw new IllegalArgumentException("vaultMasterKey must be 32 bytes");
+        }
+        this.vaultMasterKey = vaultMasterKey != null ? vaultMasterKey.clone() : null;
     }
 
     @Override
@@ -50,18 +62,22 @@ public class JavaIdentityService implements IdentityService {
 
             byte[] publicKeyBytes = keyPair.getPublic().getEncoded();
             byte[] privateKeyBytes = keyPair.getPrivate().getEncoded();
+            byte[] encryptedPrivateKey;
+            try {
+                encryptedPrivateKey = KeyVaultCipher.encryptWithMasterKey(
+                        privateKeyBytes, resolveMasterKey(), IDENTITY_KEY_PURPOSE);
+            } finally {
+                Arrays.fill(privateKeyBytes, (byte) 0);
+            }
+
             long createdAt = System.currentTimeMillis();
             byte[] metaBytes = (displayName + "\n" + createdAt).getBytes(StandardCharsets.UTF_8);
 
             // F-13b: hasIdentity() keys off identity.pub, so identity.pub must be the LAST file to
-            // appear. Each file is written to a temporary name and then moved into place, so no
-            // reader ever sees a half-written file, and a failure at any earlier step leaves
-            // hasIdentity() false (and the leftovers are simply overwritten by the next attempt).
-            // Before this fix the public key was written first, so a failure writing the private
-            // key or meta left an identity that "existed" but could never load.
-            writeThenMove(baseDir.resolve("identity.key"), privateKeyBytes, true);
-            writeThenMove(baseDir.resolve("identity.meta"), metaBytes, false);
-            writeThenMove(baseDir.resolve("identity.pub"), publicKeyBytes, false);
+            // appear. Each file is written to a sibling .tmp and atomically renamed into place.
+            SecureFileIO.writeOwnerOnly(baseDir.resolve("identity.key"), encryptedPrivateKey);
+            SecureFileIO.writeAtomic(baseDir.resolve("identity.meta"), metaBytes);
+            SecureFileIO.writeAtomic(baseDir.resolve("identity.pub"), publicKeyBytes);
 
             String peerId = derivePeerId(publicKeyBytes);
             return new Identity(peerId, displayName, publicKeyBytes, createdAt);
@@ -71,16 +87,6 @@ public class JavaIdentityService implements IdentityService {
         }
     }
 
-    /**
-     * F-13b: identity.meta is {@code displayName + "\n" + createdAt}, so a name containing a line
-     * break corrupts it. Rejects null, anything longer than {@link #MAX_DISPLAY_NAME_LENGTH} code
-     * points, and control or line/paragraph-separator characters (which includes {@code \n},
-     * {@code \r}, {@code \t}, NUL, NEL and U+2028/U+2029). Ordinary Unicode -- accents, CJK,
-     * emoji, ZWJ sequences -- is accepted. Throws before anything is written, so a rejected name
-     * never creates files. Unicode format characters (bidi overrides) are deliberately NOT
-     * rejected here: they are a display-spoofing concern for the UI (finding C-4), and rejecting
-     * the whole category would also reject the zero-width joiner that emoji sequences need.
-     */
     private static void validateDisplayName(String displayName) {
         if (displayName == null) {
             throw new IllegalArgumentException("displayName must not be null");
@@ -104,8 +110,6 @@ public class JavaIdentityService implements IdentityService {
         }
         try {
             byte[] publicKeyBytes = Files.readAllBytes(baseDir.resolve("identity.pub"));
-            // F-13b: split at the LAST newline, not the first. createdAt (digits) can never contain
-            // one, so this stays correct for files written by older builds whose display name did.
             String meta = Files.readString(baseDir.resolve("identity.meta"), StandardCharsets.UTF_8).stripTrailing();
             int separator = meta.lastIndexOf('\n');
             if (separator < 0) {
@@ -130,63 +134,44 @@ public class JavaIdentityService implements IdentityService {
         if (!hasIdentity()) {
             throw new IllegalStateException("No identity found in " + baseDir + " — call createIdentity() first");
         }
+        Path keyFile = baseDir.resolve("identity.key");
+        byte[] pkcs8Bytes = null;
         try {
-            byte[] pkcs8Bytes = Files.readAllBytes(baseDir.resolve("identity.key"));
+            byte[] onDisk = Files.readAllBytes(keyFile);
+            byte[] masterKey = resolveMasterKey();
+            if (KeyVaultCipher.isEncryptedEnvelope(onDisk)) {
+                pkcs8Bytes = KeyVaultCipher.decryptWithMasterKey(onDisk, masterKey, IDENTITY_KEY_PURPOSE);
+            } else {
+                // Legacy plaintext PKCS#8 identity.key from older builds: validate first, then
+                // transparently migrate on disk to an AES-256-GCM P2PV envelope.
+                pkcs8Bytes = onDisk;
+            }
             KeyFactory keyFactory = KeyFactory.getInstance("Ed25519");
             PrivateKey privateKey = keyFactory.generatePrivate(new PKCS8EncodedKeySpec(pkcs8Bytes));
             EdECPrivateKeySpec edSpec = keyFactory.getKeySpec(privateKey, EdECPrivateKeySpec.class);
-            return edSpec.getBytes();
+            byte[] seed = edSpec.getBytes();
+            if (!KeyVaultCipher.isEncryptedEnvelope(onDisk)) {
+                byte[] encrypted = KeyVaultCipher.encryptWithMasterKey(pkcs8Bytes, masterKey, IDENTITY_KEY_PURPOSE);
+                SecureFileIO.writeOwnerOnly(keyFile, encrypted);
+            }
+            return seed;
+        } catch ( com.p2pchat.model.security.VaultLockedException e ) {
+            throw e;
         } catch (GeneralSecurityException | IOException e) {
             throw new RuntimeException("Failed to extract raw private key seed", e);
-        }
-    }
-
-    /**
-     * Writes {@code bytes} to {@code path} with owner-only permissions ({@code rw-------} / 0600)
-     * applied at file-creation time, not via a {@code chmod} afterward — a post-creation chmod
-     * leaves a real (if narrow) window where the file exists on disk at default/umask
-     * permissions before being locked down, which on a shared or multi-user machine is exactly
-     * the exposure this exists to close. See pre-m6h-hardening-plan.md finding C-2.
-     *
-     * <p>On a filesystem that doesn't support POSIX permissions (Windows, most notably),
-     * {@code PosixFilePermissions} isn't usable at all, and there's no direct JDK equivalent for
-     * "owner-only" that works the same way — a real fix there means an ACL-based approach, which
-     * is out of scope here. Falls back to a plain write and documents the gap rather than
-     * throwing, matching the audit's own guidance: this is an interim measure ahead of the
-     * OS-keychain integration already tracked as the real, full fix (see README, M0 section).
-     */
-    private static void writeOwnerOnly(Path path, byte[] bytes) throws IOException {
-        if (!path.getFileSystem().supportedFileAttributeViews().contains("posix")) {
-            Files.write(path, bytes); // documented gap on non-POSIX filesystems — see Javadoc above
-            return;
-        }
-        Set<PosixFilePermission> ownerOnly = PosixFilePermissions.fromString("rw-------");
-        FileAttribute<Set<PosixFilePermission>> attr = PosixFilePermissions.asFileAttribute(ownerOnly);
-        try (SeekableByteChannel channel = Files.newByteChannel(path,
-                EnumSet.of(StandardOpenOption.CREATE, StandardOpenOption.TRUNCATE_EXISTING, StandardOpenOption.WRITE),
-                attr)) {
-            channel.write(ByteBuffer.wrap(bytes));
-        }
-    }
-
-    /**
-     * Writes {@code bytes} to a sibling temporary file, then moves it onto {@code target} with
-     * {@link StandardCopyOption#ATOMIC_MOVE} (replacing any leftover from an earlier failed
-     * attempt). The temporary file is created with owner-only permissions when {@code ownerOnly}
-     * (a move preserves them), and is removed if anything fails.
-     */
-    private static void writeThenMove(Path target, byte[] bytes, boolean ownerOnly) throws IOException {
-        Path temporary = target.resolveSibling(target.getFileName() + ".tmp");
-        try {
-            if (ownerOnly) {
-                writeOwnerOnly(temporary, bytes);
-            } else {
-                Files.write(temporary, bytes);
-            }
-            Files.move(temporary, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
         } finally {
-            Files.deleteIfExists(temporary);
+            if (pkcs8Bytes != null) {
+                Arrays.fill(pkcs8Bytes, (byte) 0);
+            }
         }
+    }
+
+    private byte[] resolveMasterKey() {
+        byte[] explicit = this.vaultMasterKey;
+        if (explicit != null) {
+            return explicit;
+        }
+        return VaultKeyManager.loadOrCreateUnlockedMasterKey(baseDir);
     }
 
     private String derivePeerId(byte[] publicKeyBytes) throws NoSuchAlgorithmException {

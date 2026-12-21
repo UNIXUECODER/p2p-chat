@@ -46,4 +46,29 @@ class SignalIdentityVaultTest {
             assertThat(permissions).as("permissions of %s", fileName).isEqualTo("rw-------");
         }
     }
+
+    @Test
+    void signalIdentityKeyIsEncryptedAtRestAndLegacyPlaintextAutoMigrates(@TempDir Path tempDir) throws Exception {
+        SignalIdentity created = SignalIdentityVault.loadOrCreate(tempDir);
+        assertThat(com.p2pchat.model.security.KeyVaultCipher.isEncryptedEnvelope(
+                Files.readAllBytes(tempDir.resolve("signal-identity.key")))).isTrue();
+
+        // Simulate legacy unencrypted protobuf signal-identity.key
+        Path legacyDir = tempDir.resolve("legacy");
+        Files.createDirectories(legacyDir);
+        org.signal.libsignal.protocol.IdentityKeyPair legacyKp =
+                org.signal.libsignal.protocol.IdentityKeyPair.generate();
+        Files.write(legacyDir.resolve("signal-identity.key"), legacyKp.serialize());
+        Files.write(legacyDir.resolve("signal-identity.reg"),
+                java.nio.ByteBuffer.allocate(4).putInt(4242).array());
+
+        SignalIdentity migrated = SignalIdentityVault.loadOrCreate(legacyDir);
+        assertThat(migrated.registrationId()).isEqualTo(4242);
+        assertThat(migrated.keyPair().serialize()).isEqualTo(legacyKp.serialize());
+        assertThat(com.p2pchat.model.security.KeyVaultCipher.isEncryptedEnvelope(
+                Files.readAllBytes(legacyDir.resolve("signal-identity.key")))).isTrue();
+        assertThat(SignalIdentityVault.loadOrCreate(legacyDir).keyPair().serialize())
+                .isEqualTo(legacyKp.serialize());
+        assertThat(created.keyPair().serialize()).isNotEqualTo(legacyKp.serialize());
+    }
 }

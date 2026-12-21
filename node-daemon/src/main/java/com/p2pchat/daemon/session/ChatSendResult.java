@@ -32,8 +32,13 @@ import com.p2pchat.network.ConnectivityStatus;
  *                   {@code messages.history} would show). A caller cannot currently tell these two
  *                   apart from this result alone — named here as a real, narrow distinction this
  *                   record doesn't yet surface, not silently smoothed over.
- * @param status     identical meaning to {@link SessionManager#sendFile}'s own {@link
- *                   FileSendResult#status}.
+ * @param status        identical meaning to {@link SessionManager#sendFile}'s own {@link
+ *                      FileSendResult#status}.
+ * @param failureReason optional machine-readable reason when delivery fails locally (e.g.
+ *                      {@code "RELAY_MISMATCH"} under F-10c), or {@code null} otherwise.
  */
-public record ChatSendResult(String messageId, ConnectivityStatus status) {
+public record ChatSendResult(String messageId, ConnectivityStatus status, String failureReason) {
+    public ChatSendResult(String messageId, ConnectivityStatus status) {
+        this(messageId, status, null);
+    }
 }

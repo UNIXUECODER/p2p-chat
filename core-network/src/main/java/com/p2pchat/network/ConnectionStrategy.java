@@ -2,6 +2,9 @@ package com.p2pchat.network;
 
 import com.p2pchat.model.PeerId;
 
+import java.util.Objects;
+import java.util.function.Supplier;
+
 /**
  * M3b: tries a direct connection first, falling back to a relay only if
  * that fails or times out — built entirely on primitives already proven
@@ -30,61 +33,105 @@ public class ConnectionStrategy {
 
     private final PeerNetworkService network;
     private final long directTimeoutMillis;
-    private final RelaySession relaySession;
+    private final Supplier<RelaySession> relaySessionSupplier;
+    private final PeerPathTracker pathTracker;
 
     public ConnectionStrategy(PeerNetworkService network, long directTimeoutMillis) {
-        this(network, directTimeoutMillis, null);
+        this(network, directTimeoutMillis, (RelaySession) null);
     }
 
     public ConnectionStrategy(PeerNetworkService network, long directTimeoutMillis, RelaySession relaySession) {
-        this.network = network;
-        this.directTimeoutMillis = directTimeoutMillis;
-        this.relaySession = relaySession;
+        this(network, directTimeoutMillis, () -> relaySession, new PeerPathTracker());
     }
 
     /**
-     * Attempts to reach a peer: direct first (if directMultiaddr is non-null
-     * and non-blank), bounded by directTimeoutMillis, falling back to the
-     * given relay if direct isn't available, fails, or times out. Pass null
-     * (or a blank string) for directMultiaddr to skip straight to relay —
-     * useful once a peer's direct reachability is already known to be poor.
+     * A-4b constructor: resolves the currently active {@link RelaySession} dynamically on each send
+     * so {@code RelayManager} failovers take effect without reconstructing {@code ConnectionStrategy}.
+     */
+    public ConnectionStrategy(PeerNetworkService network, long directTimeoutMillis,
+                              Supplier<RelaySession> relaySessionSupplier) {
+        this(network, directTimeoutMillis, relaySessionSupplier, new PeerPathTracker());
+    }
+
+    /** Full A-4b / F-10a constructor allowing shared/injected {@link PeerPathTracker}. */
+    public ConnectionStrategy(PeerNetworkService network, long directTimeoutMillis,
+                              Supplier<RelaySession> relaySessionSupplier, PeerPathTracker pathTracker) {
+        this.network = Objects.requireNonNull(network, "network must not be null");
+        this.directTimeoutMillis = directTimeoutMillis;
+        this.relaySessionSupplier = relaySessionSupplier != null ? relaySessionSupplier : () -> null;
+        this.pathTracker = pathTracker != null ? pathTracker : new PeerPathTracker();
+    }
+
+    public PeerPathTracker pathTracker() {
+        return pathTracker;
+    }
+
+    /**
+     * Attempts to reach a peer: direct first (when {@code directMultiaddr} is non-blank and
+     * {@link #pathTracker} is not in a direct-failure backoff window), falling back to relay on
+     * failure or backoff skip.
      */
     public ConnectivityStatus send(String directMultiaddr, String relayMultiaddr, String targetPeerId, byte[] data) {
-        if (directMultiaddr != null && !directMultiaddr.isBlank()) {
+        return send(directMultiaddr, relayMultiaddr, targetPeerId, data, RelayFrame.LIVE_DELIVERY_SPOOL_ID);
+    }
+
+    /** DR-10 overload passing {@code trackingId} to the relay on {@code FORWARD} for {@code STORED} correlation. */
+    public ConnectivityStatus send(String directMultiaddr, String relayMultiaddr, String targetPeerId, byte[] data,
+                                   long trackingId) {
+        return sendInternal(directMultiaddr, relayMultiaddr, targetPeerId, data, true, trackingId);
+    }
+
+    /**
+     * F-10c: direct-only attempt used when the peer belongs to a different relay so we do not
+     * silently drop frames into our own mismatched relay spool.
+     */
+    public ConnectivityStatus sendDirectOnly(String directMultiaddr, String targetPeerId, byte[] data) {
+        return sendInternal(directMultiaddr, null, targetPeerId, data, false, RelayFrame.LIVE_DELIVERY_SPOOL_ID);
+    }
+
+    private ConnectivityStatus sendInternal(String directMultiaddr, String relayMultiaddr,
+                                            String targetPeerId, byte[] data, boolean allowRelayFallback,
+                                            long trackingId) {
+        boolean attemptedDirect = false;
+        if (directMultiaddr != null && !directMultiaddr.isBlank()
+                && (targetPeerId == null || pathTracker.shouldAttemptDirect(targetPeerId))) {
+            attemptedDirect = true;
+            long timeoutMs = targetPeerId != null
+                    ? pathTracker.directDialTimeoutMillis(targetPeerId, directTimeoutMillis)
+                    : directTimeoutMillis;
             try {
-                network.sendEnvelope(directMultiaddr, data, directTimeoutMillis);
+                network.sendEnvelope(directMultiaddr, data, timeoutMs);
+                if (targetPeerId != null) {
+                    pathTracker.recordDirectSuccess(targetPeerId);
+                }
                 return ConnectivityStatus.DIRECT;
             } catch (Exception directFailure) {
-                // Direct didn't work — fall through to the relay attempt below,
-                // deliberately not distinguishing "timed out" from "refused" from
-                // "malformed address" here. A real production system would want
-                // that distinction (to avoid retrying a malformed address forever,
-                // for instance); scoped out of M3b as a known simplification.
+                // Direct didn't work — record failure backoff & fall through to relay below.
             }
         }
 
-        if (relaySession != null && targetPeerId != null) {
-            // A-1 path: reuse the persistent session rather than dialing. relayMultiaddr is
-            // intentionally not consulted here — the session was already configured with its own
-            // relay address at construction time (see RelaySession's own Javadoc); accepting a
-            // second, possibly-different address per call isn't a case this project has an actual
-            // use for yet (A-4 territory if it ever becomes one), and silently ignoring a mismatch
-            // is preferable to guessing which one the caller actually meant.
-            return relaySession.send(targetPeerId, data) ? ConnectivityStatus.RELAYED : ConnectivityStatus.UNREACHABLE;
+        ConnectivityStatus fallback = allowRelayFallback
+                ? sendViaRelay(relayMultiaddr, targetPeerId, data, trackingId)
+                : ConnectivityStatus.UNREACHABLE;
+        if (targetPeerId != null) {
+            PeerPathTracker.PathOutcome outcome = toOutcome(fallback);
+            if (attemptedDirect) {
+                pathTracker.recordDirectFailure(targetPeerId, outcome);
+            } else {
+                pathTracker.recordRelayOnly(targetPeerId, outcome);
+            }
+        }
+        return fallback;
+    }
+
+    private ConnectivityStatus sendViaRelay(String relayMultiaddr, String targetPeerId, byte[] data, long trackingId) {
+        RelaySession activeRelay = relaySessionSupplier.get();
+        if (activeRelay != null && targetPeerId != null) {
+            return activeRelay.send(targetPeerId, data, trackingId)
+                    ? ConnectivityStatus.RELAYED : ConnectivityStatus.UNREACHABLE;
         }
 
         if (relayMultiaddr != null && targetPeerId != null) {
-            // Legacy path (pre-A-1): dial-per-send, exactly as before -- kept for any caller not
-            // yet constructed with a RelaySession, not a fallback for when the session fails.
-            // Deliberately still doesn't call relay.close() despite RelayController now having
-            // one: every existing verified caller of this path (ReachPeerMain, RelayForwardMain,
-            // OutboundMessageServiceTest's relay-fallback case) relies on writeAndFlush's write
-            // actually reaching the wire before teardown -- see those demo Mains' own
-            // Thread.sleep(500) comments for the exact race this would reopen if closed
-            // immediately after send() with no such wait. RelaySession is the real fix (the
-            // connection is kept, never per-send, so this race can't occur there); patching this
-            // path safely would need the same care and isn't worth the risk to already-verified
-            // code for a path this milestone is actively migrating callers off of.
             try {
                 RelayController relay = network.connectToRelay(relayMultiaddr, new RelayEventHandler() {
                     @Override
@@ -99,7 +146,7 @@ public class ConnectionStrategy {
                     public void onDisconnected(PeerId peerId, RelayController controller) {
                     }
                 });
-                relay.send(new RelayFrame(true, targetPeerId, data));
+                relay.send(new RelayFrame(RelayFrameType.FORWARD, targetPeerId, data, trackingId));
                 return ConnectivityStatus.RELAYED;
             } catch (Exception relayFailure) {
                 return ConnectivityStatus.UNREACHABLE;
@@ -107,5 +154,13 @@ public class ConnectionStrategy {
         }
 
         return ConnectivityStatus.UNREACHABLE;
+    }
+
+    private static PeerPathTracker.PathOutcome toOutcome(ConnectivityStatus status) {
+        return switch (status) {
+            case DIRECT -> PeerPathTracker.PathOutcome.DIRECT;
+            case RELAYED -> PeerPathTracker.PathOutcome.RELAYED;
+            case UNREACHABLE -> PeerPathTracker.PathOutcome.UNREACHABLE;
+        };
     }
 }

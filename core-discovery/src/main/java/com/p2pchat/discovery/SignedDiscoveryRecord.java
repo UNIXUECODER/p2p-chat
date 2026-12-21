@@ -1,34 +1,36 @@
 package com.p2pchat.discovery;
 
+import com.p2pchat.model.wire.WireExtension;
+
 import java.security.Signature;
 import java.util.Arrays;
+import java.util.List;
 
 /**
- * A {@link DiscoveryRecord} plus the raw Ed25519 public key and signature that vouch for it —
- * decoded off the wire but not yet trusted. {@link DiscoveryRecordCodec#decodeUnverified}
- * returns this; callers should normally reach for
- * {@link DiscoveryRecordCodec#verifyAndDecode} instead of using this type directly, since
- * decoding successfully only means the bytes were well-formed, not that they're authentic.
- *
- * <p>The embedded public key is the actual identity claim: {@link #derivedPeerId()}
- * recomputes the libp2p peer ID that key implies, and the caller compares it against the peer
- * ID it was actually looking up. This is what prevents a relay — malicious, compromised, or
- * merely careless — from substituting a different peer's (or its own) pre-key bundle into a
- * lookup response: it can forge any {@link DiscoveryRecord} content it likes, but it cannot
- * forge a signature that verifies under a public key whose derived peer ID matches someone
- * else's, without that someone else's private key. This is also why signing this way needs no
- * separate certificate authority or prior key exchange — a libp2p peer ID for an Ed25519 key
- * *is*, by construction, a hash of that same key, so "does this key belong to this peer ID" is
- * arithmetic, not a trust question.
+ * A {@link DiscoveryRecord} plus the raw Ed25519 public key, signature, and signed DR-7
+ * {@link WireExtension}s decoded off the wire before trust verification.
  */
 public record SignedDiscoveryRecord(
         DiscoveryRecord record,
         byte[] publicKey,
         byte[] signature,
-        byte[] canonicalSignedBytes
+        byte[] canonicalSignedBytes,
+        List<WireExtension> extensions
 ) {
     public SignedDiscoveryRecord(DiscoveryRecord record, byte[] publicKey, byte[] signature) {
-        this(record, publicKey, signature, null);
+        this(record, publicKey, signature, null, List.of());
+    }
+
+    public SignedDiscoveryRecord(
+            DiscoveryRecord record,
+            byte[] publicKey,
+            byte[] signature,
+            byte[] canonicalSignedBytes) {
+        this(record, publicKey, signature, canonicalSignedBytes, List.of());
+    }
+
+    public SignedDiscoveryRecord {
+        extensions = extensions == null ? List.of() : List.copyOf(extensions);
     }
 
     public String derivedPeerId() {
@@ -36,14 +38,14 @@ public record SignedDiscoveryRecord(
     }
 
     /**
-     * Verifies only the signature over this record's canonical unsigned encoding (including DR-7
-     * trailing extensions inside the signed region) — no peer-ID or expiry check.
+     * Verifies the Ed25519 signature over this record's canonical unsigned encoding (including
+     * DR-7 trailing extensions inside the signed region).
      */
     public boolean verifySignature() {
         try {
             byte[] canonical = canonicalSignedBytes != null
                     ? canonicalSignedBytes
-                    : DiscoveryRecordCodec.encodeCanonicalUnsigned(record);
+                    : DiscoveryRecordCodec.encodeCanonicalUnsigned(record, extensions);
             Signature verifier = Signature.getInstance("Ed25519");
             verifier.initVerify(Ed25519RecordKeys.toPublicKey(publicKey));
             verifier.update(canonical);
@@ -64,12 +66,13 @@ public record SignedDiscoveryRecord(
         return java.util.Objects.equals(record, other.record)
                 && Arrays.equals(publicKey, other.publicKey)
                 && Arrays.equals(signature, other.signature)
-                && Arrays.equals(canonicalSignedBytes, other.canonicalSignedBytes);
+                && Arrays.equals(canonicalSignedBytes, other.canonicalSignedBytes)
+                && java.util.Objects.equals(extensions, other.extensions);
     }
 
     @Override
     public int hashCode() {
-        int result = java.util.Objects.hash(record);
+        int result = java.util.Objects.hash(record, extensions);
         result = 31 * result + Arrays.hashCode(publicKey);
         result = 31 * result + Arrays.hashCode(signature);
         result = 31 * result + Arrays.hashCode(canonicalSignedBytes);

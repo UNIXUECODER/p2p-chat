@@ -1,0 +1,21 @@
+services:
+  relay-server:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: p2p-chat-relay
+    restart: unless-stopped
+    ports:
+      - "${P2PCHAT_RELAY_PORT:-9100}:${P2PCHAT_RELAY_PORT:-9100}/tcp"
+    environment:
+      P2PCHAT_RELAY_PORT: "${P2PCHAT_RELAY_PORT:-9100}"
+      P2PCHAT_RELAY_DATA_DIR: "/data"
+      # Set P2PCHAT_RELAY_PUBLIC_HOST to your cloud server's public IPv4 or domain name!
+      P2PCHAT_RELAY_PUBLIC_HOST: "${P2PCHAT_RELAY_PUBLIC_HOST:-}"
+      P2PCHAT_RELAY_PUBLIC_PORT: "${P2PCHAT_RELAY_PUBLIC_PORT:-}"
+      P2PCHAT_RELAY_ANNOUNCE_ADDR: "${P2PCHAT_RELAY_ANNOUNCE_ADDR:-}"
+    volumes:
+      - relay_data:/data
+
+volumes:
+  relay_data:

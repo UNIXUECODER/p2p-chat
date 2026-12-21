@@ -220,4 +220,27 @@ class DiscoveryClientTest {
         assertThat(controller.lookups.get()).isEqualTo(6);
         assertThat(controller.maxConcurrent.get()).isEqualTo(1);
     }
+
+    @Test
+    void idleControllerClosesAfterIdleTimeoutAndNextLookupRedials() throws Exception {
+        List<FakeController> made = new ArrayList<>();
+        client = new DiscoveryClient("/ip4/127.0.0.1/tcp/9100/p2p/relay", address -> {
+            FakeController controller = new FakeController();
+            made.add(controller);
+            return controller;
+        }, Duration.ofMillis(300), Duration.ofMillis(300), Duration.ofMillis(80));
+
+        assertThat(client.lookup("peer-a").get(5, TimeUnit.SECONDS).found()).isTrue();
+        assertThat(made).hasSize(1);
+        assertThat(made.get(0).closes.get()).isZero();
+
+        long deadline = System.currentTimeMillis() + 3_000L;
+        while (made.get(0).closes.get() == 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(15);
+        }
+        assertThat(made.get(0).closes.get()).isEqualTo(1);
+
+        assertThat(client.lookup("peer-b").get(5, TimeUnit.SECONDS).found()).isTrue();
+        assertThat(made).hasSize(2);
+    }
 }

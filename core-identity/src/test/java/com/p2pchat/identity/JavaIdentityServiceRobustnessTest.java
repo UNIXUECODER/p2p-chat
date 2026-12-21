@@ -139,7 +139,35 @@ class JavaIdentityServiceRobustnessTest {
 
         try (Stream<Path> files = Files.list(dir)) {
             assertThat(files.map(p -> p.getFileName().toString()).toList())
-                    .containsExactlyInAnyOrder("identity.key", "identity.meta", "identity.pub");
+                    .containsExactlyInAnyOrder("identity.key", "identity.meta", "identity.pub", "vault.master");
         }
+    }
+
+    @Test
+    void identityKeyIsEncryptedAtRestAndLegacyPlaintextAutoMigrates(@TempDir Path dir) throws Exception {
+        JavaIdentityService service = new JavaIdentityService(dir);
+        service.createIdentity("Alice");
+        byte[] expectedSeed = service.rawPrivateKeySeed();
+
+        byte[] onDisk = Files.readAllBytes(dir.resolve("identity.key"));
+        assertThat(com.p2pchat.model.security.KeyVaultCipher.isEncryptedEnvelope(onDisk)).isTrue();
+
+        // Simulate a legacy plaintext PKCS#8 identity.key from an older build
+        java.security.KeyPair legacyKp = java.security.KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] legacyPkcs8 = legacyKp.getPrivate().getEncoded();
+        assertThat(com.p2pchat.model.security.KeyVaultCipher.isEncryptedEnvelope(legacyPkcs8)).isFalse();
+
+        Path legacyDir = dir.resolve("legacy");
+        Files.createDirectories(legacyDir);
+        Files.write(legacyDir.resolve("identity.key"), legacyPkcs8);
+        Files.writeString(legacyDir.resolve("identity.meta"), "Legacy\n1000", StandardCharsets.UTF_8);
+        Files.write(legacyDir.resolve("identity.pub"), legacyKp.getPublic().getEncoded());
+
+        JavaIdentityService legacyService = new JavaIdentityService(legacyDir);
+        byte[] migratedSeed = legacyService.rawPrivateKeySeed();
+        assertThat(migratedSeed).hasSize(32).isNotEqualTo(expectedSeed);
+        assertThat(com.p2pchat.model.security.KeyVaultCipher.isEncryptedEnvelope(
+                Files.readAllBytes(legacyDir.resolve("identity.key")))).isTrue();
+        assertThat(legacyService.rawPrivateKeySeed()).isEqualTo(migratedSeed);
     }
 }

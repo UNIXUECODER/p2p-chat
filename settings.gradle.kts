@@ -10,6 +10,7 @@ include("core-filetransfer")
 include("core-messaging")
 include("relay-server")
 include("node-daemon")
+include("tools-demos")
 
 // core-model (M3d): shared value types (PeerId, DeviceId) used across module boundaries.
 // Not in the architecture spec's original §3 module list — introduced when core-network's

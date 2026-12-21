@@ -4,93 +4,183 @@ import com.p2pchat.discovery.DiscoveryRecord;
 import com.p2pchat.discovery.DiscoveryRecordCodec;
 import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.model.PeerId;
+import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.time.Duration;
 import java.util.Arrays;
 import java.util.List;
+import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
+/** F-7b: {@link DiscoveryRegistry} validates signatures on publish, enforces size/count/rate bounds, and evicts expired records. */
 class DiscoveryRegistryTest {
 
+    private AtomicLong clock;
     private DiscoveryRegistry registry;
 
     @BeforeEach
     void setUp() {
-        registry = new DiscoveryRegistry();
+        clock = new AtomicLong(1_000_000L);
+        registry = new DiscoveryRegistry(
+                DiscoveryRegistry.DEFAULT_MAX_RECORD_BYTES,
+                DiscoveryRegistry.DEFAULT_MAX_RECORDS,
+                DiscoveryRegistry.DEFAULT_MAX_PUBLISHES_PER_WINDOW,
+                DiscoveryRegistry.DEFAULT_RATE_WINDOW,
+                clock::get);
+    }
+
+    @AfterEach
+    void tearDown() {
+        if (registry != null) {
+            registry.close();
+        }
     }
 
     @Test
-    void publishAndLookupRecord() {
-        PeerId publisher = PeerId.of("12D3KooWPublisherPeer12345678901234567890");
-        byte[] payload = "sample-prekey-bundle-bytes".getBytes();
+    void publishesVerifiesAndOverwritesValidSignedRecord() throws Exception {
+        SignedIdentity id = generateSignedIdentity();
+        byte[] v1 = signedWire(id, "/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId, clock.get() + 60_000L, 1L);
+        byte[] v2 = signedWire(id, "/ip4/203.0.113.6/tcp/9000/p2p/" + id.peerId, clock.get() + 120_000L, 2L);
 
-        registry.onPublish(publisher, payload);
+        registry.onPublish(PeerId.of(id.peerId), v1);
+        assertThat(registry.onLookup(id.peerId)).isEqualTo(v1);
 
-        byte[] found = registry.onLookup(publisher.toString());
-        assertThat(found).isNotNull().isEqualTo(payload);
+        registry.onPublish(PeerId.of(id.peerId), v2);
+        assertThat(registry.onLookup(id.peerId)).isEqualTo(v2);
     }
 
     @Test
     void lookupNonExistentRecordReturnsNull() {
-        byte[] found = registry.onLookup("12D3KooWUnknownPeer");
-        assertThat(found).isNull();
+        assertThat(registry.onLookup("12D3KooWUnknownPeer")).isNull();
     }
 
     @Test
-    void overwriteExistingRecord() {
-        PeerId publisher = PeerId.of("12D3KooWPublisherPeer12345678901234567890");
-        byte[] payload1 = "bundle-v1".getBytes();
-        byte[] payload2 = "bundle-v2".getBytes();
+    void rejectsUnsignedForgedOrExpiredRecordsOnPublish() throws Exception {
+        SignedIdentity alice = generateSignedIdentity();
+        SignedIdentity bob = generateSignedIdentity();
 
-        registry.onPublish(publisher, payload1);
-        registry.onPublish(publisher, payload2);
+        // Unsigned / non-record garbage bytes
+        registry.onPublish(PeerId.of(alice.peerId), "not-a-signed-record".getBytes());
+        assertThat(registry.onLookup(alice.peerId)).isNull();
 
-        byte[] found = registry.onLookup(publisher.toString());
-        assertThat(found).isEqualTo(payload2);
-    }
+        // Cross-peer signature substitution
+        byte[] bobsWirePublishedAsAlice = signedWire(bob, "/ip4/203.0.113.5/tcp/9000/p2p/" + bob.peerId, clock.get() + 60_000L, 1L);
+        registry.onPublish(PeerId.of(alice.peerId), bobsWirePublishedAsAlice);
+        assertThat(registry.onLookup(alice.peerId)).isNull();
 
-    // --- M6f: expiry peek on well-formed DiscoveryRecordV2 payloads ---
-
-    @Test
-    void withholdsAnExpiredV2Record() throws Exception {
-        SignedIdentity id = generateSignedIdentity();
-        DiscoveryRecord expired = new DiscoveryRecord(
-                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId), null, null,
-                System.currentTimeMillis() - 1_000);
-        byte[] wire = DiscoveryRecordCodec.encodeSigned(expired, id.rawPublicKey, id.rawPrivateKeySeed);
-
-        registry.onPublish(PeerId.of(id.peerId), wire);
-
-        assertThat(registry.onLookup(id.peerId)).isNull();
+        // Already-expired record
+        byte[] expiredWire = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, clock.get() - 1_000L, 1L);
+        registry.onPublish(PeerId.of(alice.peerId), expiredWire);
+        assertThat(registry.onLookup(alice.peerId)).isNull();
+        assertThat(registry.rejectedInvalidCount()).isEqualTo(3L);
     }
 
     @Test
-    void servesAnUnexpiredV2Record() throws Exception {
-        SignedIdentity id = generateSignedIdentity();
-        DiscoveryRecord fresh = new DiscoveryRecord(
-                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + id.peerId), null, null,
-                System.currentTimeMillis() + 60_000);
-        byte[] wire = DiscoveryRecordCodec.encodeSigned(fresh, id.rawPublicKey, id.rawPrivateKeySeed);
+    void rejectsImmortalMaxValueTtlAndSequenceRollbackPublishes() throws Exception {
+        SignedIdentity alice = generateSignedIdentity();
+        byte[] immortal = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, Long.MAX_VALUE, 1L);
+        registry.onPublish(PeerId.of(alice.peerId), immortal);
+        assertThat(registry.onLookup(alice.peerId)).isNull();
 
-        registry.onPublish(PeerId.of(id.peerId), wire);
+        byte[] seq5 = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 5L);
+        byte[] seq4 = signedWire(alice, "/ip4/203.0.113.6/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 4L);
+        registry.onPublish(PeerId.of(alice.peerId), seq5);
+        registry.onPublish(PeerId.of(alice.peerId), seq4);
 
-        assertThat(registry.onLookup(id.peerId)).isEqualTo(wire);
+        assertThat(registry.onLookup(alice.peerId)).isEqualTo(seq5);
+        assertThat(registry.rejectedInvalidCount()).isEqualTo(2L);
     }
 
     @Test
-    void nonV2PayloadsAreServedOpaquelyRegardlessOfExpiryLogic() {
-        // A payload that isn't a DiscoveryRecordV2 at all (e.g. the plain opaque bytes
-        // PublishRecordMain still publishes) must never be mistaken for expired.
-        PeerId publisher = PeerId.of("12D3KooWLegacyPublisher123456789012345678");
-        byte[] arbitraryBytes = "not-a-v2-record-at-all".getBytes();
+    void rejectsOversizeRecordWithoutDecoding() throws Exception {
+        registry.close();
+        registry = new DiscoveryRegistry(32, 100, 10, Duration.ofMinutes(1), clock::get);
+        SignedIdentity alice = generateSignedIdentity();
+        byte[] validButOver32 = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 1L);
 
-        registry.onPublish(publisher, arbitraryBytes);
+        registry.onPublish(PeerId.of(alice.peerId), validButOver32);
 
-        assertThat(registry.onLookup(publisher.toString())).isEqualTo(arbitraryBytes);
+        assertThat(registry.onLookup(alice.peerId)).isNull();
+        assertThat(registry.rejectedOversizeCount()).isEqualTo(1L);
+    }
+
+    @Test
+    void enforcesRecordCapacityAfterEvictingExpiredAndExpiresOnLookup() throws Exception {
+        registry.close();
+        registry = new DiscoveryRegistry(64 * 1024, 2, 10, Duration.ofMinutes(1), clock::get);
+
+        SignedIdentity p1 = generateSignedIdentity();
+        SignedIdentity p2 = generateSignedIdentity();
+        SignedIdentity p3 = generateSignedIdentity();
+
+        byte[] r1 = signedWire(p1, "/ip4/203.0.113.1/tcp/9000/p2p/" + p1.peerId, clock.get() + 1_000L, 1L);
+        byte[] r2 = signedWire(p2, "/ip4/203.0.113.2/tcp/9000/p2p/" + p2.peerId, clock.get() + 60_000L, 1L);
+        byte[] r3 = signedWire(p3, "/ip4/203.0.113.3/tcp/9000/p2p/" + p3.peerId, clock.get() + 60_000L, 1L);
+
+        registry.onPublish(PeerId.of(p1.peerId), r1);
+        registry.onPublish(PeerId.of(p2.peerId), r2);
+        assertThat(registry.size()).isEqualTo(2);
+
+        // At capacity with none expired: p3 is rejected.
+        registry.onPublish(PeerId.of(p3.peerId), r3);
+        assertThat(registry.onLookup(p3.peerId)).isNull();
+        assertThat(registry.rejectedCapacityCount()).isEqualTo(1L);
+
+        // Once p1 expires, capacity pressure evicts p1 so p3 is accepted cleanly.
+        clock.addAndGet(2_000L);
+        registry.onPublish(PeerId.of(p3.peerId), r3);
+        assertThat(registry.onLookup(p1.peerId)).isNull();
+        assertThat(registry.onLookup(p3.peerId)).isEqualTo(r3);
+        assertThat(registry.size()).isEqualTo(2);
+    }
+
+    @Test
+    void rateLimitsFrequentPublishesPerPublisher() throws Exception {
+        registry.close();
+        registry = new DiscoveryRegistry(64 * 1024, 100, 2, Duration.ofSeconds(30), clock::get);
+
+        SignedIdentity alice = generateSignedIdentity();
+        byte[] r1 = signedWire(alice, "/ip4/203.0.113.1/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 1L);
+        byte[] r2 = signedWire(alice, "/ip4/203.0.113.2/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 2L);
+        byte[] r3 = signedWire(alice, "/ip4/203.0.113.3/tcp/9000/p2p/" + alice.peerId, clock.get() + 60_000L, 3L);
+
+        registry.onPublish(PeerId.of(alice.peerId), r1);
+        registry.onPublish(PeerId.of(alice.peerId), r2);
+        registry.onPublish(PeerId.of(alice.peerId), r3);
+
+        assertThat(registry.rejectedRateLimitCount()).isEqualTo(1L);
+        assertThat(registry.onLookup(alice.peerId)).isEqualTo(r2);
+
+        clock.addAndGet(30_001L);
+        registry.onPublish(PeerId.of(alice.peerId), r3);
+        assertThat(registry.onLookup(alice.peerId)).isEqualTo(r3);
+    }
+
+    @Test
+    void periodicEvictionRemovesExpiredRecordsWithoutLookup() throws Exception {
+        SignedIdentity alice = generateSignedIdentity();
+        byte[] shortLived = signedWire(alice, "/ip4/203.0.113.1/tcp/9000/p2p/" + alice.peerId, clock.get() + 50L, 1L);
+        registry.onPublish(PeerId.of(alice.peerId), shortLived);
+        assertThat(registry.size()).isEqualTo(1);
+
+        registry.startPeriodicEviction(Duration.ofMillis(20));
+        clock.addAndGet(100L);
+
+        long deadline = System.currentTimeMillis() + 3_000L;
+        while (registry.size() > 0 && System.currentTimeMillis() < deadline) {
+            Thread.sleep(15);
+        }
+        assertThat(registry.size()).isZero();
+    }
+
+    private static byte[] signedWire(SignedIdentity id, String addr, long expiresAt, long seq) {
+        DiscoveryRecord rec = new DiscoveryRecord(List.of(addr), null, null, expiresAt, seq, expiresAt - 1_000L);
+        return DiscoveryRecordCodec.encodeSigned(rec, id.rawPublicKey, id.rawPrivateKeySeed);
     }
 
     private record SignedIdentity(byte[] rawPublicKey, byte[] rawPrivateKeySeed, String peerId) {

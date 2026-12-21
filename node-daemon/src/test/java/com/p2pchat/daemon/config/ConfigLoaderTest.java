@@ -69,6 +69,7 @@ class ConfigLoaderTest {
         assertThat(config.maxAcceptedFileSizeBytes()).isEqualTo(2147483648L);
         assertThat(config.recordTtlHours()).isEqualTo(24);
         assertThat(config.refreshHours()).isEqualTo(6);
+        assertThat(config.failoverAfterSeconds()).isEqualTo(180);
         assertThat(loaded.warnings()).isEmpty();
     }
 
@@ -348,5 +349,18 @@ class ConfigLoaderTest {
         assertThatThrownBy(() -> load(Map.of(), "--rpc-port"))
                 .isInstanceOf(ConfigException.class)
                 .hasMessageContaining("--rpc-port requires a value");
+    }
+
+    @Test
+    void failoverAfterSecondsIsValidatedAndConfigurable() throws Exception {
+        Path valid = writeConfig("valid-failover.json",
+                "{\"configVersion\":1,\"network\":{\"failoverAfterSeconds\":45}}");
+        assertThat(load(Map.of(), "--config", valid.toString()).config().failoverAfterSeconds()).isEqualTo(45);
+
+        Path invalid = writeConfig("invalid-failover.json",
+                "{\"configVersion\":1,\"network\":{\"failoverAfterSeconds\":0}}");
+        assertThatThrownBy(() -> load(Map.of(), "--config", invalid.toString()))
+                .isInstanceOf(ConfigException.class)
+                .hasMessageContaining("network.failoverAfterSeconds");
     }
 }

@@ -52,6 +52,7 @@ public final class ConfigLoader {
 
     public static final String ENV_CONFIG = "P2PCHAT_CONFIG";
     public static final String ENV_DATA_DIR = "P2PCHAT_DATA_DIR";
+    public static final String ENV_VAULT_PASSPHRASE = "P2PCHAT_VAULT_PASSPHRASE";
     public static final String CONFIG_FILE_NAME = "config.json";
     public static final String DEFAULT_DATA_DIR_NAME = ".p2p-chat";
     public static final String DEFAULT_TOKEN_FILE_NAME = "rpc-token";
@@ -62,7 +63,7 @@ public final class ConfigLoader {
               "configVersion": 1,
               "dataDir": null,
               "identity": { "displayName": null },
-              "network": { "listenPort": 9300 },
+              "network": { "listenPort": 9300, "failoverAfterSeconds": 180 },
               "relays": [],
               "rpc": { "port": 9400, "tokenFile": null, "allowedOrigins": [] },
               "files": { "maxAcceptedFileSizeBytes": 2147483648 },
@@ -75,8 +76,20 @@ public final class ConfigLoader {
      * @param configFile         the file it was read from (or just created at)
      * @param warnings           non-fatal problems, already formatted for printing
      * @param createdDefaultFile whether this call wrote a fresh default file
+     * @param vaultPassphrase    optional passphrase supplied via {@code --vault-passphrase} or
+     *                           {@link #ENV_VAULT_PASSPHRASE} (kept off {@link DaemonConfig} so
+     *                           {@code DaemonConfig.toString()} never contains secrets)
      */
-    public record Loaded(DaemonConfig config, Path configFile, List<String> warnings, boolean createdDefaultFile) {
+    public record Loaded(
+            DaemonConfig config,
+            Path configFile,
+            List<String> warnings,
+            boolean createdDefaultFile,
+            String vaultPassphrase) {
+
+        public Loaded(DaemonConfig config, Path configFile, List<String> warnings, boolean createdDefaultFile) {
+            this(config, configFile, warnings, createdDefaultFile, null);
+        }
     }
 
     private ConfigLoader() {
@@ -137,15 +150,25 @@ public final class ConfigLoader {
 
         DaemonConfig config = new DaemonConfig(
                 file.configVersion(), dataDir, file.displayName(), listenPort, relays, rpcPort, tokenFile,
-                file.allowedOrigins(), file.maxAcceptedFileSizeBytes(), file.recordTtlHours(), file.refreshHours());
-        return new Loaded(config, configFile, List.copyOf(warnings), created);
+                file.allowedOrigins(), file.maxAcceptedFileSizeBytes(), file.recordTtlHours(), file.refreshHours(),
+                file.failoverAfterSeconds());
+        String vaultPassphrase = cli.vaultPassphrase() != null
+                ? cli.vaultPassphrase()
+                : (notBlank(env.get(ENV_VAULT_PASSPHRASE)) ? env.get(ENV_VAULT_PASSPHRASE) : null);
+        return new Loaded(config, configFile, List.copyOf(warnings), created, vaultPassphrase);
     }
 
     // ---------------------------------------------------------------------------------------
     // Command line
     // ---------------------------------------------------------------------------------------
 
-    private record Cli(Path config, Path dataDir, Integer listenPort, Integer rpcPort, List<String> relays) {
+    private record Cli(
+            Path config,
+            Path dataDir,
+            Integer listenPort,
+            Integer rpcPort,
+            List<String> relays,
+            String vaultPassphrase) {
     }
 
     private static Cli parseArgs(String[] args, Path userHome) throws ConfigException {
@@ -154,6 +177,7 @@ public final class ConfigLoader {
         Integer listenPort = null;
         Integer rpcPort = null;
         List<String> relays = new ArrayList<>();
+        String vaultPassphrase = null;
 
         for (int i = 0; i < args.length; i++) {
             String arg = args[i];
@@ -165,7 +189,7 @@ public final class ConfigLoader {
                 inlineValue = arg.substring(equals + 1);
             }
             switch (flag) {
-                case "--config", "--data-dir", "--listen-port", "--rpc-port", "--relay" -> {
+                case "--config", "--data-dir", "--listen-port", "--rpc-port", "--relay", "--vault-passphrase" -> {
                     String value = inlineValue;
                     if (value == null) {
                         if (i + 1 >= args.length) {
@@ -178,13 +202,14 @@ public final class ConfigLoader {
                         case "--data-dir" -> dataDir = toAbsolute(value, userHome, flag);
                         case "--listen-port" -> listenPort = parsePort(value, flag);
                         case "--rpc-port" -> rpcPort = parsePort(value, flag);
+                        case "--vault-passphrase" -> vaultPassphrase = value;
                         default -> relays.add(value);
                     }
                 }
                 default -> throw new ConfigException("unknown option: " + arg + " (try --help)");
             }
         }
-        return new Cli(config, dataDir, listenPort, rpcPort, relays);
+        return new Cli(config, dataDir, listenPort, rpcPort, relays, vaultPassphrase);
     }
 
     private static int parsePort(String value, String what) throws ConfigException {
@@ -206,7 +231,7 @@ public final class ConfigLoader {
     private record FileValues(
             int configVersion, Path dataDir, String displayName, int listenPort, List<String> relays,
             int rpcPort, Path tokenFile, Set<String> allowedOrigins, long maxAcceptedFileSizeBytes,
-            int recordTtlHours, int refreshHours) {
+            int recordTtlHours, int refreshHours, int failoverAfterSeconds) {
     }
 
     private static FileValues parseFile(String text, Path configFile, Path userHome, List<String> warnings)
@@ -249,6 +274,7 @@ public final class ConfigLoader {
 
         Section network = top.section("network");
         Integer listenPort = network.optInt("listenPort", 1, 65535);
+        Integer failoverAfterSeconds = network.optInt("failoverAfterSeconds", 1, 86_400);
         network.warnUnknown();
 
         List<String> relays = new ArrayList<>();
@@ -312,7 +338,8 @@ public final class ConfigLoader {
                 rpcPort != null ? rpcPort : DaemonConfig.DEFAULT_RPC_PORT,
                 tokenFile, origins,
                 maxFileSize != null ? maxFileSize : DaemonConfig.DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES,
-                ttl, refresh);
+                ttl, refresh,
+                failoverAfterSeconds != null ? failoverAfterSeconds : DaemonConfig.DEFAULT_FAILOVER_AFTER_SECONDS);
     }
 
     /** A JSON object plus the bookkeeping needed to type-check keys and report unknown ones. */

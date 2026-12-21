@@ -78,7 +78,8 @@ class ContactServiceTest {
                 System.currentTimeMillis() + 60_000);
         byte[] signedWire = DiscoveryRecordCodec.encodeSigned(record, bob.rawPublicKey(), bob.rawPrivateKeySeed());
 
-        ContactService.DiscoveryLookup lookup = targetPeerId -> {
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> {
+            assertThat(discoveryAddress).isEqualTo("/ip4/9.9.9.9/tcp/4001/p2p/12D3KooWDiscovery");
             assertThat(targetPeerId).isEqualTo(bob.peerId());
             return CompletableFuture.completedFuture(new DiscoveryLookupResult(true, signedWire));
         };
@@ -111,7 +112,7 @@ class ContactServiceTest {
         storage.saveContact(new Contact(alreadyKnown, "Existing Alice", true, 500L));
 
         AtomicBoolean lookupWasCalled = new AtomicBoolean(false);
-        ContactService.DiscoveryLookup lookup = targetPeerId -> {
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> {
             lookupWasCalled.set(true);
             return CompletableFuture.completedFuture(new DiscoveryLookupResult(false, null));
         };
@@ -131,7 +132,7 @@ class ContactServiceTest {
 
     @Test
     void peerNotFoundResolvesToFailedWithoutThrowing() {
-        ContactService.DiscoveryLookup lookup = targetPeerId ->
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) ->
                 CompletableFuture.completedFuture(new DiscoveryLookupResult(false, null));
         ContactService contactService = new ContactService(lookup, storage, routingTable, null);
 
@@ -155,7 +156,7 @@ class ContactServiceTest {
         // relay or attacker handing back a record for the wrong identity.
         byte[] wireSignedByWrongKey = DiscoveryRecordCodec.encodeSigned(record, actualSigner.rawPublicKey(), actualSigner.rawPrivateKeySeed());
 
-        ContactService.DiscoveryLookup lookup = targetPeerId ->
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) ->
                 CompletableFuture.completedFuture(new DiscoveryLookupResult(true, wireSignedByWrongKey));
         ContactService contactService = new ContactService(lookup, storage, routingTable, null);
 
@@ -170,7 +171,7 @@ class ContactServiceTest {
     @Test
     void malformedInviteCodeResolvesToFailedWithoutTouchingTheNetwork() {
         AtomicBoolean lookupWasCalled = new AtomicBoolean(false);
-        ContactService.DiscoveryLookup lookup = targetPeerId -> {
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> {
             lookupWasCalled.set(true);
             return CompletableFuture.completedFuture(new DiscoveryLookupResult(false, null));
         };
@@ -186,7 +187,7 @@ class ContactServiceTest {
     @Test
     void noDiscoveryAddressAnywhereResolvesToFailedWithoutTouchingTheNetwork() {
         AtomicBoolean lookupWasCalled = new AtomicBoolean(false);
-        ContactService.DiscoveryLookup lookup = targetPeerId -> {
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> {
             lookupWasCalled.set(true);
             return CompletableFuture.completedFuture(new DiscoveryLookupResult(false, null));
         };
@@ -207,8 +208,10 @@ class ContactServiceTest {
         DiscoveryRecord record = new DiscoveryRecord(List.of(), null, null, System.currentTimeMillis() + 60_000);
         byte[] wire = DiscoveryRecordCodec.encodeSigned(record, carol.rawPublicKey(), carol.rawPrivateKeySeed());
 
-        ContactService.DiscoveryLookup lookup = targetPeerId ->
-                CompletableFuture.completedFuture(new DiscoveryLookupResult(true, wire));
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> {
+            assertThat(discoveryAddress).isEqualTo("/ip4/1.1.1.1/tcp/4001/p2p/default-relay");
+            return CompletableFuture.completedFuture(new DiscoveryLookupResult(true, wire));
+        };
         ContactService contactService = new ContactService(lookup, storage, routingTable, "/ip4/1.1.1.1/tcp/4001/p2p/default-relay");
 
         String inviteCode = InviteCodeCodec.encode(new InviteCode(new PeerId(carol.peerId()), null, null)); // no 'd' field
@@ -224,7 +227,7 @@ class ContactServiceTest {
 
     @Test
     void aLookupThatNeverCompletesResolvesToFailedInsteadOfHangingForever() {
-        ContactService.DiscoveryLookup lookup = targetPeerId -> new CompletableFuture<>(); // never completes
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) -> new CompletableFuture<>(); // never completes
         ContactService contactService = new ContactService(lookup, storage, routingTable, null, Duration.ofMillis(100));
 
         String inviteCode = InviteCodeCodec.encode(new InviteCode(
@@ -255,7 +258,7 @@ class ContactServiceTest {
         byte[] signedRollback = DiscoveryRecordCodec.encodeSigned(
                 rolledBack, bob.rawPublicKey(), bob.rawPrivateKeySeed());
 
-        ContactService.DiscoveryLookup lookup = targetPeerId ->
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) ->
                 CompletableFuture.completedFuture(new DiscoveryLookupResult(true, signedRollback));
         ContactService contactService = new ContactService(lookup, storage, routingTable, null);
 
@@ -272,5 +275,37 @@ class ContactServiceTest {
                 .hasCauseInstanceOf(ContactService.RouteVerificationException.class);
         assertThat(routingTable.get(bobId).discoverySequence()).isEqualTo(5L);
         assertThat(routingTable.get(bobId).preKeyBundle()).isEqualTo(trustedBundle);
+    }
+
+    @Test
+    void addContactWithRefreshTrueUpdatesRouteAndDisplayNameWhilePreservingVerifiedFlag() throws Exception {
+        Identity bob = generateIdentity();
+        PeerId bobId = new PeerId(bob.peerId());
+        storage.saveContact(new Contact(bobId, "Old Bob", true, 500L));
+
+        DiscoveryRecord updatedRecord = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.88/tcp/9000/p2p/" + bob.peerId()),
+                "fresh-bundle".getBytes(),
+                "/ip4/198.51.100.2/tcp/9100/p2p/12D3KooWNewRelay",
+                System.currentTimeMillis() + 60_000,
+                2L,
+                1_000L);
+        byte[] signedWire = DiscoveryRecordCodec.encodeSigned(
+                updatedRecord, bob.rawPublicKey(), bob.rawPrivateKeySeed());
+
+        ContactService.DiscoveryLookup lookup = (discoveryAddress, targetPeerId) ->
+                CompletableFuture.completedFuture(new DiscoveryLookupResult(true, signedWire));
+        ContactService contactService = new ContactService(lookup, storage, routingTable, null);
+
+        String invite = InviteCodeCodec.encode(
+                new InviteCode(bobId, "/ip4/198.51.100.2/tcp/9100/p2p/12D3KooWNewRelay", "Bob Updated"));
+        ContactAddResult refreshed = contactService.addContact(invite, true).join();
+
+        assertThat(refreshed).isInstanceOf(ContactAddResult.Added.class);
+        Contact returned = ((ContactAddResult.Added) refreshed).contact();
+        assertThat(returned.verified()).isTrue();
+        assertThat(returned.displayName()).isEqualTo("Bob Updated");
+        assertThat(routingTable.get(bobId).directMultiaddr())
+                .isEqualTo("/ip4/203.0.113.88/tcp/9000/p2p/" + bob.peerId());
     }
 }

@@ -288,6 +288,134 @@ class RelayRegistryTest {
         assertThat(deliveredFrame.get()).isNotNull();
     }
 
+    @Test
+    void f7aLiveForwardExceedingMaxFrameBytesIsDroppedWithoutDelivering() {
+        RelayRegistry capped = new RelayRegistry(fakeSpool, 16, 100);
+        PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+        AtomicReference<RelayFrame> delivered = new AtomicReference<>();
+        capped.onConnected(bob, new RecordingController(delivered));
+
+        capped.onFrame(alice, new RelayFrame(true, bob.toString(), new byte[17]));
+
+        assertThat(delivered.get()).isNull();
+        assertThat(capped.rejectedOversizeCount()).isEqualTo(1L);
+    }
+
+    @Test
+    void defaultRelayRegistryForwards256KiBFileChunksLiveWithoutDropping() {
+        PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+        AtomicReference<RelayFrame> delivered = new AtomicReference<>();
+        registry.onConnected(bob, new RecordingController(delivered));
+
+        byte[] encryptedChunk256KiBPlusOverhead = new byte[256 * 1024 + 512];
+        encryptedChunk256KiBPlusOverhead[0] = 0x5A;
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), encryptedChunk256KiBPlusOverhead, 99L));
+
+        assertThat(delivered.get()).isNotNull();
+        assertThat(delivered.get().payload()).hasSize(encryptedChunk256KiBPlusOverhead.length);
+        assertThat(registry.rejectedOversizeCount()).isZero();
+    }
+
+    @Test
+    void f7cRegistrationCapRejectsExcessNewPeersWhileAllowingReconnects() {
+        RelayRegistry capped = new RelayRegistry(fakeSpool, 1024, 2);
+        PeerId p1 = PeerId.of("12D3KooWPeerOne");
+        PeerId p2 = PeerId.of("12D3KooWPeerTwo");
+        PeerId p3 = PeerId.of("12D3KooWPeerThree");
+
+        AtomicReference<Boolean> closedP3 = new AtomicReference<>(false);
+        RelayController ctrl3 = new RelayController() {
+            @Override public void send(RelayFrame frame) { }
+            @Override public void close() { closedP3.set(true); }
+        };
+
+        capped.onConnected(p1, new RecordingController(new AtomicReference<>()));
+        capped.onConnected(p2, new RecordingController(new AtomicReference<>()));
+        // Reconnecting existing peer p1 stays allowed.
+        capped.onConnected(p1, new RecordingController(new AtomicReference<>()));
+        assertThat(capped.registeredPeerCount()).isEqualTo(2);
+
+        // Brand-new p3 is rejected and its controller is closed.
+        capped.onConnected(p3, ctrl3);
+        assertThat(capped.registeredPeerCount()).isEqualTo(2);
+        assertThat(capped.rejectedPeerLimitCount()).isEqualTo(1L);
+        assertThat(closedP3.get()).isTrue();
+    }
+
+    @Test
+    void f8dBuffersLiveForwardsFifoBehindSpooledDrainUntilDrainCompletes() {
+        PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+
+        // Spooled messages waiting before Bob reconnects.
+        byte[] spooled1 = "spooled-1".getBytes();
+        byte[] spooled2 = "spooled-2".getBytes();
+        registry.onFrame(alice, new RelayFrame(true, bob.toString(), spooled1));
+        registry.onFrame(alice, new RelayFrame(true, bob.toString(), spooled2));
+        List<SpooledMessage> toDrain = List.copyOf(fakeSpool.byTarget.get(bob.toString()));
+
+        RecordingController aliceController = new RecordingController(new AtomicReference<>());
+        RecordingController bobController = new RecordingController(new AtomicReference<>());
+        registry.onConnected(alice, aliceController);
+        aliceController.allSentFrames().clear();
+
+        // Hold Bob's spool drain specifically (after Alice is already connected).
+        CompletableFuture<List<SpooledMessage>> heldDrain = new CompletableFuture<>();
+        fakeSpool.holdNextFetchEligible(heldDrain);
+
+        // Bob reconnects; spool drain is still in flight.
+        registry.onConnected(bob, bobController);
+
+        // Two live frames arrive while Bob's drain is still in flight — must queue FIFO, not overtake!
+        byte[] live1 = "live-1".getBytes();
+        byte[] live2 = "live-2".getBytes();
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), live1, 101L));
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), live2, 102L));
+
+        assertThat(bobController.allSentFrames()).isEmpty();
+
+        // Drain completes -> Bob must receive spooled-1, spooled-2, then live-1, live-2 in strict order.
+        heldDrain.complete(toDrain);
+
+        assertThat(bobController.allSentFrames())
+                .extracting(frame -> new String(frame.payload()))
+                .containsExactly("spooled-1", "spooled-2", "live-1", "live-2");
+        assertThat(aliceController.allSentFrames())
+                .filteredOn(frame -> frame.type() == RelayFrameType.STORED)
+                .extracting(RelayFrame::trackingIdOfStored)
+                .containsExactly(101L, 102L);
+    }
+
+    @Test
+    void f8dDisconnectMidDrainSpoolsBufferedLiveFramesWithoutDropping() {
+        PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+
+        RecordingController aliceController = new RecordingController(new AtomicReference<>());
+        RecordingController bobController = new RecordingController(new AtomicReference<>());
+        registry.onConnected(alice, aliceController);
+
+        CompletableFuture<List<SpooledMessage>> heldDrain = new CompletableFuture<>();
+        fakeSpool.holdNextFetchEligible(heldDrain);
+        registry.onConnected(bob, bobController);
+
+        byte[] liveQueued = "live-during-drain".getBytes();
+        registry.onFrame(alice, new RelayFrame(RelayFrameType.FORWARD, bob.toString(), liveQueued, 202L));
+        assertThat(bobController.allSentFrames()).isEmpty();
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join()).isEmpty();
+
+        // Bob disconnects before the drain future resolves.
+        registry.onDisconnected(bob, bobController);
+        heldDrain.complete(List.of());
+
+        assertThat(bobController.allSentFrames()).isEmpty();
+        assertThat(fakeSpool.fetchForTarget(bob.toString()).join())
+                .extracting(m -> new String(m.payload()))
+                .containsExactly("live-during-drain");
+    }
+
     /** A small, explicit RelayController fake — {@code close()} means this can no longer be a lambda. */
     private static final class RecordingController implements RelayController {
         private final AtomicReference<RelayFrame> sink;
@@ -326,9 +454,14 @@ class RelayRegistryTest {
         private final Map<String, List<SpooledMessage>> byTarget = new HashMap<>();
         private long nextId = 1;
         private EnqueueResult forcedResult = EnqueueResult.ACCEPTED;
+        private CompletableFuture<List<SpooledMessage>> heldFetchEligible;
 
         void forceNextEnqueueResult(EnqueueResult result) {
             this.forcedResult = result;
+        }
+
+        void holdNextFetchEligible(CompletableFuture<List<SpooledMessage>> future) {
+            this.heldFetchEligible = future;
         }
 
         @Override
@@ -354,6 +487,11 @@ class RelayRegistryTest {
 
         @Override
         public CompletableFuture<List<SpooledMessage>> fetchEligibleForDelivery(String targetPeerId) {
+            if (heldFetchEligible != null) {
+                CompletableFuture<List<SpooledMessage>> held = heldFetchEligible;
+                heldFetchEligible = null;
+                return held;
+            }
             List<SpooledMessage> list = byTarget.get(targetPeerId);
             if (list == null) {
                 return CompletableFuture.completedFuture(List.of());

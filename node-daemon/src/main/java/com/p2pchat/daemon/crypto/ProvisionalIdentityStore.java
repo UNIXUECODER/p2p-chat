@@ -31,4 +31,13 @@ public interface ProvisionalIdentityStore {
      * @return {@code true} if a provisional identity row was removed
      */
     boolean deleteIdentityAndSessionIfProvisional(SignalProtocolAddress address);
+
+    /**
+     * Explicitly removes {@code address}'s pinned Signal identity and session state regardless of
+     * provisional status — invoked ONLY by user-authorized {@code contacts.resetSession} after a
+     * peer reinstalls or rotates Signal keys.
+     */
+    default boolean deleteIdentityAndSession(SignalProtocolAddress address) {
+        return false;
+    }
 }
