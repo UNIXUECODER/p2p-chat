@@ -1,5 +1,5 @@
 <configuration>
-    <conversionRule word="scrubbedMsg"
+    <conversionRule conversionWord="scrubbedMsg"
                     class="com.p2pchat.daemon.logging.TokenScrubbingConverter" />
 
     <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">

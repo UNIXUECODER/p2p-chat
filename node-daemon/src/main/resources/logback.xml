@@ -1,5 +1,5 @@
 <configuration>
-    <conversionRule word="scrubbedMsg"
+    <conversionRule conversionWord="scrubbedMsg"
                     class="com.p2pchat.daemon.logging.TokenScrubbingConverter" />
 
     <property name="LOG_DIR" value="${p2pchat.logDir:-${java.io.tmpdir}/p2p-chat/logs}" />
