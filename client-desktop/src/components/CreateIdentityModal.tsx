@@ -2,9 +2,11 @@ import React, { useState } from 'react';
 
 interface CreateIdentityModalProps {
   open: boolean;
-  onCreate: (displayName: string) => Promise<void>;
+  onCreate: (displayName: string, passphrase?: string) => Promise<void>;
   onOpenConnectSettings: () => void;
 }
+
+const MIN_PASSPHRASE_LEN = 8;
 
 export const CreateIdentityModal: React.FC<CreateIdentityModalProps> = ({
   open,
@@ -12,6 +14,8 @@ export const CreateIdentityModal: React.FC<CreateIdentityModalProps> = ({
   onOpenConnectSettings
 }) => {
   const [displayName, setDisplayName] = useState('');
+  const [passphrase, setPassphrase] = useState('');
+  const [confirmPassphrase, setConfirmPassphrase] = useState('');
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -30,10 +34,20 @@ export const CreateIdentityModal: React.FC<CreateIdentityModalProps> = ({
       setError('Display name must be 64 characters or fewer.');
       return;
     }
+    if (passphrase.length > 0) {
+      if (passphrase.length < MIN_PASSPHRASE_LEN) {
+        setError(`Vault passphrase must be at least ${MIN_PASSPHRASE_LEN} characters.`);
+        return;
+      }
+      if (passphrase !== confirmPassphrase) {
+        setError('Passphrase and confirmation do not match.');
+        return;
+      }
+    }
     setError(null);
     setSubmitting(true);
     try {
-      await onCreate(trimmed);
+      await onCreate(trimmed, passphrase.length > 0 ? passphrase : undefined);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -69,6 +83,42 @@ export const CreateIdentityModal: React.FC<CreateIdentityModalProps> = ({
             autoFocus
           />
         </div>
+
+        <div className="field">
+          <label htmlFor="onboard-passphrase">Vault Passphrase (optional)</label>
+          <input
+            id="onboard-passphrase"
+            type="password"
+            value={passphrase}
+            disabled={submitting}
+            onChange={(e) => {
+              setPassphrase(e.target.value);
+              if (error) {
+                setError(null);
+              }
+            }}
+            placeholder="Optional — leave blank for unlocked OS keyring (min 8 chars)"
+          />
+        </div>
+
+        {passphrase.length > 0 && (
+          <div className="field">
+            <label htmlFor="onboard-passphrase-confirm">Confirm Vault Passphrase</label>
+            <input
+              id="onboard-passphrase-confirm"
+              type="password"
+              value={confirmPassphrase}
+              disabled={submitting}
+              onChange={(e) => {
+                setConfirmPassphrase(e.target.value);
+                if (error) {
+                  setError(null);
+                }
+              }}
+              placeholder="Re-enter vault passphrase"
+            />
+          </div>
+        )}
 
         {error && (
           <div className="error-text" role="alert">

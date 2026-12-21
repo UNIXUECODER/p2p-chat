@@ -1,4 +1,4 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain } from 'electron';
+import { app, BrowserWindow, clipboard, dialog, ipcMain, shell } from 'electron';
 import * as path from 'node:path';
 import type {
   ConnectionStatus,
@@ -24,6 +24,30 @@ let currentStatus: ConnectionStatus = {
 };
 
 const rpcClient = new DaemonRpcClient(createNodeWebSocketFactory);
+const RECONNECT_DELAYS_MS = [1500, 3000, 5000];
+let autoReconnectEnabled = true;
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+let reconnectAttempt = 0;
+let connectInFlight = false;
+
+function clearReconnectTimer(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+function scheduleReconnect(): void {
+  if (!autoReconnectEnabled || rpcClient.isConnected || connectInFlight || reconnectTimer !== null) {
+    return;
+  }
+  const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    void connectToDaemon(undefined, true);
+  }, delay);
+}
 
 function emitStatus(next: ConnectionStatus): void {
   currentStatus = next;
@@ -48,9 +72,21 @@ rpcClient.onDisconnect((reason) => {
     profile: currentStatus.profile,
     error: reason
   });
+  if (autoReconnectEnabled) {
+    scheduleReconnect();
+  }
 });
 
-async function connectToDaemon(overrides?: Partial<DaemonConnectionProfile>): Promise<ConnectionStatus> {
+async function connectToDaemon(
+  overrides?: Partial<DaemonConnectionProfile>,
+  isAutoRetry = false
+): Promise<ConnectionStatus> {
+  clearReconnectTimer();
+  if (!isAutoRetry) {
+    autoReconnectEnabled = true;
+    reconnectAttempt = 0;
+  }
+
   const merged: DaemonConnectionProfile = {
     host: overrides?.host?.trim() || currentStatus.profile.host || '127.0.0.1',
     rpcPort: overrides?.rpcPort ?? currentStatus.profile.rpcPort,
@@ -60,15 +96,22 @@ async function connectToDaemon(overrides?: Partial<DaemonConnectionProfile>): Pr
   };
 
   emitStatus({ phase: 'connecting', profile: merged, error: null });
+  connectInFlight = true;
 
   try {
     const token = await resolveAuthToken(merged);
     const wsUrl = `ws://${merged.host}:${merged.rpcPort}/v1?token=${encodeURIComponent(token)}`;
     await rpcClient.connect(wsUrl);
+    reconnectAttempt = 0;
     emitStatus({ phase: 'connected', profile: merged, error: null });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     emitStatus({ phase: 'error', profile: merged, error: message });
+    if (autoReconnectEnabled) {
+      scheduleReconnect();
+    }
+  } finally {
+    connectInFlight = false;
   }
 
   return currentStatus;
@@ -112,6 +155,8 @@ function registerIpcHandlers(): void {
   });
 
   ipcMain.handle('p2p:disconnect', () => {
+    autoReconnectEnabled = false;
+    clearReconnectTimer();
     rpcClient.close();
     emitStatus({
       phase: 'disconnected',
@@ -173,6 +218,20 @@ function registerIpcHandlers(): void {
     };
   });
 
+  ipcMain.handle('p2p:openPath', async (_event, targetPath: string): Promise<string | null> => {
+    if (!targetPath) {
+      return 'Missing file path';
+    }
+    const err = await shell.openPath(targetPath);
+    return err ? err : null;
+  });
+
+  ipcMain.handle('p2p:showItemInFolder', (_event, targetPath: string): void => {
+    if (targetPath) {
+      shell.showItemInFolder(targetPath);
+    }
+  });
+
   ipcMain.handle('p2p:copyText', (_event, text: string) => {
     clipboard.writeText(text);
   });
@@ -191,6 +250,8 @@ void app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => {
+  autoReconnectEnabled = false;
+  clearReconnectTimer();
   rpcClient.close();
   if (process.platform !== 'darwin') {
     app.quit();

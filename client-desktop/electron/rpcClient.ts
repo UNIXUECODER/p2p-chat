@@ -278,6 +278,14 @@ export function parseDaemonEvent(method: string, params: Record<string, unknown>
         event: 'network.statusChanged',
         payload: params as unknown as NetworkStatusDto
       };
+    case 'event.security.identityChanged':
+      return {
+        event: 'security.identityChanged',
+        payload: {
+          peerId: String(params.peerId ?? ''),
+          direction: typeof params.direction === 'string' ? params.direction : 'UNKNOWN'
+        }
+      };
     default:
       return null;
   }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { DaemonRpcClient, JsonRpcClientError, type SocketLike } from '../electron/rpcClient';
+import { DaemonRpcClient, JsonRpcClientError, parseDaemonEvent, type SocketLike } from '../electron/rpcClient';
 import type { DaemonEvent } from '../shared/types';
 
 class FakeSocket implements SocketLike {
@@ -151,5 +151,30 @@ describe('DaemonRpcClient', () => {
     expect(client.isConnected).toBe(true);
 
     client.close();
+  });
+
+  it('parses event.security.identityChanged and LOCKED network.statusChanged events', () => {
+    const idChanged = parseDaemonEvent('event.security.identityChanged', {
+      peerId: '12D3KooWBob',
+      direction: 'OUTBOUND'
+    });
+    expect(idChanged).toEqual({
+      event: 'security.identityChanged',
+      payload: { peerId: '12D3KooWBob', direction: 'OUTBOUND' }
+    });
+
+    const locked = parseDaemonEvent('event.network.statusChanged', {
+      state: 'LOCKED',
+      peerId: '12D3KooWMe',
+      displayName: 'Alice',
+      listenAddresses: [],
+      relayConnected: false,
+      connectedPeerCount: 0,
+      relayState: 'LOCKED'
+    });
+    expect(locked).toMatchObject({
+      event: 'network.statusChanged',
+      payload: { state: 'LOCKED', relayState: 'LOCKED', peerId: '12D3KooWMe' }
+    });
   });
 });

@@ -40,6 +40,9 @@ const bridge: P2pBridgeApi = {
       return null;
     }
   },
+  openPath: (targetPath: string) => ipcRenderer.invoke('p2p:openPath', targetPath) as Promise<string | null>,
+  showItemInFolder: (targetPath: string) =>
+    ipcRenderer.invoke('p2p:showItemInFolder', targetPath) as Promise<void>,
   copyText: (text: string) => ipcRenderer.invoke('p2p:copyText', text) as Promise<void>,
   onConnectionStatus: (listener: (status: ConnectionStatus) => void) => {
     const wrapped = (_event: Electron.IpcRendererEvent, status: ConnectionStatus) => listener(status);

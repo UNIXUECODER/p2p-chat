@@ -4,12 +4,19 @@ import {
   decodeInvitePayload,
   describeFailureReason,
   directConversationId,
+  hydrateFileTransfers,
   mergeChatThreads,
   normalizeHistoryResponse,
+  parseContactInput,
   resolveDirectPeerId,
   upsertOrderedMessage
 } from '../shared/chatLogic';
-import type { ContactDto, ConversationDto, MessageDto } from '../shared/types';
+import type {
+  ContactDto,
+  ConversationDto,
+  MessageDto,
+  PersistedFileTransferDto
+} from '../shared/types';
 
 describe('directConversationId and resolveDirectPeerId', () => {
   it('orders peer IDs lexicographically identically across both peers', () => {
@@ -121,5 +128,151 @@ describe('decodeInvitePayload', () => {
       displayName: 'anonymous'
     });
     expect(decodeInvitePayload('invalid-code-test')).toBeNull();
+  });
+
+  it('decodes p2pchat://invite/ deep links stripping query strings and trailing slashes', () => {
+    const code =
+      'eyJwIjoiMTJEM0tvb1dEZ1IzenBjcDdjZ2pMMXpjUVdrd1hmSGF4cWtmb0g2MkRDOHczOVZENXZuayIsImQiOiIvaXA2Lzo6L3RjcC85MTAwL3AycC8xMkQzS29vV0NoVVJYeHZ3MmRSQnJVMlJCWnl6YlZ0elR4WGpkSHg1N05ycFRrODk4N0VEIiwibiI6ImFub255bW91cyJ9';
+    expect(decodeInvitePayload(`p2pchat://invite/${code}/?foo=1`)).toEqual({
+      peerId: '12D3KooWDgR3zpcp7cgjL1zcQWkwXfHaxqkfoH62DC8w39VD5vnk',
+      discoveryAddress: '/ip6/::/tcp/9100/p2p/12D3KooWChURXxvw2dRBrU2RBZyzbVtzTxXjdHx57NrpTk8987ED',
+      displayName: 'anonymous'
+    });
+  });
+});
+
+describe('parseContactInput and describeFailureReason', () => {
+  it('parses handles, @handle@relay, p2pchat://u/ links, invalid handles, invites, and unknown text', () => {
+    expect(parseContactInput('  ')).toEqual({ kind: 'empty' });
+    expect(parseContactInput('@Alice')).toEqual({
+      kind: 'handle',
+      handle: '@alice',
+      bareHandle: 'alice',
+      discoveryAddress: null,
+      normalizedInput: '@Alice'
+    });
+    expect(parseContactInput('@alice@/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWRelay')).toEqual({
+      kind: 'handle',
+      handle: '@alice',
+      bareHandle: 'alice',
+      discoveryAddress: '/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWRelay',
+      normalizedInput: '@alice@/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWRelay'
+    });
+    expect(
+      parseContactInput('p2pchat://u/alice?d=%2Fip4%2F203.0.113.10%2Ftcp%2F9100%2Fp2p%2F12D3KooWRelay')
+    ).toEqual({
+      kind: 'handle',
+      handle: '@alice',
+      bareHandle: 'alice',
+      discoveryAddress: '/ip4/203.0.113.10/tcp/9100/p2p/12D3KooWRelay',
+      normalizedInput: 'p2pchat://u/alice?d=%2Fip4%2F203.0.113.10%2Ftcp%2F9100%2Fp2p%2F12D3KooWRelay'
+    });
+    expect(parseContactInput('@a').kind).toBe('invalid-handle');
+    const code =
+      'eyJwIjoiMTJEM0tvb1dEZ1IzenBjcDdjZ2pMMXpjUVdrd1hmSGF4cWtmb0g2MkRDOHczOVZENXZuayIsIm4iOiJBbGljZSJ9';
+    expect(parseContactInput(`p2pchat://invite/${code}`).kind).toBe('invite');
+    expect(parseContactInput('not-an-invite')).toEqual({
+      kind: 'unknown',
+      normalizedInput: 'not-an-invite'
+    });
+  });
+
+  it('describes PEER_BLOCKED cleanly', () => {
+    expect(describeFailureReason('PEER_BLOCKED')).toContain('blocked');
+  });
+});
+
+describe('mergeChatThreads blocked flag & hydrateFileTransfers', () => {
+  it('marks blocked threads when blockedPeerIds contains the peer', () => {
+    const own = '12D3KooWMe';
+    const conversations: ConversationDto[] = [
+      { conversationId: 'direct-12D3KooWAlice-12D3KooWMe', type: 'DIRECT', name: '12D3KooWAlice', createdAt: 2000 }
+    ];
+    const contacts: ContactDto[] = [
+      { peerId: '12D3KooWAlice', displayName: 'Alice', verified: false, addedAt: 1000 }
+    ];
+    const threads = mergeChatThreads(own, conversations, contacts, undefined, new Set(['12D3KooWAlice']));
+    expect(threads[0].blocked).toBe(true);
+  });
+
+  it('hydrates incoming and outgoing transfers, preserves higher live chunk counts, and respects dismissedIds', () => {
+    const own = '12D3KooWMe';
+    const persisted: PersistedFileTransferDto[] = [
+      {
+        transferId: 'tx-in',
+        conversationId: 'direct-12D3KooWBob-12D3KooWMe',
+        fileName: 'photo.png',
+        fileSize: 4096,
+        fileHash: 'abc',
+        chunkSize: 1024,
+        totalChunks: 4,
+        chunksReceived: 1,
+        state: 'IN_PROGRESS',
+        direction: 'INCOMING',
+        peerId: null,
+        localPath: 'C:/dl/photo.png',
+        createdAt: 2000
+      },
+      {
+        transferId: 'tx-out',
+        conversationId: 'direct-12D3KooWBob-12D3KooWMe',
+        fileName: 'notes.pdf',
+        fileSize: 8192,
+        fileHash: 'def',
+        chunkSize: 1024,
+        totalChunks: 8,
+        chunksReceived: 8,
+        state: 'COMPLETED',
+        direction: 'OUTGOING',
+        peerId: '12D3KooWBob',
+        localPath: 'C:/docs/notes.pdf',
+        createdAt: 3000
+      },
+      {
+        transferId: 'tx-dismissed',
+        conversationId: 'direct-12D3KooWBob-12D3KooWMe',
+        fileName: 'old.zip',
+        fileSize: 100,
+        fileHash: 'ghi',
+        chunkSize: 100,
+        totalChunks: 1,
+        chunksReceived: 1,
+        state: 'COMPLETED',
+        direction: 'INCOMING',
+        peerId: '12D3KooWBob',
+        localPath: null,
+        createdAt: 1000
+      }
+    ];
+
+    const hydrated = hydrateFileTransfers(
+      own,
+      persisted,
+      [
+        {
+          transferId: 'tx-in',
+          senderPeerId: '12D3KooWBob',
+          fileName: 'photo.png',
+          fileSize: 4096,
+          conversationId: 'direct-12D3KooWBob-12D3KooWMe',
+          receivedAt: 2000,
+          chunksReceived: 3,
+          totalChunks: 4,
+          state: 'IN_PROGRESS'
+        }
+      ],
+      [],
+      new Set(['tx-dismissed'])
+    );
+
+    expect(hydrated.incoming).toHaveLength(1);
+    expect(hydrated.incoming[0].senderPeerId).toBe('12D3KooWBob');
+    expect(hydrated.incoming[0].chunksReceived).toBe(3);
+    expect(hydrated.incoming[0].savePath).toBe('C:/dl/photo.png');
+
+    expect(hydrated.outgoing).toHaveLength(1);
+    expect(hydrated.outgoing[0].filePath).toBe('C:/docs/notes.pdf');
+    expect(hydrated.outgoing[0].fileSize).toBe(8192);
+    expect(hydrated.outgoing[0].chunksReceived).toBe(8);
   });
 });

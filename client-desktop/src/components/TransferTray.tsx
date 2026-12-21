@@ -8,6 +8,8 @@ interface TransferTrayProps {
   onAccept: (offer: FileOfferDto) => Promise<void>;
   onCancel: (transferId: string) => Promise<void>;
   onDismiss: (transferId: string) => void;
+  onOpenFile: (filePath: string) => Promise<void>;
+  onShowInFolder: (filePath: string) => Promise<void>;
 }
 
 function renderProgress(chunks: number, total: number, state: TransferState): number {
@@ -26,7 +28,9 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
   outgoing,
   onAccept,
   onCancel,
-  onDismiss
+  onDismiss,
+  onOpenFile,
+  onShowInFolder
 }) => {
   if (incoming.length === 0 && outgoing.length === 0) {
     return null;
@@ -86,9 +90,29 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
                 </button>
               )}
               {done && (
-                <button type="button" onClick={() => onDismiss(offer.transferId)}>
-                  Dismiss
-                </button>
+                <>
+                  {offer.state === 'COMPLETED' && offer.savePath && (
+                    <>
+                      <button
+                        type="button"
+                        className="btn-compact"
+                        onClick={() => void onOpenFile(offer.savePath!)}
+                      >
+                        Open
+                      </button>
+                      <button
+                        type="button"
+                        className="btn-compact"
+                        onClick={() => void onShowInFolder(offer.savePath!)}
+                      >
+                        Folder
+                      </button>
+                    </>
+                  )}
+                  <button type="button" onClick={() => onDismiss(offer.transferId)}>
+                    Dismiss
+                  </button>
+                </>
               )}
             </div>
           </div>
@@ -105,6 +129,9 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
               <div className="transfer-header-row">
                 <div className="transfer-name" title={tx.filePath}>
                   ↑ {tx.fileName}
+                  {tx.fileSize !== undefined ? (
+                    <span className="transfer-size"> ({formatBytes(tx.fileSize)})</span>
+                  ) : null}
                 </div>
                 <span className={`transfer-badge ${tx.failureReason ? 'FAILED' : tx.state}`}>
                   {tx.failureReason ? 'OFFER UNDELIVERED' : tx.state}
@@ -126,6 +153,15 @@ export const TransferTray: React.FC<TransferTrayProps> = ({
               )}
             </div>
             <div className="transfer-actions">
+              {tx.filePath && (
+                <button
+                  type="button"
+                  className="btn-compact"
+                  onClick={() => void onShowInFolder(tx.filePath)}
+                >
+                  Folder
+                </button>
+              )}
               {!done && (
                 <button
                   type="button"

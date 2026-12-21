@@ -8,10 +8,11 @@ export type TransferState =
   | 'FAILED'
   | 'CANCELLED';
 
-export type DaemonLifecycleState = 'UNINITIALIZED' | 'READY';
+export type DaemonLifecycleState = 'UNINITIALIZED' | 'LOCKED' | 'READY';
 
 export type RelayLifecycleState =
   | 'UNINITIALIZED'
+  | 'LOCKED'
   | 'NONE_CONFIGURED'
   | 'CONNECTING'
   | 'CONNECTED'
@@ -20,8 +21,43 @@ export type RelayLifecycleState =
 export interface IdentityDto {
   peerId: string;
   displayName: string;
+  handle?: string | null;
   identityPublicKey: string;
   createdAt: number;
+}
+
+export interface InviteInfoDto {
+  inviteCode: string;
+  deepLink: string;
+  handle: string | null;
+  handleLink: string | null;
+}
+
+export interface VaultStatusDto {
+  state: DaemonLifecycleState;
+  locked: boolean;
+  passphraseProtected: boolean;
+}
+
+export interface HandleResolveDto {
+  found: boolean;
+  handle: string;
+  peerId?: string;
+  displayName?: string | null;
+  relayMultiaddr?: string | null;
+}
+
+export interface BlockedPeerDto {
+  peerId: string;
+  reason: string | null;
+  blockedAt: number;
+}
+
+export interface ResetSessionResponseDto {
+  peerId: string;
+  sessionReset: boolean;
+  routeRefreshed: boolean;
+  rescheduledOutboxCount: number;
 }
 
 export interface ContactDto {
@@ -60,6 +96,8 @@ export interface MessageDto {
   contentType: string;
   content: string;
   state: DeliveryState;
+  replyToMessageId?: string | null;
+  createdAt?: number;
   failureReason?: string;
 }
 
@@ -118,11 +156,28 @@ export interface OutgoingTransferDto {
   conversationId: string;
   fileName: string;
   filePath: string;
+  fileSize?: number;
   chunksReceived: number;
   totalChunks: number;
   state: TransferState;
   startedAt: number;
   failureReason?: string;
+}
+
+export interface PersistedFileTransferDto {
+  transferId: string;
+  conversationId: string;
+  fileName: string;
+  fileSize: number;
+  fileHash: string;
+  chunkSize: number;
+  totalChunks: number;
+  chunksReceived: number;
+  state: TransferState;
+  direction: 'INCOMING' | 'OUTGOING' | string;
+  peerId: string | null;
+  localPath: string | null;
+  createdAt: number;
 }
 
 export interface DaemonConnectionProfile {
@@ -160,7 +215,11 @@ export type DaemonEvent =
         state: TransferState;
       };
     }
-  | { event: 'network.statusChanged'; payload: NetworkStatusDto };
+  | { event: 'network.statusChanged'; payload: NetworkStatusDto }
+  | {
+      event: 'security.identityChanged';
+      payload: { peerId: string; direction: string };
+    };
 
 export interface SelectedFileResult {
   canceled: boolean;
@@ -181,6 +240,8 @@ export interface P2pBridgeApi {
   pickFileToSend: () => Promise<SelectedFileResult>;
   pickSaveDestination: (defaultFileName: string) => Promise<SaveFileResult>;
   getDroppedFilePath: (file: File) => string | null;
+  openPath: (targetPath: string) => Promise<string | null>;
+  showItemInFolder: (targetPath: string) => Promise<void>;
   copyText: (text: string) => Promise<void>;
   onConnectionStatus: (listener: (status: ConnectionStatus) => void) => () => void;
   onDaemonEvent: (listener: (event: DaemonEvent) => void) => () => void;
