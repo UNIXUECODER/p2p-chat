@@ -15,12 +15,17 @@ Allow inbound **TCP port `9100`** in both:
    ```bash
    sudo ufw allow 9100/tcp
    ```
+   *(Oracle Cloud Ubuntu images place `iptables` rules ahead of `ufw`; allow `9100` in both the VCN Security List and `iptables`:)*
+   ```bash
+   sudo iptables -I INPUT 1 -p tcp --dport 9100 -j ACCEPT && sudo netfilter-persistent save
+   ```
 
 ### Step 2 — Launch with Your Server's Public IP or Domain
-Clone the repository onto your VPS and start `relay-server`, passing your server's public IPv4 address (or DNS hostname) in `P2PCHAT_RELAY_PUBLIC_HOST`:
+Clone the repository onto your VPS, save `P2PCHAT_RELAY_PUBLIC_HOST` into `.env` beside `docker-compose.yml` (supports either a public IPv4 address or a DNS hostname used with `/dns4/<domain>/tcp/9100/p2p/...`), and start `relay-server`:
 
 ```bash
-P2PCHAT_RELAY_PUBLIC_HOST=203.0.113.42 docker compose up -d --build
+echo "P2PCHAT_RELAY_PUBLIC_HOST=203.0.113.42" > .env
+docker compose up -d --build
 ```
 
 *(Why `P2PCHAT_RELAY_PUBLIC_HOST`? Inside a Docker bridge network or AWS/GCP 1:1 NAT VM, the OS network interface has an internal IP like `172.18.0.2`. Passing `P2PCHAT_RELAY_PUBLIC_HOST` makes the startup banner print the exact external multiaddr your desktop clients need.)*
@@ -41,7 +46,7 @@ Connect clients with     : --relay /ip4/203.0.113.42/tcp/9100/p2p/12D3KooWChURXx
 ==================================================================
 ```
 
-> **Persistence:** The Docker named volume `relay_data` (`/data`) persists `identity.key` / `identity.pub` and `relay-spool.sqlite` across container rebuilds and reboots, keeping the relay's `12D3KooW...` Peer ID permanent.
+> **Persistence:** The Docker named volume `relay_data` (`/data`) persists `identity.key` / `identity.pub`, `relay-discovery.sqlite` (all claimed `@usernames` and signed discovery records), and `relay-spool.sqlite` (offline message spool) across container rebuilds and reboots, keeping the relay's `12D3KooW...` Peer ID and registered handles permanent.
 
 ---
 
@@ -66,26 +71,26 @@ Run directly with CLI flags (or `systemd`):
 
 ## 3. Connecting Clients Across Different Networks
 
-On **Peer A** (e.g., home Wi-Fi in Mumbai) and **Peer B** (e.g., mobile hotspot or university network in Bengaluru), configure both `node-daemon` instances with your deployed relay multiaddr:
+### Zero-Config Desktop App / Standalone Windows `.exe` (Recommended)
+Packaged builds (`client-desktop/release/P2P Chat 0.1.0.exe` / `P2P Chat Setup 0.1.0.exe`) and `npm --prefix client-desktop start` auto-launch `node-daemon` in the background and connect to `DEFAULT_PUBLIC_RELAY` (`client-desktop/electron/config.ts`) with no manual flags or separate JDK/Node install:
+1. Complete onboarding: enter **Display Name**, claim your **`@username`**, and set your **Vault Passphrase**.
+2. Confirm the presence dot in the bottom-left dock turns green.
+3. Click **+ New Chat** and search your friend's `@username` to start chatting or send files across Wi-Fi / cellular networks.
 
-### Option A — Via Command Line Flag
-```bash
-./gradlew :node-daemon:runDaemon -Pdaemonargs="--relay /ip4/203.0.113.42/tcp/9100/p2p/12D3KooW..."
-```
-
-### Option B — Permanently in `~/.p2p-chat/config.json` (Windows: `%USERPROFILE%\.p2p-chat\config.json`)
-```json
-{
-  "configVersion": 1,
-  "relays": [
-    { "multiaddr": "/ip4/203.0.113.42/tcp/9100/p2p/12D3KooW..." }
-  ]
-}
-```
-*(You can list multiple relays in `relays` for automatic failover!)*
-
-Then launch `client-desktop` (`npm start` inside `client-desktop/`):
-1. On first run, choose your display name in the **Create Identity** prompt.
-2. Confirm the top status indicator turns green: **`Relay connected`**.
-3. Click **My Invite**, send the invite string to your friend on any channel, and have them paste it into **+ Add Contact**.
-4. Chat messages, read/delivery receipts, offline store-and-forward spooling, and multi-megabyte encrypted file transfers will now traverse the cloud relay seamlessly!
+### Pointing Clients at a Custom Relay
+Override the default relay on **Peer A** and **Peer B** using any of:
+- **Environment variable (desktop app or daemon):** `P2PCHAT_RELAY=/ip4/203.0.113.42/tcp/9100/p2p/12D3KooW...` (or `none` / `direct` for direct-only mode)
+- **Command-line flag (manual daemon):**
+  ```bash
+  ./gradlew :node-daemon:runDaemon -Pdaemonargs="--relay /ip4/203.0.113.42/tcp/9100/p2p/12D3KooW..."
+  ```
+- **Persistent config file (`~/.p2p-chat/config.json`, Windows: `%USERPROFILE%\.p2p-chat\config.json`):**
+  ```json
+  {
+    "configVersion": 1,
+    "relays": [
+      { "multiaddr": "/ip4/203.0.113.42/tcp/9100/p2p/12D3KooW..." }
+    ]
+  }
+  ```
+  *(List multiple relays in `relays` for automatic failover; clients also support `/dns4/<domain>/tcp/9100/p2p/...` multiaddrs for painless server migrations.)*

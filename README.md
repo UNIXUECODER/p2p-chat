@@ -12,13 +12,13 @@ Decentralized, post-quantum end-to-end encrypted 1:1 messaging and resumable fil
 | `core-identity` | Persistent Ed25519 node identity (`identity.pub`, `identity.meta`, and AES-256-GCM encrypted `identity.key`). |
 | `core-crypto` | Signal Protocol (`libsignal-client` 0.94.0: X25519 + ML-KEM-1024 PQXDH & Double Ratchet), `PreKeyBundlePoolCodec` (20-OPK pool), and AES-256-GCM encrypted `SignalIdentityVault`. |
 | `core-discovery` | Ed25519-signed `DiscoveryRecordCodec` (`0x04`) with monotonic sequence numbers, identity-binding proofs (`Ed25519RecordKeys`), and signed DR-7 `@handle` / display-name extensions (`DiscoveryHandles`). |
-| `core-messaging` | `HybridLogicalClock` (drift & counter-overflow hardened) and binary codecs for chat messages, reply quotes, delivery/read receipts, and capability/identity-binding handshakes. |
+| `core-messaging` | `HybridLogicalClock` (drift & counter-overflow hardened) and binary codecs for chat messages (including encrypted DR-7 sender profile extensions: `0x0001` handle, `0x0002` display name), reply quotes, delivery/read receipts, and capability/identity-binding handshakes. |
 | `core-filetransfer` | Chunked SHA-256 verified file transfers with per-chunk AES-256-GCM authenticated encryption (`ChunkCipher`) and binary wire codecs. |
-| `core-network` | `jvm-libp2p` Noise-authenticated TCP host, direct-first `ConnectionStrategy` with `PeerPathTracker` backoff, persistent home `RelaySession` with keepalive/reconnect, and bounded LRU `ForeignRelayPool` for cross-relay outbound delivery. |
-| `core-storage` | Single-connection lock-leased `SqliteDatabase` (WAL mode, owner-only ACLs) with versioned SQL migrations (`V001`–`V008`) for contacts, conversations, messages, outbox retries, Signal state, file chunk bitmaps, and blocked peers. |
-| `relay-server` | Untrusted, zero-plaintext store-and-forward relay (`SqliteRelaySpool` with `ACK`/`STORED` durability) and signed `DiscoveryRegistry` (rate-limited, TTL-capped, `@handle`-indexed). Containerized via `Dockerfile` & `docker-compose.yml`. |
-| `node-daemon` | Production composition root (`DaemonMain`), lifecycle state machine (`UNINITIALIZED` / `LOCKED` / `READY`), `SessionManager`, `OutboxWorker`, `PreKeyManager`, `RelayManager`, and loopback WebSocket JSON-RPC v1 server. |
-| `client-desktop` | Electron + React + TypeScript desktop application driving `node-daemon` over authenticated loopback WebSocket JSON-RPC. |
+| `core-network` | `jvm-libp2p` Noise-authenticated TCP host, `/dns4/`, `/dns6/`, `/dns/` multiaddr pre-resolution, direct-first `ConnectionStrategy` with `PeerPathTracker` backoff, persistent home `RelaySession` with keepalive/reconnect, and bounded LRU `ForeignRelayPool` for cross-relay outbound delivery. |
+| `core-storage` | Single-connection lock-leased `SqliteDatabase` (WAL mode, owner-only ACLs) with versioned SQL migrations (`V001`–`V009`) for contacts (including verified `@handle`s), conversations, messages, outbox retries, Signal state, file chunk bitmaps, and blocked peers. |
+| `relay-server` | Untrusted, zero-plaintext store-and-forward relay (`SqliteRelaySpool` with `ACK`/`STORED` durability) and SQLite-persisted signed `DiscoveryRegistry` (`relay-discovery.sqlite` via `SqliteDiscoveryRecordStore`, rate-limited, TTL-capped with clock-skew tolerance, `@handle`-indexed, surviving container restarts/rebuilds). Containerized via `Dockerfile` & `docker-compose.yml`. |
+| `node-daemon` | Production composition root (`DaemonMain`), lifecycle state machine (`UNINITIALIZED` / `LOCKED` / `READY`), `SessionManager`, `OutboxWorker`, `PreKeyManager`, `RelayManager`, `DiscoveryClient.publishAndVerify` (same-stream FIFO read-after-write verification), `P2PCHAT_RELAY` environment override, and loopback WebSocket JSON-RPC v1 server. |
+| `client-desktop` | Electron + React + TypeScript desktop app with Hybrid Dark zero-config `@username` UX, `DaemonSupervisor` (auto-starting & supervising `node-daemon` with automatic JDK 21 discovery), and self-contained Windows `.exe` packaging (`electron-builder` + trimmed `jlink` JDK 21 runtime requiring no pre-installed Java or Node). |
 | `tools-demos` | Historical M0–M6f standalone proof-of-concept and protocol harness entry points, isolated from the production daemon distribution. |
 
 > Historical milestone-by-milestone engineering notes are preserved in [`docs/history/milestone-journal.md`](docs/history/milestone-journal.md).
@@ -39,8 +39,8 @@ Decentralized, post-quantum end-to-end encrypted 1:1 messaging and resumable fil
 ## Quickstart
 
 ### Prerequisites
-- **JDK 21** (e.g. Eclipse Temurin 21)
-- **Node.js 20+** & **npm** (for `client-desktop`)
+- **JDK 21** (e.g. Eclipse Temurin 21) — *for building from source only; end users running the packaged Windows `.exe` need neither JDK nor Node.*
+- **Node.js 20+** & **npm** — *for building `client-desktop` from source*
 - **Docker** (optional, for deploying `relay-server`)
 
 ### 1. Build & Verify Everything
@@ -56,7 +56,19 @@ npm --prefix client-desktop test
 npm --prefix client-desktop run build
 ```
 
-### 2. Deploy a Cross-Network Relay Server
+### 2. Launch Zero-Config Desktop App (or Build Standalone Windows `.exe`)
+
+```powershell
+# Starts the desktop app and automatically supervises node-daemon connected to the default public relay
+npm --prefix client-desktop start
+
+# Stage bundled daemon + trimmed jlink JRE 21 and build standalone Windows portable + NSIS installers
+npm --prefix client-desktop run dist:win
+```
+
+Packaged outputs are written to `client-desktop/release/` (`P2P Chat 0.1.0.exe` portable and `P2P Chat Setup 0.1.0.exe` installer).
+
+### 3. Deploy a Cross-Network Relay Server
 
 See [`docs/relay-deployment.md`](docs/relay-deployment.md) for cloud VM / firewall instructions. With Docker Compose:
 
@@ -67,7 +79,7 @@ docker compose logs relay-server
 
 Copy the announced multiaddr (`/ip4/203.0.113.10/tcp/9100/p2p/12D3KooW...`) printed in the startup banner.
 
-### 3. Run the Node Daemon
+### 4. Run the Node Daemon Manually (CLI / Headless)
 
 See [`docs/daemon-quickstart.md`](docs/daemon-quickstart.md) for full configuration details:
 
@@ -80,8 +92,8 @@ See [`docs/daemon-quickstart.md`](docs/daemon-quickstart.md) for full configurat
 ## JSON-RPC 2.0 v1 Surface (`ws://127.0.0.1:<rpcPort>/v1?token=<hex>`)
 
 - **Lifecycle & Vault:** `network.status`, `network.connectedPeers`, `vault.status`, `vault.unlock`, `vault.setPassphrase`, plus unauthenticated HTTP `GET /health`.
-- **Identity & Handles:** `identity.create` (`{ displayName, passphrase? }`), `identity.get`, `identity.setHandle` (`{ handle }`), `identity.inviteCode` (returns `inviteCode`, `deepLink`, `handle`, `handleLink`).
-- **Contacts & Trust:** `contacts.add` (accepts `@handle`, `@handle@<relayMultiaddr>`, `p2pchat://u/<handle>?d=...`, `p2pchat://invite/...`, or base64url invite codes), `contacts.resolveHandle`, `contacts.list`, `contacts.verify`, `contacts.safetyNumber`, `contacts.resetSession`, `contacts.block`, `contacts.unblock`, `contacts.blockedList`.
+- **Identity & Handles:** `identity.create` (`{ displayName, passphrase? }`), `identity.get`, `identity.setHandle` (`{ handle }` — awaits synchronous read-after-write relay verification and rolls back on failure), `identity.inviteCode` (returns `inviteCode`, `deepLink`, `handle`, `handleLink`).
+- **Contacts & Trust:** `contacts.add` (accepts `@handle`, `@handle@<relayMultiaddr>`, `p2pchat://u/<handle>?d=...`, `p2pchat://invite/...`, or base64url invite codes), `contacts.resolveHandle`, `contacts.list`, `contacts.rename` (`{ peerId, displayName }`), `contacts.verify`, `contacts.safetyNumber`, `contacts.resetSession`, `contacts.block`, `contacts.unblock`, `contacts.blockedList`.
 - **Conversations & Messaging:** `conversations.list`, `messages.send` (`{ conversationId, content, replyToMessageId? }`), `messages.retry`, `messages.markRead`, `messages.history`.
 - **Resumable File Transfers:** `files.send`, `files.accept`, `files.cancel`, `files.list` (`{ conversationId? }`).
 - **Real-Time Push Events:** `event.message.received`, `event.message.deliveryStateChanged`, `event.file.offerReceived`, `event.transfer.progress`, `event.network.statusChanged`, `event.security.identityChanged`.

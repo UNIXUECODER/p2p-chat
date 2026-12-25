@@ -39,15 +39,17 @@ address, `-PallowLoopback=true`:
   "configVersion": 1,
   "dataDir": null,
   "identity": { "displayName": null },
-  "network": { "listenPort": 9300 },
+  "network": { "listenPort": 9300, "failoverAfterSeconds": 180 },
   "relays": [ { "multiaddr": "/ip4/192.168.1.20/tcp/9100/p2p/12D3Koo..." } ],
   "rpc": { "port": 9400, "tokenFile": null, "allowedOrigins": [] },
   "files": { "maxAcceptedFileSizeBytes": 2147483648 },
-  "discovery": { "recordTtlHours": 24, "refreshHours": 6 }
+  "discovery": { "recordTtlHours": 144, "refreshHours": 6 }
 }
 ```
 
-Precedence: command-line flag > environment (`P2PCHAT_CONFIG`, `P2PCHAT_DATA_DIR`) > file > default.
+*(Note: `DaemonMain` clamps published discovery TTLs above `156` hours so existing `config.json` files with `168` hours retain clock-skew headroom under the relay's 7-day ceiling.)*
+
+Precedence: command-line flag > environment (`P2PCHAT_CONFIG`, `P2PCHAT_DATA_DIR`, `P2PCHAT_RELAY` — comma-separated multiaddrs or `none`/`direct`, `P2PCHAT_VAULT_PASSPHRASE`) > file > default.
 Unknown keys are ignored with a warning; a newer `configVersion` is refused; every error names the key.
 Multi-relay failover is handled by `RelayManager` (persisting the active relay in `daemon_state`), and
 outbound cross-relay delivery to contacts homed on other relays is handled via `ForeignRelayPool`.
@@ -77,4 +79,4 @@ See [`docs/relay-deployment.md`](relay-deployment.md) for one-command Docker Com
 
 - Fresh data directories boot in `UNINITIALIZED` mode until `identity.create` is invoked via the Desktop UI onboarding modal or `DaemonRpcCli init <displayName>` (`F-11a`).
 - Multi-relay failover (`RelayManager`) and per-invite discovery lookups (`DiscoveryClientPool`) are active (`A-4b`, `A-4d`), and JSON-RPC handlers run on an isolated Netty `DefaultEventExecutorGroup` (`F-12`) with Logback token scrubbing (`F-11d`).
-- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V008` and relay spool schema `V003` (`ADR-0002`): restart `relay-server` and all `node-daemon` processes on the same build together.
+- Custom libp2p protocols use `/0.2.0` length-prefixed framing (`F-3a`/`F-3b`), bumped binary codecs use version `2` (`HandshakeMessageCodec`, `ChatMessageCodec`, `FileTransferMessageCodec`, `RelayFrameCodec`) with `DR-7` trailing extensions, file chunks enforce AES-GCM AAD (`F-13g`), and signed discovery records use marker `0x04` (`F-9` + `DR-7`), with daemon schema `V009` (`V009__contact_handles.sql`), relay spool schema `V003`, and relay discovery persistence schema `V001` (`relay-discovery.sqlite`) (`ADR-0002`). Discovery publishes perform same-stream FIFO read-after-write verification (`DiscoveryClient.publishAndVerify`). Restart `relay-server` and all `node-daemon` processes on the same build together when upgrading wire formats.
