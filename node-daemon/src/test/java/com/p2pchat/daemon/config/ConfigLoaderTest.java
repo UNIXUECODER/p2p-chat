@@ -67,7 +67,7 @@ class ConfigLoaderTest {
         assertThat(config.tokenFile()).isEqualTo(expectedDataDir.resolve("rpc-token"));
         assertThat(config.allowedOrigins()).isEmpty();
         assertThat(config.maxAcceptedFileSizeBytes()).isEqualTo(2147483648L);
-        assertThat(config.recordTtlHours()).isEqualTo(168);
+        assertThat(config.recordTtlHours()).isEqualTo(144);
         assertThat(config.refreshHours()).isEqualTo(6);
         assertThat(config.failoverAfterSeconds()).isEqualTo(180);
         assertThat(loaded.warnings()).isEmpty();

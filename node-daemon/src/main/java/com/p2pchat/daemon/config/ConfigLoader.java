@@ -68,7 +68,7 @@ public final class ConfigLoader {
               "relays": [],
               "rpc": { "port": 9400, "tokenFile": null, "allowedOrigins": [] },
               "files": { "maxAcceptedFileSizeBytes": 2147483648 },
-              "discovery": { "recordTtlHours": 168, "refreshHours": 6 }
+              "discovery": { "recordTtlHours": 144, "refreshHours": 6 }
             }
             """;
 

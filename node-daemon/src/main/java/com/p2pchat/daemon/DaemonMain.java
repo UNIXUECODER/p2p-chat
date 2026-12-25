@@ -65,6 +65,13 @@ public final class DaemonMain {
     /** The WebSocket path from architecture-spec §7: {@code ws://127.0.0.1:<port>/v1?token=...}. */
     static final String RPC_PATH = "/v1";
 
+    /** Caps published record TTL 12h below DiscoveryRegistry's 7-day (168h) ceiling so existing 168h config.json files never fail on client clock skew. */
+    public static final Duration MAX_PUBLISHED_RECORD_TTL = Duration.ofHours(156);
+
+    public static Duration clampPublishedRecordTtl(Duration configuredTtl) {
+        return configuredTtl.compareTo(MAX_PUBLISHED_RECORD_TTL) > 0 ? MAX_PUBLISHED_RECORD_TTL : configuredTtl;
+    }
+
     private static volatile Logger log;
 
     private DaemonMain() {
@@ -360,12 +367,12 @@ public final class DaemonMain {
         logger.info("peer id: {}", sessions.localPeerId().value());
 
         DiscoveryClientPool discoveryPool = new DiscoveryClientPool(
-                network::connectToDiscovery, Duration.ofSeconds(3), Duration.ofSeconds(3));
+                network::connectToDiscovery, Duration.ofSeconds(10), Duration.ofSeconds(10));
         pushResource(resources, resourcesLock, discoveryPool);
 
         DiscoveryPublisher publisher = null;
         if (relayManager.hasConfiguredRelays()) {
-            Duration ttl = Duration.ofHours(config.recordTtlHours());
+            Duration ttl = clampPublishedRecordTtl(Duration.ofHours(config.recordTtlHours()));
             DiscoveryPublisher.PublishTarget publishTarget = new DiscoveryPublisher.PublishTarget() {
                 @Override
                 public String targetAddress() {
@@ -374,7 +381,7 @@ public final class DaemonMain {
 
                 @Override
                 public java.util.concurrent.CompletableFuture<Void> publish(byte[] signedRecord) {
-                    return discoveryPool.publish(relayManager.activeRelay(), signedRecord);
+                    return discoveryPool.publishAndVerify(relayManager.activeRelay(), signedRecord);
                 }
             };
             publisher = new DiscoveryPublisher(publishTarget, () -> {
@@ -453,6 +460,7 @@ public final class DaemonMain {
                 publisher != null ? publisher::lastSuccessMillis : () -> 0L);
         if (publisher != null) {
             router.setDiscoveryRepublishTrigger(publisher::requestPublish);
+            router.setDiscoveryPublishAction(publisher::publishNow);
         }
         router.completeInitialization(sessions, network, storage, routingTable, contactService, outboxWorker);
 

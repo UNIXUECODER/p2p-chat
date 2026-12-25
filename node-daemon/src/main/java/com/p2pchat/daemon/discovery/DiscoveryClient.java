@@ -1,5 +1,9 @@
 package com.p2pchat.daemon.discovery;
 
+import com.p2pchat.discovery.DiscoveryHandles;
+import com.p2pchat.discovery.DiscoveryRecordCodec;
+import com.p2pchat.discovery.DiscoveryRecordException;
+import com.p2pchat.discovery.SignedDiscoveryRecord;
 import com.p2pchat.network.DiscoveryController;
 import com.p2pchat.network.DiscoveryLookupResult;
 
@@ -97,6 +101,84 @@ public final class DiscoveryClient implements AutoCloseable {
                 }
             }
         }, serial);
+    }
+
+    /**
+     * Publishes {@code signedRecord} and immediately verifies it via a FIFO {@code LOOKUP} on the
+     * same stream before closing, ensuring the frame crossed the WAN and was accepted by the
+     * discovery server. Completes exceptionally with {@link DiscoveryPublishRejectedException} if
+     * the server did not retain the expected record.
+     */
+    public CompletableFuture<Void> publishAndVerify(byte[] signedRecord) {
+        final SignedDiscoveryRecord expected;
+        final String expectedPeerId;
+        final long expectedSeq;
+        final String expectedHandle;
+        final String verifyQuery;
+        try {
+            expected = DiscoveryRecordCodec.decodeUnverified(signedRecord);
+            expectedPeerId = expected.derivedPeerId();
+            expectedSeq = expected.record().sequence();
+            expectedHandle = DiscoveryHandles.extractHandleOrNull(expected.extensions());
+            verifyQuery = expectedHandle != null ? "@" + expectedHandle : expectedPeerId;
+        } catch (DiscoveryRecordException e) {
+            return CompletableFuture.failedFuture(
+                    new IllegalArgumentException("invalid signed discovery record: " + e.getMessage(), e));
+        }
+
+        CompletableFuture<Void> result = new CompletableFuture<>();
+        try {
+            serial.execute(() -> {
+                closeCached();
+                DiscoveryController fresh = null;
+                try {
+                    fresh = dial();
+                    fresh.publish(signedRecord);
+                    DiscoveryLookupResult verify = lookupOn(fresh, verifyQuery);
+                    if (!verify.found() || verify.payload() == null || verify.payload().length == 0) {
+                        throw new DiscoveryPublishRejectedException(
+                                DiscoveryPublishRejectedException.Reason.NOT_STORED,
+                                "discovery server did not store record for " + verifyQuery);
+                    }
+                    final SignedDiscoveryRecord stored;
+                    final String storedHandle;
+                    try {
+                        stored = DiscoveryRecordCodec.decodeUnverified(verify.payload());
+                        storedHandle = DiscoveryHandles.extractHandleOrNull(stored.extensions());
+                    } catch (DiscoveryRecordException e) {
+                        throw new DiscoveryPublishRejectedException(
+                                DiscoveryPublishRejectedException.Reason.NOT_STORED,
+                                "discovery server returned malformed record for " + verifyQuery + ": " + e.getMessage());
+                    }
+                    if (!expectedPeerId.equals(stored.derivedPeerId())) {
+                        throw new DiscoveryPublishRejectedException(
+                                DiscoveryPublishRejectedException.Reason.HANDLE_CONFLICT,
+                                "handle @" + expectedHandle + " is already claimed on the discovery server");
+                    }
+                    if (stored.record().sequence() < expectedSeq) {
+                        throw new DiscoveryPublishRejectedException(
+                                DiscoveryPublishRejectedException.Reason.STALE_SEQUENCE,
+                                "discovery server retained older sequence "
+                                        + stored.record().sequence() + " < " + expectedSeq);
+                    }
+                    if (expectedHandle != null && !expectedHandle.equals(storedHandle)) {
+                        throw new DiscoveryPublishRejectedException(
+                                DiscoveryPublishRejectedException.Reason.NOT_STORED,
+                                "discovery server stored record without handle @" + expectedHandle);
+                    }
+                    result.complete(null);
+                } catch (Exception e) {
+                    result.completeExceptionally(e);
+                } finally {
+                    if (fresh != null) {
+                        fresh.close();
+                    }
+                }
+            });
+        } catch (RuntimeException rejected) {
+            result.completeExceptionally(rejected);
+        }
+        return result;
     }
 
     /** Looks up {@code targetPeerId}; retries once on a fresh dial if a cached controller fails. */

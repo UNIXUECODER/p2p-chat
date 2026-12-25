@@ -1,9 +1,12 @@
 package com.p2pchat.daemon.rpc;
 
+import com.p2pchat.daemon.DaemonMain;
 import com.p2pchat.daemon.contact.ContactService;
 import com.p2pchat.daemon.crypto.PreKeyManager;
 import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
+import com.p2pchat.daemon.discovery.DiscoveryClient;
+import com.p2pchat.daemon.discovery.DiscoveryPublisher;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.daemon.session.DefaultFileTransferHandler;
 import com.p2pchat.daemon.session.ForwardingDaemonEventListener;
@@ -251,6 +254,103 @@ class HandlesAndCrossRelayForwardingTest {
         var afterRename = alice.contactService.hydrateInboundPeerProfile(bob.peerId, null).get();
         assertThat(afterRename.displayName()).isEqualTo("Bobby");
         assertThat(afterRename.handle()).isEqualTo("bob");
+    }
+
+    @Test
+    void clamped168HourTtlPublishesAndVerifiesAgainstStrictSevenDayRelayAndRollsBackOnRejection() throws Exception {
+        String relayAddr = "/ip4/198.51.100.70/tcp/9100/p2p/12D3KooWRelayStrictTtl";
+        long clientNow = System.currentTimeMillis();
+        // Simulate the deployed 3d63090 Mumbai relay: exact 7-day cutoff with zero skew headroom,
+        // and server clock 5 minutes behind the friend's Windows clock.
+        DiscoveryRegistry strictRelayRegistry = new DiscoveryRegistry(
+                DiscoveryRegistry.DEFAULT_MAX_RECORD_BYTES,
+                DiscoveryRegistry.DEFAULT_MAX_RECORDS,
+                DiscoveryRegistry.DEFAULT_MAX_PUBLISHES_PER_WINDOW,
+                DiscoveryRegistry.DEFAULT_RATE_WINDOW,
+                DiscoveryRegistry.DEFAULT_MAX_RECORD_TTL.minus(DiscoveryRegistry.DEFAULT_CLOCK_SKEW_TOLERANCE),
+                () -> clientNow - Duration.ofMinutes(5).toMillis());
+        cleanup.add(strictRelayRegistry::close);
+
+        InMemoryRelayHub hub = new InMemoryRelayHub(relayAddr, PeerId.of("12D3KooWRelayStrictTtl"));
+        relays.put(relayAddr, hub);
+        cleanup.add(hub.discovery::close);
+
+        NatIsolatedDaemon friend = new NatIsolatedDaemon("strict-friend", "Friend", relayAddr);
+        Duration clampedTtl = DaemonMain.clampPublishedRecordTtl(Duration.ofHours(168));
+        assertThat(clampedTtl).isEqualTo(Duration.ofHours(156));
+
+        java.util.concurrent.atomic.AtomicBoolean dropPublishOnServer = new java.util.concurrent.atomic.AtomicBoolean();
+        DiscoveryClient discoveryClient = new DiscoveryClient(
+                relayAddr,
+                addr -> new DiscoveryController() {
+                    @Override
+                    public void publish(byte[] payload) {
+                        if (!dropPublishOnServer.get()) {
+                            strictRelayRegistry.onPublish(friend.peerId, payload);
+                        }
+                    }
+
+                    @Override
+                    public CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId) {
+                        byte[] found = strictRelayRegistry.onLookup(targetPeerId);
+                        return CompletableFuture.completedFuture(new DiscoveryLookupResult(found != null, found));
+                    }
+
+                    @Override
+                    public void close() {
+                    }
+                },
+                Duration.ofSeconds(2),
+                Duration.ofSeconds(2));
+        cleanup.add(discoveryClient);
+
+        DiscoveryPublisher publisher = new DiscoveryPublisher(
+                new DiscoveryPublisher.PublishTarget() {
+                    @Override
+                    public String targetAddress() {
+                        return relayAddr;
+                    }
+
+                    @Override
+                    public CompletableFuture<Void> publish(byte[] signedRecord) {
+                        return discoveryClient.publishAndVerify(signedRecord);
+                    }
+                },
+                () -> {
+                    byte[] poolBytes = friend.preKeyManager.ensurePoolReadyAndEncode();
+                    long seq = friend.storage.nextDaemonSequence("discovery.sequence");
+                    long now = System.currentTimeMillis();
+                    DiscoveryRecord rec = new DiscoveryRecord(
+                            List.of(friend.ownListenAddr), poolBytes, relayAddr,
+                            now + clampedTtl.toMillis(), seq, now);
+                    String localHandle = DiscoveryHandles.normalizeOrNull(friend.storage.getDaemonState("identity.handle"));
+                    return DiscoveryRecordCodec.encodeSigned(
+                            rec, friend.rawPub, friend.seed,
+                            DiscoveryHandles.buildExtensions(localHandle, friend.identity.displayName()));
+                },
+                Duration.ofHours(6),
+                Duration.ofMillis(50),
+                Duration.ofMillis(200),
+                msg -> { },
+                () -> { });
+        cleanup.add(publisher);
+
+        friend.router.setDiscoveryPublishAction(publisher::publishNow);
+
+        // First: clamped 168h -> 156h publishes, verifies via FIFO lookup, and resolves cleanly.
+        String okResp = friend.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@friend_handle\"}}");
+        assertThat(okResp).doesNotContain("\"error\"").contains("\"handle\":\"@friend_handle\"");
+        assertThat(friend.storage.getDaemonState("identity.handle")).isEqualTo("friend_handle");
+        assertThat(strictRelayRegistry.onLookup("@friend_handle")).isNotNull();
+
+        // Second: when the discovery server drops/rejects a publish, identity.setHandle fails
+        // and rolls back local identity.handle to the previous verified handle.
+        dropPublishOnServer.set(true);
+        String failedResp = friend.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@new_unverified\"}}");
+        assertThat(failedResp).contains("\"code\":-32001");
+        assertThat(friend.storage.getDaemonState("identity.handle")).isEqualTo("friend_handle");
     }
 
     /** Offline spooling is out of scope here: both peers stay online, so nothing is ever queued. */

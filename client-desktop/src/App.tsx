@@ -302,6 +302,7 @@ export default function App() {
   const scrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const lastRenderedConvRef = useRef<string | null>(null);
   const lastTailItemIdRef = useRef<string | null>(null);
+  const autoPromptedHandleRef = useRef(false);
 
   const daemonConnected = connStatus.phase === 'connected';
   const daemonUninitialized = daemonState === 'UNINITIALIZED';
@@ -330,6 +331,8 @@ export default function App() {
     setShowSettingsModal(false);
     setShowSafetyModal(false);
     setShowNewChatModal(false);
+    setPendingHandleSetup(null);
+    autoPromptedHandleRef.current = false;
     lastMarkedReadHlcRef.current = {};
     dismissedTransferIdsRef.current.clear();
   }, []);
@@ -584,6 +587,10 @@ export default function App() {
           window.p2pBridge.callRpc<PersistedFileTransferDto[]>('files.list')
         ]);
       setIdentity(id);
+      if (!id.handle && !autoPromptedHandleRef.current) {
+        autoPromptedHandleRef.current = true;
+        setPendingHandleSetup((prev) => prev ?? { initialUsername: '', error: null });
+      }
       setVaultStatus(vs);
       setContacts(contactList);
       setConversations(conversationList);
@@ -896,23 +903,32 @@ export default function App() {
   };
 
   const claimHandleWithRetry = async (username: string) => {
-    try {
-      return await window.p2pBridge.callRpc<IdentityDto>('identity.setHandle', {
-        handle: username
-      });
-    } catch (firstErr) {
-      const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : String(firstErr).toLowerCase();
-      if (msg.includes('-32001') || msg.includes('unavailable')) {
-        await sleep(900);
+    const retryDelays = [900, 1500];
+    let lastErr: unknown;
+    for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+      try {
         return await window.p2pBridge.callRpc<IdentityDto>('identity.setHandle', {
           handle: username
         });
+      } catch (err) {
+        lastErr = err;
+        const msg = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+        const transient =
+          msg.includes('-32001') ||
+          msg.includes('unavailable') ||
+          msg.includes('no active relay') ||
+          msg.includes('could not reach');
+        if (!transient || attempt === retryDelays.length) {
+          throw err;
+        }
+        await sleep(retryDelays[attempt]);
       }
-      throw firstErr;
     }
+    throw lastErr;
   };
 
   const handleCreateAccount = async (displayName: string, username: string, passphrase: string) => {
+    autoPromptedHandleRef.current = true;
     await window.p2pBridge.callRpc<IdentityDto>('identity.create', { displayName, passphrase });
     await waitForRelayReady();
     try {

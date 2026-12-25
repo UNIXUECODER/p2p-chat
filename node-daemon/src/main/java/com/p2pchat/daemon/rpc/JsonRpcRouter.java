@@ -5,6 +5,7 @@ import com.p2pchat.daemon.contact.ContactService;
 import com.p2pchat.daemon.contact.InviteCode;
 import com.p2pchat.daemon.contact.InviteCodeCodec;
 import com.p2pchat.daemon.crypto.SafetyNumberGenerator;
+import com.p2pchat.daemon.discovery.DiscoveryPublishRejectedException;
 import com.p2pchat.daemon.json.JsonArray;
 import com.p2pchat.daemon.json.JsonCodec;
 import com.p2pchat.daemon.json.JsonObject;
@@ -60,6 +61,7 @@ import java.util.List;
 import java.util.Random;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ExecutionException;
 import java.util.function.Function;
 import java.util.function.LongSupplier;
 import java.util.function.Supplier;
@@ -129,6 +131,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     private volatile Supplier<RelayManager.Status> relayStatusSupplier;
     private volatile LongSupplier lastDiscoveryPublishMillisSupplier = () -> 0L;
     private volatile Runnable discoveryRepublishTrigger = () -> { };
+    private volatile Supplier<CompletableFuture<Void>> discoveryPublishAction;
     private volatile OutboxWorker outboxWorker;
     private volatile String configuredDefaultDisplayName;
 
@@ -234,6 +237,11 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     /** Triggers an immediate discovery record republication when identity metadata (e.g. {@code @handle}) changes. */
     public void setDiscoveryRepublishTrigger(Runnable trigger) {
         this.discoveryRepublishTrigger = trigger != null ? trigger : () -> { };
+    }
+
+    /** Optional synchronous publish action awaited by {@code identity.setHandle} before confirming success. */
+    public void setDiscoveryPublishAction(Supplier<CompletableFuture<Void>> action) {
+        this.discoveryPublishAction = action;
     }
 
     /** Sets an optional default display name from {@code config.json} used when {@code identity.create} omits {@code displayName}. */
@@ -674,29 +682,63 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
         String activeDiscovery = inviteDiscoveryAddressSupplier.get();
         if (activeDiscovery != null && !activeDiscovery.isBlank() && contactService != null) {
+            String previousHandle = storage.getDaemonState("identity.handle");
             return contactService.resolveHandle(normalized, activeDiscovery)
-                    .handle((resolved, err) -> {
-                        if (err != null) {
-                            Throwable cause = err instanceof CompletionException && err.getCause() != null
-                                    ? err.getCause() : err;
-                            DaemonErrorCode code = cause instanceof ContactService.RouteVerificationException
-                                    ? DaemonErrorCode.MALFORMED_RECORD
-                                    : DaemonErrorCode.RELAY_UNAVAILABLE;
-                            return (JsonRpcResponse) new JsonRpcResponse.Error(
-                                    request.id(),
-                                    JsonRpcError.of(code,
-                                            cause.getMessage() != null ? cause.getMessage() : "handle lookup failed"));
-                        }
+                    .thenCompose(resolved -> {
                         if (resolved != null && !resolved.peerId().equals(ownPeerId)) {
-                            return (JsonRpcResponse) new JsonRpcResponse.Error(
+                            return CompletableFuture.<JsonRpcResponse>completedFuture(new JsonRpcResponse.Error(
                                     request.id(),
                                     JsonRpcError.of(DaemonErrorCode.HANDLE_TAKEN,
-                                            "handle @" + normalized + " is already claimed on the active discovery server"));
+                                            "handle @" + normalized + " is already claimed on the active discovery server")));
                         }
                         storage.setDaemonState("identity.handle", normalized);
-                        discoveryRepublishTrigger.run();
-                        return new JsonRpcResponse.Success(
-                                request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized));
+                        Supplier<CompletableFuture<Void>> publishAction = this.discoveryPublishAction;
+                        if (publishAction == null) {
+                            discoveryRepublishTrigger.run();
+                            return CompletableFuture.<JsonRpcResponse>completedFuture(new JsonRpcResponse.Success(
+                                    request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized)));
+                        }
+                        CompletableFuture<Void> publishFuture;
+                        try {
+                            CompletableFuture<Void> started = publishAction.get();
+                            publishFuture = started != null
+                                    ? started
+                                    : CompletableFuture.failedFuture(
+                                            new IllegalStateException("discovery publish returned no future"));
+                        } catch (RuntimeException e) {
+                            publishFuture = CompletableFuture.failedFuture(e);
+                        }
+                        return publishFuture.handle((ok, pubErr) -> {
+                            if (pubErr == null) {
+                                return (JsonRpcResponse) new JsonRpcResponse.Success(
+                                        request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized));
+                            }
+                            storage.setDaemonState("identity.handle", previousHandle != null ? previousHandle : "");
+                            if (previousHandle != null && !previousHandle.isBlank()) {
+                                discoveryRepublishTrigger.run();
+                            }
+                            Throwable cause = unwrapAsyncError(pubErr);
+                            DaemonErrorCode code = (cause instanceof DiscoveryPublishRejectedException rej
+                                    && rej.reason() == DiscoveryPublishRejectedException.Reason.HANDLE_CONFLICT)
+                                    ? DaemonErrorCode.HANDLE_TAKEN
+                                    : DaemonErrorCode.RELAY_UNAVAILABLE;
+                            return new JsonRpcResponse.Error(
+                                    request.id(),
+                                    JsonRpcError.of(code,
+                                            cause.getMessage() != null
+                                                    ? cause.getMessage()
+                                                    : "failed to publish handle to discovery server"));
+                        });
+                    })
+                    .exceptionally(err -> {
+                        Throwable cause = unwrapAsyncError(err);
+                        DaemonErrorCode code = cause instanceof ContactService.RouteVerificationException
+                                ? DaemonErrorCode.MALFORMED_RECORD
+                                : DaemonErrorCode.RELAY_UNAVAILABLE;
+                        return new JsonRpcResponse.Error(
+                                request.id(),
+                                JsonRpcError.of(code,
+                                        cause.getMessage() != null ? cause.getMessage() : "handle lookup failed"));
                     });
         }
 
@@ -704,6 +746,15 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         discoveryRepublishTrigger.run();
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
                 request.id(), RpcJsonMapper.identityJson(identity, ownPeerId, "@" + normalized)));
+    }
+
+    private static Throwable unwrapAsyncError(Throwable err) {
+        Throwable current = err;
+        while ((current instanceof CompletionException || current instanceof ExecutionException)
+                && current.getCause() != null) {
+            current = current.getCause();
+        }
+        return current;
     }
 
     private PeerId resolveCanonicalPeerId(Identity identity) {

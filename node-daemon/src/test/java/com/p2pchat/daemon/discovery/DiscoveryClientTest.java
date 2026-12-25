@@ -1,12 +1,19 @@
 package com.p2pchat.daemon.discovery;
 
+import com.p2pchat.discovery.DiscoveryHandles;
+import com.p2pchat.discovery.DiscoveryRecord;
+import com.p2pchat.discovery.DiscoveryRecordCodec;
+import com.p2pchat.discovery.Ed25519RecordKeys;
 import com.p2pchat.network.DiscoveryController;
 import com.p2pchat.network.DiscoveryLookupResult;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 
+import java.security.KeyPair;
+import java.security.KeyPairGenerator;
 import java.time.Duration;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
@@ -242,5 +249,92 @@ class DiscoveryClientTest {
 
         assertThat(client.lookup("peer-b").get(5, TimeUnit.SECONDS).found()).isTrue();
         assertThat(made).hasSize(2);
+    }
+
+    @Test
+    void publishAndVerifySucceedsWhenSameStreamLookupMatchesPublishedRecord() throws Exception {
+        byte[] aliceRecord = signedHandleRecord("alice", 3L);
+        List<FakeController> made = new ArrayList<>();
+        List<String> lookupQueries = new CopyOnWriteArrayList<>();
+        newClient(address -> {
+            FakeController controller = new FakeController();
+            controller.lookupBehavior = () -> CompletableFuture.completedFuture(
+                    new DiscoveryLookupResult(true, controller.published.get(0)));
+            made.add(controller);
+            return new DiscoveryController() {
+                @Override
+                public void publish(byte[] payload) {
+                    controller.publish(payload);
+                }
+
+                @Override
+                public CompletableFuture<DiscoveryLookupResult> lookup(String targetPeerId) {
+                    lookupQueries.add(targetPeerId);
+                    return controller.lookup(targetPeerId);
+                }
+
+                @Override
+                public void close() {
+                    controller.close();
+                }
+            };
+        });
+
+        client.publishAndVerify(aliceRecord).get(5, TimeUnit.SECONDS);
+
+        assertThat(made).hasSize(1);
+        assertThat(made.get(0).published).hasSize(1);
+        assertThat(lookupQueries).containsExactly("@alice");
+        assertThat(made.get(0).closes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void publishAndVerifyFailsWithNotStoredWhenServerReturnsNotFound() throws Exception {
+        byte[] aliceRecord = signedHandleRecord("alice", 1L);
+        FakeController controller = new FakeController();
+        controller.lookupBehavior = () -> CompletableFuture.completedFuture(new DiscoveryLookupResult(false, new byte[0]));
+        newClient(address -> controller);
+
+        Throwable failure = failureOf(client.publishAndVerify(aliceRecord));
+
+        assertThat(failure).isInstanceOf(DiscoveryPublishRejectedException.class);
+        assertThat(((DiscoveryPublishRejectedException) failure).reason())
+                .isEqualTo(DiscoveryPublishRejectedException.Reason.NOT_STORED);
+        assertThat(controller.closes.get()).isEqualTo(1);
+    }
+
+    @Test
+    void publishAndVerifyFailsWithHandleConflictWhenServerReturnsAnotherPeer() throws Exception {
+        byte[] aliceRecord = signedHandleRecord("alice", 1L);
+        byte[] bobSquatterRecord = signedHandleRecord("alice", 5L);
+        FakeController controller = new FakeController();
+        controller.lookupBehavior = () -> CompletableFuture.completedFuture(
+                new DiscoveryLookupResult(true, bobSquatterRecord));
+        newClient(address -> controller);
+
+        Throwable failure = failureOf(client.publishAndVerify(aliceRecord));
+
+        assertThat(failure).isInstanceOf(DiscoveryPublishRejectedException.class);
+        assertThat(((DiscoveryPublishRejectedException) failure).reason())
+                .isEqualTo(DiscoveryPublishRejectedException.Reason.HANDLE_CONFLICT);
+        assertThat(controller.closes.get()).isEqualTo(1);
+    }
+
+    private static byte[] signedHandleRecord(String handle, long sequence) throws Exception {
+        KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
+        byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());
+        byte[] pkcs8 = kp.getPrivate().getEncoded();
+        byte[] seed = Arrays.copyOfRange(pkcs8, pkcs8.length - 32, pkcs8.length);
+        String peerId = Ed25519RecordKeys.peerIdFromRawPublicKey(rawPub);
+        long now = System.currentTimeMillis();
+        DiscoveryRecord record = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.1/tcp/9300/p2p/" + peerId),
+                null,
+                "/ip4/198.51.100.1/tcp/9100/p2p/12D3KooWRelay",
+                now + 3_600_000L,
+                sequence,
+                now);
+        return DiscoveryRecordCodec.encodeSigned(
+                record, rawPub, seed, DiscoveryHandles.buildExtensions(handle, "Display"));
     }
 }

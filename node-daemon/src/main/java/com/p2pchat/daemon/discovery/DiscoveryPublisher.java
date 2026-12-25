@@ -111,6 +111,34 @@ public final class DiscoveryPublisher implements AutoCloseable {
         scheduleIn(Duration.ZERO);
     }
 
+    /** Publishes immediately on the publisher thread and completes with the outcome of that attempt. */
+    public CompletableFuture<Void> publishNow() {
+        CompletableFuture<Void> promise = new CompletableFuture<>();
+        synchronized (this) {
+            if (closed) {
+                return CompletableFuture.failedFuture(new IllegalStateException("DiscoveryPublisher is closed"));
+            }
+            requestGeneration.incrementAndGet();
+            if (next != null) {
+                next.cancel(false);
+                next = null;
+            }
+            try {
+                scheduler.execute(() -> {
+                    Throwable failure = executePublishAttempt();
+                    if (failure == null) {
+                        promise.complete(null);
+                    } else {
+                        promise.completeExceptionally(failure);
+                    }
+                });
+            } catch (RuntimeException e) {
+                promise.completeExceptionally(e);
+            }
+        }
+        return promise;
+    }
+
     /** Epoch millis of the last successful publish, or 0 if none has succeeded yet. */
     public long lastSuccessMillis() {
         return lastSuccessMillis;
@@ -132,6 +160,10 @@ public final class DiscoveryPublisher implements AutoCloseable {
     }
 
     private void publishOnce() {
+        executePublishAttempt();
+    }
+
+    private Throwable executePublishAttempt() {
         long generationAtStart = requestGeneration.get();
         try {
             byte[] record = source.buildSignedRecord();
@@ -150,10 +182,11 @@ public final class DiscoveryPublisher implements AutoCloseable {
             }
             // A request that arrived while this publish was running must still be honoured.
             scheduleIn(requestGeneration.get() != generationAtStart ? Duration.ZERO : refresh);
+            return null;
         } catch (Exception e) {
             if (e instanceof InterruptedException) {
                 Thread.currentThread().interrupt();
-                return; // shutting down
+                return e; // shutting down
             }
             Throwable cause = e instanceof ExecutionException && e.getCause() != null ? e.getCause() : e;
             lastError = cause instanceof TimeoutException ? "publish timed out" : String.valueOf(cause.getMessage());
@@ -162,6 +195,7 @@ public final class DiscoveryPublisher implements AutoCloseable {
             consecutiveFailures++;
             log.accept("discovery publish failed (" + lastError + "); retrying in " + backoffMillis / 1000.0 + " s");
             scheduleIn(requestGeneration.get() != generationAtStart ? Duration.ZERO : Duration.ofMillis(backoffMillis));
+            return cause;
         }
     }
 

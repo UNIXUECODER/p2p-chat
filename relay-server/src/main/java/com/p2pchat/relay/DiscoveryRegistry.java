@@ -41,6 +41,8 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
     public static final Duration DEFAULT_RATE_WINDOW = Duration.ofMinutes(1);
     /** Maximum accepted TTL ahead of {@code now} to prevent immortal records from squatting capacity. */
     public static final Duration DEFAULT_MAX_RECORD_TTL = Duration.ofDays(7);
+    /** Forward tolerance for client wall-clock lead relative to the relay's UTC clock. */
+    public static final Duration DEFAULT_CLOCK_SKEW_TOLERANCE = Duration.ofHours(2);
 
     private record StoredRecord(byte[] payload, long expiresAtMillis, long sequence, String handle) {
     }
@@ -181,7 +183,7 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
             return;
         }
 
-        if (decoded.expiresAt() - now > maxRecordTtlMillis) {
+        if (decoded.expiresAt() - now > maxRecordTtlMillis + DEFAULT_CLOCK_SKEW_TOLERANCE.toMillis()) {
             long total = rejectedInvalidCount.incrementAndGet();
             log.warn("rejected excessive-TTL record from {} (expiresAt={} exceeds maxRecordTtlMs={}; rejectedInvalid={})",
                     publisher, decoded.expiresAt(), maxRecordTtlMillis, total);

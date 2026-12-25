@@ -58,6 +58,13 @@ public final class DiscoveryClientPool implements AutoCloseable {
         return clientFor(discoveryAddress.trim()).publish(signedRecord);
     }
 
+    public CompletableFuture<Void> publishAndVerify(String discoveryAddress, byte[] signedRecord) {
+        if (discoveryAddress == null || discoveryAddress.isBlank()) {
+            return CompletableFuture.failedFuture(new IllegalStateException("no discovery server configured"));
+        }
+        return clientFor(discoveryAddress.trim()).publishAndVerify(signedRecord);
+    }
+
     int cachedClientCount() {
         synchronized (this) {
             return clients.size();

@@ -8,10 +8,13 @@ import org.junit.jupiter.api.Test;
 import java.time.Duration;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.ExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.BooleanSupplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** A-4d: {@link DiscoveryPublisher} publishes, refreshes, retries, and never loses a request. */
 class DiscoveryPublisherTest {
@@ -146,6 +149,23 @@ class DiscoveryPublisherTest {
         Thread.sleep(200);
 
         assertThat(harness.publishes.get()).isEqualTo(afterClose);
+    }
+
+    @Test
+    void publishNowCompletesOnSuccessAndPropagatesFailure() throws Exception {
+        Harness harness = new Harness();
+        newPublisher(harness, Duration.ofHours(1));
+
+        publisher.publishNow().get(5, TimeUnit.SECONDS);
+        assertThat(harness.publishes.get()).isEqualTo(1);
+        assertThat(publisher.lastError()).isNull();
+
+        harness.failFirst = Integer.MAX_VALUE;
+        assertThatThrownBy(() -> publisher.publishNow().get(5, TimeUnit.SECONDS))
+                .isInstanceOf(ExecutionException.class)
+                .hasRootCauseInstanceOf(java.io.IOException.class)
+                .hasMessageContaining("relay unreachable");
+        assertThat(publisher.lastError()).contains("relay unreachable");
     }
 
     private static void waitUntil(BooleanSupplier condition, Duration timeout) throws InterruptedException {

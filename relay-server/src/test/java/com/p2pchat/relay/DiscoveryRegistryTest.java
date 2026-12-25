@@ -97,6 +97,23 @@ class DiscoveryRegistryTest {
     }
 
     @Test
+    void acceptsSmallClockSkewOverMaxTtlAndRejectsEightDayRecord() throws Exception {
+        SignedIdentity alice = generateSignedIdentity();
+        long sevenDaysPlusFiveMin = clock.get()
+                + DiscoveryRegistry.DEFAULT_MAX_RECORD_TTL.toMillis()
+                + Duration.ofMinutes(5).toMillis();
+        byte[] skewed = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, sevenDaysPlusFiveMin, 1L);
+        registry.onPublish(PeerId.of(alice.peerId), skewed);
+        assertThat(registry.onLookup(alice.peerId)).isEqualTo(skewed);
+
+        long eightDays = clock.get() + Duration.ofDays(8).toMillis();
+        byte[] tooLong = signedWire(alice, "/ip4/203.0.113.5/tcp/9000/p2p/" + alice.peerId, eightDays, 2L);
+        registry.onPublish(PeerId.of(alice.peerId), tooLong);
+        assertThat(registry.onLookup(alice.peerId)).isEqualTo(skewed);
+        assertThat(registry.rejectedInvalidCount()).isEqualTo(1L);
+    }
+
+    @Test
     void rejectsOversizeRecordWithoutDecoding() throws Exception {
         registry.close();
         registry = new DiscoveryRegistry(32, 100, 10, Duration.ofMinutes(1), clock::get);
