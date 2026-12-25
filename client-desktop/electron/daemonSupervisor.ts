@@ -3,9 +3,115 @@ import * as fsSync from 'node:fs';
 import * as fs from 'node:fs/promises';
 import * as http from 'node:http';
 import * as net from 'node:net';
+import * as os from 'node:os';
 import * as path from 'node:path';
 import type { DaemonConnectionProfile } from '../shared/types';
 import { DEFAULT_PUBLIC_RELAY, resolveAuthToken } from './config';
+
+export function readJdkMajorVersion(jdkHome: string): number | null {
+  try {
+    const releaseText = fsSync.readFileSync(path.join(jdkHome, 'release'), 'utf8');
+    const match = releaseText.match(/JAVA_VERSION="(\d+)/);
+    if (!match) {
+      return null;
+    }
+    const major = Number.parseInt(match[1], 10);
+    return Number.isInteger(major) ? major : null;
+  } catch {
+    return null;
+  }
+}
+
+export function discoverJdk21Home(
+  env: NodeJS.ProcessEnv = process.env,
+  extraSearchRoots: string[] = []
+): string | null {
+  const javaExe = process.platform === 'win32' ? 'java.exe' : 'java';
+  const hasJavaBin = (dir: string) => fsSync.existsSync(path.join(dir, 'bin', javaExe));
+
+  const override = env.P2PCHAT_JAVA_HOME?.trim();
+  if (override && hasJavaBin(override)) {
+    const major = readJdkMajorVersion(override);
+    if (major === null || major >= 21) {
+      return override;
+    }
+  }
+
+  const envJavaHome = env.JAVA_HOME?.trim();
+  if (envJavaHome && hasJavaBin(envJavaHome)) {
+    const major = readJdkMajorVersion(envJavaHome);
+    if (major !== null && major >= 21) {
+      return envJavaHome;
+    }
+  }
+
+  const defaultRoots =
+    process.platform === 'win32'
+      ? [
+          env.LOCALAPPDATA ? path.join(env.LOCALAPPDATA, 'Programs', 'Eclipse Adoptium') : '',
+          env.ProgramFiles
+            ? path.join(env.ProgramFiles, 'Eclipse Adoptium')
+            : 'C:\\Program Files\\Eclipse Adoptium',
+          path.join(os.homedir(), '.jdks'),
+          env.ProgramFiles ? path.join(env.ProgramFiles, 'Java') : 'C:\\Program Files\\Java',
+          env.ProgramFiles ? path.join(env.ProgramFiles, 'Microsoft') : '',
+          env.ProgramFiles ? path.join(env.ProgramFiles, 'BellSoft') : '',
+          env.ProgramFiles ? path.join(env.ProgramFiles, 'Zulu') : ''
+        ]
+      : [
+          '/Library/Java/JavaVirtualMachines',
+          '/usr/lib/jvm',
+          path.join(os.homedir(), '.jdks'),
+          path.join(os.homedir(), '.sdkman', 'candidates', 'java')
+        ];
+
+  const extraRootSet = new Set(extraSearchRoots.filter((r) => r.length > 0).map((r) => path.resolve(r)));
+  const searchRoots = [...extraSearchRoots, ...defaultRoots].filter((r) => r.length > 0);
+  const candidates: Array<{ home: string; major: number; name: string; isExtra: number }> = [];
+
+  for (const root of searchRoots) {
+    let entries: fsSync.Dirent[];
+    try {
+      entries = fsSync.readdirSync(root, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    const isExtra = extraRootSet.has(path.resolve(root)) ? 0 : 1;
+    for (const entry of entries) {
+      if (!entry.isDirectory()) {
+        continue;
+      }
+      const directHome = path.join(root, entry.name);
+      const macHome = path.join(directHome, 'Contents', 'Home');
+      const resolvedHome = hasJavaBin(directHome)
+        ? directHome
+        : process.platform === 'darwin' && hasJavaBin(macHome)
+          ? macHome
+          : null;
+      if (!resolvedHome) {
+        continue;
+      }
+      const major = readJdkMajorVersion(resolvedHome);
+      if (major !== null && major >= 21) {
+        candidates.push({ home: resolvedHome, major, name: entry.name, isExtra });
+      }
+    }
+  }
+
+  candidates.sort((a, b) => {
+    if (a.isExtra !== b.isExtra) {
+      return a.isExtra - b.isExtra;
+    }
+    const aExact = a.major === 21 ? 0 : 1;
+    const bExact = b.major === 21 ? 0 : 1;
+    if (aExact !== bExact) {
+      return aExact - bExact;
+    }
+    return b.name.localeCompare(a.name);
+  });
+
+  return candidates.length > 0 ? candidates[0].home : null;
+}
 
 export interface DaemonSupervisorOptions {
   isPackaged: boolean;
@@ -367,17 +473,18 @@ export class DaemonSupervisor {
 
   private locateJavaBinary(env: NodeJS.ProcessEnv): string {
     const javaExe = process.platform === 'win32' ? 'java.exe' : 'java';
-    const candidates: string[] = [
+    const bundledCandidates: string[] = [
       path.join(this.options.resourcesPath, 'jre', 'bin', javaExe),
       path.join(this.options.repoRootDir, 'client-desktop', 'build-resources', 'jre', 'bin', javaExe)
     ];
-    if (env.JAVA_HOME?.trim()) {
-      candidates.push(path.join(env.JAVA_HOME.trim(), 'bin', javaExe));
-    }
-    for (const candidate of candidates) {
+    for (const candidate of bundledCandidates) {
       if (fsSync.existsSync(candidate)) {
         return candidate;
       }
+    }
+    const jdk21Home = discoverJdk21Home(env);
+    if (jdk21Home) {
+      return path.join(jdk21Home, 'bin', javaExe);
     }
     return 'java';
   }

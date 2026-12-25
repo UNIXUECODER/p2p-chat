@@ -3,30 +3,29 @@ import {
   applyDeliveryStateUpdate,
   avatarHue,
   avatarInitials,
-  describeFailureReason,
   directConversationId,
+  formatBytes,
+  friendlyFailureMessage,
+  friendlyThreadTitle,
   hlcPhysicalMs,
   hydrateFileTransfers,
+  isSameMessageGroup,
   mergeChatThreads,
   normalizeHistoryResponse,
   resolveDirectPeerId,
-  shortPeerId,
   upsertOrderedMessage
 } from '../shared/chatLogic';
 import type {
   BlockedPeerDto,
-  ConnectedPeerDto,
   ConnectionStatus,
   ContactAddResponseDto,
   ContactDto,
   ConversationDto,
-  DaemonConnectionProfile,
   DaemonLifecycleState,
   DeliveryState,
   FileOfferDto,
   HandleResolveDto,
   IdentityDto,
-  InviteInfoDto,
   MessageDto,
   NetworkStatusDto,
   OutgoingTransferDto,
@@ -35,43 +34,69 @@ import type {
   SafetyNumberDto,
   SendFileResponseDto,
   SendMessageResponseDto,
+  TransferState,
   VaultStatusDto
 } from '../shared/types';
-import { AddContactModal } from './components/AddContactModal';
-import { ConnectModal } from './components/ConnectModal';
-import { CreateIdentityModal } from './components/CreateIdentityModal';
-import { InviteModal } from './components/InviteModal';
-import { SecurityModal } from './components/SecurityModal';
-import { TransferTray } from './components/TransferTray';
-import { VaultModal } from './components/VaultModal';
+import { NewChatModal } from './components/NewChatModal';
+import { OnboardingScreen } from './components/OnboardingScreen';
+import { SafetyModal } from './components/SafetyModal';
+import { SettingsModal } from './components/SettingsModal';
+import { UnlockScreen } from './components/UnlockScreen';
 
 const HISTORY_PAGE_SIZE = 50;
 const SIDEBAR_PREVIEW_LIMIT = 25;
+
+type TimelineItem =
+  | { kind: 'message'; id: string; timestampMs: number; message: MessageDto }
+  | { kind: 'incoming-file'; id: string; timestampMs: number; offer: FileOfferDto }
+  | { kind: 'outgoing-file'; id: string; timestampMs: number; transfer: OutgoingTransferDto };
 
 function isWindowFocused(): boolean {
   return document.visibilityState === 'visible' && document.hasFocus();
 }
 
-function formatTime(hlcTimestamp: string): string {
-  const ms = hlcPhysicalMs(hlcTimestamp);
-  if (ms === null) {
+function formatClockTime(timestampMs: number | null): string {
+  if (!timestampMs) {
     return '';
   }
-  return new Date(ms).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  return new Date(timestampMs).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
-function formatDayLabel(hlcTimestamp: string): string | null {
-  const ms = hlcPhysicalMs(hlcTimestamp);
-  if (ms === null) {
+function formatSidebarTime(timestampMs: number): string {
+  if (!timestampMs) {
+    return '';
+  }
+  const d = new Date(timestampMs);
+  const now = new Date();
+  const sameDay =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  if (sameDay) {
+    return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+  }
+  const yesterday = new Date(now);
+  yesterday.setDate(now.getDate() - 1);
+  if (
+    d.getFullYear() === yesterday.getFullYear() &&
+    d.getMonth() === yesterday.getMonth() &&
+    d.getDate() === yesterday.getDate()
+  ) {
+    return 'Yesterday';
+  }
+  return d.toLocaleDateString([], { month: 'short', day: 'numeric' });
+}
+
+function formatDayLabel(timestampMs: number | null): string | null {
+  if (!timestampMs) {
     return null;
   }
-  const d = new Date(ms);
+  const d = new Date(timestampMs);
   const now = new Date();
   const sameDay = (a: Date, b: Date) =>
     a.getFullYear() === b.getFullYear() &&
     a.getMonth() === b.getMonth() &&
     a.getDate() === b.getDate();
-
   if (sameDay(d, now)) {
     return 'Today';
   }
@@ -80,30 +105,144 @@ function formatDayLabel(hlcTimestamp: string): string | null {
   if (sameDay(d, yesterday)) {
     return 'Yesterday';
   }
-  return d.toLocaleDateString([], { month: 'short', day: 'numeric', year: 'numeric' });
-}
-
-function renderDeliveryTick(state: DeliveryState): string {
-  switch (state) {
-    case 'SENDING':
-      return 'Sending…';
-    case 'SENT':
-      return 'Sent ✓';
-    case 'DELIVERED':
-      return 'Delivered ✓✓';
-    case 'READ':
-      return 'Read ✓✓';
-    case 'FAILED':
-      return 'Not delivered';
-  }
+  return d.toLocaleDateString([], { month: 'long', day: 'numeric', year: 'numeric' });
 }
 
 function avatarStyle(seed: string): React.CSSProperties {
   const hue = avatarHue(seed);
   return {
-    background: `linear-gradient(135deg, hsl(${hue}, 68%, 44%), hsl(${(hue + 32) % 360}, 72%, 34%))`
+    background: `linear-gradient(135deg, hsl(${hue}, 64%, 52%), hsl(${(hue + 28) % 360}, 66%, 40%))`
   };
 }
+
+function transferProgressPct(chunks: number, total: number, state: TransferState): number {
+  if (state === 'COMPLETED') {
+    return 100;
+  }
+  return total > 0 ? Math.min(100, Math.round((chunks / total) * 100)) : 0;
+}
+
+function renderTick(state: DeliveryState): string {
+  switch (state) {
+    case 'SENDING':
+      return '…';
+    case 'SENT':
+      return '✓';
+    case 'DELIVERED':
+    case 'READ':
+      return '✓✓';
+    case 'FAILED':
+      return '!';
+  }
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function friendlyHandleError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const lower = raw.toLowerCase();
+  if (lower.includes('-32012') || lower.includes('already claimed') || lower.includes('taken')) {
+    return 'That username is already taken — please pick another one.';
+  }
+  if (lower.includes('-32001') || lower.includes('unavailable') || lower.includes('timeout')) {
+    return 'Could not reach the directory right now. Try again in a moment.';
+  }
+  return raw.replace(/\s*\(code -?\d+\)\s*$/, '').trim() || 'Could not save username.';
+}
+
+const VerifiedShieldIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M12 3L5 6.1V11.6C5 16 8 20 12 21.2C16 20 19 16 19 11.6V6.1L12 3Z"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M9 12L11.2 14.2L15.4 9.9"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const GearIcon = () => (
+  <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <circle cx="12" cy="12" r="3" stroke="currentColor" strokeWidth="1.9" />
+    <path
+      d="M19.4 15A1.65 1.65 0 0 0 19.73 16.82L19.79 16.88A2 2 0 1 1 16.96 19.71L16.9 19.65A1.65 1.65 0 0 0 15.08 19.32A1.65 1.65 0 0 0 14.08 20.83V21A2 2 0 1 1 10.08 21V20.91A1.65 1.65 0 0 0 9 19.4A1.65 1.65 0 0 0 7.18 19.73L7.12 19.79A2 2 0 1 1 4.29 16.96L4.35 16.9A1.65 1.65 0 0 0 4.68 15.08A1.65 1.65 0 0 0 3.17 14.08H3A2 2 0 1 1 3 10.08H3.09A1.65 1.65 0 0 0 4.6 9A1.65 1.65 0 0 0 4.27 7.18L4.21 7.12A2 2 0 1 1 7.04 4.29L7.1 4.35A1.65 1.65 0 0 0 8.92 4.68H9A1.65 1.65 0 0 0 10 3.17V3A2 2 0 1 1 14 3V3.09A1.65 1.65 0 0 0 15 4.6A1.65 1.65 0 0 0 16.82 4.27L16.88 4.21A2 2 0 1 1 19.71 7.04L19.65 7.1A1.65 1.65 0 0 0 19.32 8.92V9A1.65 1.65 0 0 0 20.83 10H21A2 2 0 1 1 21 14H20.91A1.65 1.65 0 0 0 19.4 15Z"
+      stroke="currentColor"
+      strokeWidth="1.6"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const FileIcon = () => (
+  <svg width="20" height="20" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M14 3H7C5.9 3 5 3.9 5 5V19C5 20.1 5.9 21 7 21H17C18.1 21 19 20.1 19 19V8L14 3Z"
+      stroke="currentColor"
+      strokeWidth="1.8"
+      strokeLinejoin="round"
+    />
+    <path d="M14 3V8H19" stroke="currentColor" strokeWidth="1.8" strokeLinejoin="round" />
+  </svg>
+);
+
+const PaperclipIcon = () => (
+  <svg width="18" height="18" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M20.5 11.4L12.1 19.8C10.1 21.8 6.9 21.8 4.9 19.8C2.9 17.8 2.9 14.6 4.9 12.6L13.3 4.2C14.6 2.9 16.8 2.9 18.1 4.2C19.4 5.5 19.4 7.7 18.1 9L9.8 17.3C9.1 18 8 18 7.3 17.3C6.6 16.6 6.6 15.5 7.3 14.8L14.5 7.6"
+      stroke="currentColor"
+      strokeWidth="1.85"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const SendIcon = () => (
+  <svg width="17" height="17" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M21 3L10 14"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M21 3L14.5 21L10 14L3 9.5L21 3Z"
+      stroke="currentColor"
+      strokeWidth="1.9"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
+
+const ReplyIcon = () => (
+  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" aria-hidden="true">
+    <path
+      d="M9 17L4 12L9 7"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+    <path
+      d="M20 18V15C20 13.3 18.7 12 17 12H4"
+      stroke="currentColor"
+      strokeWidth="2"
+      strokeLinecap="round"
+      strokeLinejoin="round"
+    />
+  </svg>
+);
 
 export default function App() {
   const [connStatus, setConnStatus] = useState<ConnectionStatus>({
@@ -114,9 +253,7 @@ export default function App() {
   const [daemonState, setDaemonState] = useState<DaemonLifecycleState>('READY');
   const [vaultStatus, setVaultStatus] = useState<VaultStatusDto | null>(null);
   const [identity, setIdentity] = useState<IdentityDto | null>(null);
-  const [inviteInfo, setInviteInfo] = useState<InviteInfoDto | null>(null);
   const [networkStatus, setNetworkStatus] = useState<NetworkStatusDto | null>(null);
-  const [connectedPeers, setConnectedPeers] = useState<ConnectedPeerDto[]>([]);
   const [contacts, setContacts] = useState<ContactDto[]>([]);
   const [conversations, setConversations] = useState<ConversationDto[]>([]);
   const [blockedPeers, setBlockedPeers] = useState<BlockedPeerDto[]>([]);
@@ -134,14 +271,21 @@ export default function App() {
   const [sendingMessage, setSendingMessage] = useState(false);
   const [retryingIds, setRetryingIds] = useState<Record<string, boolean>>({});
   const [dragActive, setDragActive] = useState(false);
-  const [actionError, setActionError] = useState<string | null>(null);
-  const [actionNotice, setActionNotice] = useState<string | null>(null);
+  const [toastError, setToastError] = useState<string | null>(null);
+  const [toastNotice, setToastNotice] = useState<string | null>(null);
+  const [copiedOwnHandle, setCopiedOwnHandle] = useState(false);
+  const [pendingHandleSetup, setPendingHandleSetup] = useState<{
+    initialUsername: string;
+    error: string | null;
+  } | null>(null);
 
-  const [showConnectModal, setShowConnectModal] = useState(false);
-  const [showAddContactModal, setShowAddContactModal] = useState(false);
-  const [showInviteModal, setShowInviteModal] = useState(false);
-  const [showSecurityModal, setShowSecurityModal] = useState(false);
-  const [showVaultModal, setShowVaultModal] = useState(false);
+  const [editingTitle, setEditingTitle] = useState(false);
+  const [titleDraft, setTitleDraft] = useState('');
+  const [savingTitle, setSavingTitle] = useState(false);
+
+  const [showNewChatModal, setShowNewChatModal] = useState(false);
+  const [showSettingsModal, setShowSettingsModal] = useState(false);
+  const [showSafetyModal, setShowSafetyModal] = useState(false);
 
   const selectedConvRef = useRef<string | null>(null);
   selectedConvRef.current = selectedConversationId;
@@ -157,20 +301,18 @@ export default function App() {
   const composerRef = useRef<HTMLTextAreaElement | null>(null);
   const scrollRestoreRef = useRef<{ scrollHeight: number; scrollTop: number } | null>(null);
   const lastRenderedConvRef = useRef<string | null>(null);
-  const lastTailMessageIdRef = useRef<string | null>(null);
+  const lastTailItemIdRef = useRef<string | null>(null);
 
+  const daemonConnected = connStatus.phase === 'connected';
   const daemonUninitialized = daemonState === 'UNINITIALIZED';
   const daemonLocked = daemonState === 'LOCKED';
-  const daemonConnected = connStatus.phase === 'connected';
   const daemonReady = daemonConnected && daemonState === 'READY';
 
   const resetAllDaemonState = useCallback(() => {
     setDaemonState('READY');
     setVaultStatus(null);
     setIdentity(null);
-    setInviteInfo(null);
     setNetworkStatus(null);
-    setConnectedPeers([]);
     setContacts([]);
     setConversations([]);
     setBlockedPeers([]);
@@ -182,9 +324,12 @@ export default function App() {
     setIncomingOffers([]);
     setOutgoingTransfers([]);
     setReplyingTo(null);
-    setActionError(null);
-    setActionNotice(null);
-    setShowVaultModal(false);
+    setToastError(null);
+    setToastNotice(null);
+    setEditingTitle(false);
+    setShowSettingsModal(false);
+    setShowSafetyModal(false);
+    setShowNewChatModal(false);
     lastMarkedReadHlcRef.current = {};
     dismissedTransferIdsRef.current.clear();
   }, []);
@@ -203,39 +348,39 @@ export default function App() {
     [identity?.peerId, conversations, contacts, messagesByConv, blockedPeerIds]
   );
 
+  const threadsByConvId = useMemo(() => {
+    const map = new Map<string, (typeof threads)[number]>();
+    for (const t of threads) {
+      map.set(t.conversationId, t);
+    }
+    return map;
+  }, [threads]);
+
   const filteredThreads = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     if (!q) {
       return threads;
     }
-    return threads.filter(
-      (t) =>
-        t.title.toLowerCase().includes(q) ||
-        (t.peerId && t.peerId.toLowerCase().includes(q)) ||
+    return threads.filter((t) => {
+      const display = friendlyThreadTitle(t.title, t.handle).toLowerCase();
+      return (
+        display.includes(q) ||
+        (t.handle && t.handle.toLowerCase().includes(q)) ||
         (t.lastMessagePreview && t.lastMessagePreview.toLowerCase().includes(q))
-    );
+      );
+    });
   }, [threads, searchQuery]);
 
   const activeThread = useMemo(
-    () => threads.find((t) => t.conversationId === selectedConversationId) ?? null,
-    [threads, selectedConversationId]
+    () => (selectedConversationId ? threadsByConvId.get(selectedConversationId) ?? null : null),
+    [threadsByConvId, selectedConversationId]
   );
 
+  const activeTitle = activeThread
+    ? friendlyThreadTitle(activeThread.title, activeThread.handle)
+    : '';
   const activePeerBlocked = Boolean(activeThread?.peerId && blockedPeerIds.has(activeThread.peerId));
   const activePeerUntrusted = Boolean(activeThread?.peerId && untrustedPeers[activeThread.peerId]);
-
-  const peerStatusByPeerId = useMemo(() => {
-    const map = new Map<string, ConnectedPeerDto>();
-    for (const p of connectedPeers) {
-      map.set(p.peerId, p);
-    }
-    return map;
-  }, [connectedPeers]);
-
-  const activePeerStatus = useMemo(
-    () => (activeThread?.peerId ? peerStatusByPeerId.get(activeThread.peerId) ?? null : null),
-    [activeThread?.peerId, peerStatusByPeerId]
-  );
 
   const activeMessages = useMemo(
     () => (selectedConversationId ? messagesByConv[selectedConversationId] ?? [] : []),
@@ -250,6 +395,51 @@ export default function App() {
     return map;
   }, [activeMessages]);
 
+  const otherChatPendingOffer = useMemo(
+    () =>
+      incomingOffers.find(
+        (offer) => offer.state === 'OFFERED' && offer.conversationId !== selectedConversationId
+      ) ?? null,
+    [incomingOffers, selectedConversationId]
+  );
+
+  const timelineItems = useMemo<TimelineItem[]>(() => {
+    if (!selectedConversationId) {
+      return [];
+    }
+    const items: TimelineItem[] = [];
+    for (const msg of activeMessages) {
+      items.push({
+        kind: 'message',
+        id: `m-${msg.messageId}`,
+        timestampMs: hlcPhysicalMs(msg.hlcTimestamp) ?? msg.createdAt ?? 0,
+        message: msg
+      });
+    }
+    for (const offer of incomingOffers) {
+      if (offer.conversationId === selectedConversationId) {
+        items.push({
+          kind: 'incoming-file',
+          id: `in-${offer.transferId}`,
+          timestampMs: offer.receivedAt || 0,
+          offer
+        });
+      }
+    }
+    for (const tx of outgoingTransfers) {
+      if (tx.conversationId === selectedConversationId) {
+        items.push({
+          kind: 'outgoing-file',
+          id: `out-${tx.transferId}`,
+          timestampMs: tx.startedAt || 0,
+          transfer: tx
+        });
+      }
+    }
+    items.sort((a, b) => a.timestampMs - b.timestampMs);
+    return items;
+  }, [activeMessages, incomingOffers, outgoingTransfers, selectedConversationId]);
+
   const refreshSidebar = useCallback(async () => {
     const [contactList, conversationList] = await Promise.all([
       window.p2pBridge.callRpc<ContactDto[]>('contacts.list'),
@@ -257,7 +447,6 @@ export default function App() {
     ]);
     setContacts(contactList);
     setConversations(conversationList);
-    return { contactList, conversationList };
   }, []);
 
   const refreshBlockedPeers = useCallback(async () => {
@@ -302,35 +491,6 @@ export default function App() {
     []
   );
 
-  const refreshNetworkStatus = useCallback(async () => {
-    try {
-      const netStatus = await window.p2pBridge.callRpc<NetworkStatusDto>('network.status');
-      setNetworkStatus(netStatus);
-      if (netStatus.state === 'UNINITIALIZED') {
-        setDaemonState('UNINITIALIZED');
-        return;
-      }
-      if (netStatus.state === 'LOCKED') {
-        setDaemonState('LOCKED');
-        return;
-      }
-      setDaemonState('READY');
-      const peers = await window.p2pBridge.callRpc<ConnectedPeerDto[]>('network.connectedPeers');
-      setConnectedPeers(peers);
-    } catch {
-      // Best-effort sync alongside push events
-    }
-  }, []);
-
-  const refreshInviteInfo = useCallback(async () => {
-    try {
-      const res = await window.p2pBridge.callRpc<InviteInfoDto>('identity.inviteCode');
-      setInviteInfo(res);
-    } catch {
-      // Ignore if still uninitialized or locked
-    }
-  }, []);
-
   const markConversationReadQuietly = useCallback(async (conversationId: string, upToHlc?: string) => {
     if (upToHlc && lastMarkedReadHlcRef.current[conversationId] === upToHlc) {
       return;
@@ -345,16 +505,13 @@ export default function App() {
         lastMarkedReadHlcRef.current[conversationId] = upToHlc;
       }
     } catch {
-      // Best-effort read watermark sync
+      // Best-effort read receipt
     }
   }, []);
 
   const loadConversationHistory = useCallback(
     async (conversationId: string, before?: string | null) => {
-      const params: Record<string, unknown> = {
-        conversationId,
-        limit: HISTORY_PAGE_SIZE
-      };
+      const params: Record<string, unknown> = { conversationId, limit: HISTORY_PAGE_SIZE };
       if (before) {
         params.before = before;
       }
@@ -374,7 +531,12 @@ export default function App() {
       }));
 
       const ownPeer = ownPeerIdRef.current;
-      if (ownPeer && page.messages.some((m) => m.senderPeerId === ownPeer && m.failureReason === 'UNTRUSTED_IDENTITY')) {
+      if (
+        ownPeer &&
+        page.messages.some(
+          (m) => m.senderPeerId === ownPeer && m.failureReason === 'UNTRUSTED_IDENTITY'
+        )
+      ) {
         const remotePeer = resolveDirectPeerId(conversationId, ownPeer);
         if (remotePeer) {
           setUntrustedPeers((prev) => (prev[remotePeer] ? prev : { ...prev, [remotePeer]: true }));
@@ -392,7 +554,7 @@ export default function App() {
   );
 
   const bootstrapConnectedDaemon = useCallback(async () => {
-    setActionError(null);
+    setToastError(null);
     try {
       const netStatus = await window.p2pBridge.callRpc<NetworkStatusDto>('network.status');
       setNetworkStatus(netStatus);
@@ -412,21 +574,17 @@ export default function App() {
       }
 
       setDaemonState('READY');
-      const [id, invite, vs, peers, contactList, conversationList, blockedList, persistedFiles] =
+      const [id, vs, contactList, conversationList, blockedList, persistedFiles] =
         await Promise.all([
           window.p2pBridge.callRpc<IdentityDto>('identity.get'),
-          window.p2pBridge.callRpc<InviteInfoDto>('identity.inviteCode'),
           window.p2pBridge.callRpc<VaultStatusDto>('vault.status'),
-          window.p2pBridge.callRpc<ConnectedPeerDto[]>('network.connectedPeers'),
           window.p2pBridge.callRpc<ContactDto[]>('contacts.list'),
           window.p2pBridge.callRpc<ConversationDto[]>('conversations.list'),
           window.p2pBridge.callRpc<BlockedPeerDto[]>('contacts.blockedList'),
           window.p2pBridge.callRpc<PersistedFileTransferDto[]>('files.list')
         ]);
       setIdentity(id);
-      setInviteInfo(invite);
       setVaultStatus(vs);
-      setConnectedPeers(peers);
       setContacts(contactList);
       setConversations(conversationList);
       setBlockedPeers(blockedList);
@@ -441,7 +599,6 @@ export default function App() {
       setIncomingOffers(hydrated.incoming);
       setOutgoingTransfers(hydrated.outgoing);
 
-      // Eagerly fetch the latest single message per conversation for sidebar previews & sort order.
       const toPreview = conversationList
         .slice(0, SIDEBAR_PREVIEW_LIMIT)
         .filter((conv) => !(conv.conversationId in messagesByConvRef.current));
@@ -459,25 +616,21 @@ export default function App() {
           let changed = false;
           const next = { ...prev };
           for (const res of results) {
-            if (res.status !== 'fulfilled') {
+            if (res.status !== 'fulfilled' || res.value.page.messages.length === 0) {
               continue;
             }
-            const { conversationId, page } = res.value;
-            if (page.messages.length === 0) {
-              continue;
-            }
-            let merged = next[conversationId] ?? [];
-            for (const msg of page.messages) {
+            let merged = next[res.value.conversationId] ?? [];
+            for (const msg of res.value.page.messages) {
               merged = upsertOrderedMessage(merged, msg);
             }
-            next[conversationId] = merged;
+            next[res.value.conversationId] = merged;
             changed = true;
           }
           return changed ? next : prev;
         });
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : String(err));
     }
   }, []);
 
@@ -498,7 +651,6 @@ export default function App() {
         void bootstrapConnectedDaemon();
       } else if (status.phase === 'disconnected' || status.phase === 'error') {
         setNetworkStatus(null);
-        setConnectedPeers([]);
       }
     });
 
@@ -510,10 +662,6 @@ export default function App() {
             setDaemonState(evt.payload.state);
           }
           if (evt.payload.state === 'READY') {
-            void window.p2pBridge
-              .callRpc<ConnectedPeerDto[]>('network.connectedPeers')
-              .then(setConnectedPeers)
-              .catch(() => {});
             void refreshSidebar().catch(() => {});
           }
           break;
@@ -533,7 +681,6 @@ export default function App() {
             }));
           }
           void refreshSidebar();
-          void refreshNetworkStatus();
           break;
         }
 
@@ -572,9 +719,6 @@ export default function App() {
           const { peerId } = evt.payload;
           if (peerId) {
             setUntrustedPeers((prev) => ({ ...prev, [peerId]: true }));
-            setActionError(
-              `Security alert: ${shortPeerId(peerId)}'s identity key changed. Outbound messages are held — click "Verify Safety Number" to review & reset the session.`
-            );
           }
           break;
         }
@@ -590,6 +734,7 @@ export default function App() {
               return prev;
             }
             return [
+              ...prev,
               {
                 transferId: offer.transferId,
                 senderPeerId: offer.senderPeerId,
@@ -600,10 +745,10 @@ export default function App() {
                 chunksReceived: 0,
                 totalChunks: 0,
                 state: 'OFFERED'
-              },
-              ...prev
+              }
             ];
           });
+          void refreshSidebar();
           break;
         }
 
@@ -646,15 +791,16 @@ export default function App() {
       unsubStatus();
       unsubEvents();
     };
-  }, [
-    bootstrapConnectedDaemon,
-    markConversationReadQuietly,
-    refreshNetworkStatus,
-    refreshSidebar,
-    resetAllDaemonState
-  ]);
+  }, [bootstrapConnectedDaemon, markConversationReadQuietly, refreshSidebar, resetAllDaemonState]);
 
-  // Clear unread badge & send read receipt when the user refocuses the window on an active thread.
+  useEffect(() => {
+    if (!toastNotice) {
+      return;
+    }
+    const timer = setTimeout(() => setToastNotice(null), 3200);
+    return () => clearTimeout(timer);
+  }, [toastNotice]);
+
   useEffect(() => {
     const handleFocusSync = () => {
       const convId = selectedConvRef.current;
@@ -684,7 +830,6 @@ export default function App() {
     };
   }, [daemonReady, markConversationReadQuietly]);
 
-  // Always clear drag overlay if the drag ends outside the Electron window.
   useEffect(() => {
     if (!dragActive) {
       return;
@@ -700,6 +845,7 @@ export default function App() {
 
   useEffect(() => {
     setReplyingTo(null);
+    setEditingTitle(false);
     if (!selectedConversationId || !daemonReady) {
       return;
     }
@@ -714,110 +860,159 @@ export default function App() {
       });
     }
     void loadConversationHistory(selectedConversationId).catch((err) => {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : String(err));
     });
   }, [selectedConversationId, daemonReady, loadConversationHistory]);
 
-  // Preserve viewport position when prepending older history; scroll to bottom on thread switch or new tail message.
   useLayoutEffect(() => {
     const scrollEl = messagesScrollRef.current;
     const saved = scrollRestoreRef.current;
-    const tailId = activeMessages.length > 0 ? activeMessages[activeMessages.length - 1].messageId : null;
+    const tailId = timelineItems.length > 0 ? timelineItems[timelineItems.length - 1].id : null;
     const switchedConv = selectedConversationId !== lastRenderedConvRef.current;
 
     if (saved && scrollEl && !switchedConv) {
       scrollEl.scrollTop = scrollEl.scrollHeight - saved.scrollHeight + saved.scrollTop;
       scrollRestoreRef.current = null;
-    } else if (switchedConv || (tailId && tailId !== lastTailMessageIdRef.current)) {
+    } else if (switchedConv || (tailId && tailId !== lastTailItemIdRef.current)) {
       messagesEndRef.current?.scrollIntoView({ behavior: switchedConv ? 'auto' : 'smooth' });
     }
 
     lastRenderedConvRef.current = selectedConversationId;
-    lastTailMessageIdRef.current = tailId;
-  }, [activeMessages, selectedConversationId]);
+    lastTailItemIdRef.current = tailId;
+  }, [timelineItems, selectedConversationId]);
 
-  const handleConnect = async (profile: Partial<DaemonConnectionProfile>) => {
-    const next = await window.p2pBridge.connect(profile);
-    if (next.phase === 'error' && next.error) {
-      throw new Error(next.error);
+  const waitForRelayReady = async () => {
+    for (let i = 0; i < 10; i++) {
+      try {
+        const status = await window.p2pBridge.callRpc<NetworkStatusDto>('network.status');
+        if (status.relayConnected) {
+          return;
+        }
+      } catch {
+        // Keep waiting up to 2.5s
+      }
+      await sleep(250);
     }
   };
 
-  const handleCreateIdentity = async (displayName: string, passphrase?: string) => {
-    const params: Record<string, unknown> = { displayName };
-    if (passphrase) {
-      params.passphrase = passphrase;
+  const claimHandleWithRetry = async (username: string) => {
+    try {
+      return await window.p2pBridge.callRpc<IdentityDto>('identity.setHandle', {
+        handle: username
+      });
+    } catch (firstErr) {
+      const msg = firstErr instanceof Error ? firstErr.message.toLowerCase() : String(firstErr).toLowerCase();
+      if (msg.includes('-32001') || msg.includes('unavailable')) {
+        await sleep(900);
+        return await window.p2pBridge.callRpc<IdentityDto>('identity.setHandle', {
+          handle: username
+        });
+      }
+      throw firstErr;
     }
-    await window.p2pBridge.callRpc<IdentityDto>('identity.create', params);
-    await bootstrapConnectedDaemon();
-    setActionNotice(
-      passphrase
-        ? `Identity "${displayName}" created with passphrase-protected vault.`
-        : `Identity "${displayName}" created and node initialized.`
-    );
+  };
+
+  const handleCreateAccount = async (displayName: string, username: string, passphrase: string) => {
+    await window.p2pBridge.callRpc<IdentityDto>('identity.create', { displayName, passphrase });
+    await waitForRelayReady();
+    try {
+      await claimHandleWithRetry(username);
+      setPendingHandleSetup(null);
+      await bootstrapConnectedDaemon();
+      setToastNotice(`Welcome, ${displayName}! Friends can add you as @${username}.`);
+    } catch (err) {
+      await bootstrapConnectedDaemon();
+      setPendingHandleSetup({
+        initialUsername: username,
+        error: friendlyHandleError(err)
+      });
+    }
+  };
+
+  const handleClaimHandleOnly = async (username: string) => {
+    try {
+      const updated = await claimHandleWithRetry(username);
+      setIdentity(updated);
+      setPendingHandleSetup(null);
+      setToastNotice(`You're all set as @${username}.`);
+    } catch (err) {
+      throw new Error(friendlyHandleError(err));
+    }
   };
 
   const handleUnlockVault = async (passphrase: string) => {
     await window.p2pBridge.callRpc<VaultStatusDto>('vault.unlock', { passphrase });
     await bootstrapConnectedDaemon();
-    setActionNotice('Vault unlocked and P2P runtime started.');
   };
 
-  const handleSetPassphrase = async (currentPassphrase: string | null, newPassphrase: string | null) => {
-    const params: Record<string, unknown> = {};
+  const handleSaveHandle = async (handle: string) => {
+    try {
+      const updated = await claimHandleWithRetry(handle);
+      setIdentity(updated);
+    } catch (err) {
+      throw new Error(friendlyHandleError(err));
+    }
+  };
+
+  const handleSetPassphrase = async (currentPassphrase: string | null, newPassphrase: string) => {
+    const params: Record<string, unknown> = { newPassphrase };
     if (currentPassphrase !== null) {
       params.currentPassphrase = currentPassphrase;
     }
-    params.newPassphrase = newPassphrase ?? '';
     const updated = await window.p2pBridge.callRpc<VaultStatusDto>('vault.setPassphrase', params);
     setVaultStatus(updated);
   };
 
-  const handleSaveHandle = async (handle: string | null) => {
-    const updated = await window.p2pBridge.callRpc<IdentityDto>('identity.setHandle', {
-      handle: handle ?? ''
+  const handleResolveHandle = useCallback((handle: string) => {
+    return window.p2pBridge.callRpc<HandleResolveDto>('contacts.resolveHandle', { handle });
+  }, []);
+
+  const handleStartChat = async (handleOrInput: string, refreshExisting: boolean) => {
+    const res = await window.p2pBridge.callRpc<ContactAddResponseDto>('contacts.add', {
+      inviteCode: handleOrInput,
+      refresh: refreshExisting
     });
-    setIdentity(updated);
-    await refreshInviteInfo();
-  };
-
-  const handleResolveHandle = useCallback(
-    (handle: string, discoveryAddress?: string | null) => {
-      const params: Record<string, unknown> = { handle };
-      if (discoveryAddress) {
-        params.discoveryAddress = discoveryAddress;
-      }
-      return window.p2pBridge.callRpc<HandleResolveDto>('contacts.resolveHandle', params);
-    },
-    []
-  );
-
-  const handleAddContact = async (
-    input: string,
-    refreshExisting: boolean,
-    discoveryOverride?: string | null
-  ) => {
-    const params: Record<string, unknown> = discoveryOverride
-      ? { handle: input, discoveryAddress: discoveryOverride, refresh: refreshExisting }
-      : { inviteCode: input, refresh: refreshExisting };
-    const res = await window.p2pBridge.callRpc<ContactAddResponseDto>('contacts.add', params);
-    await Promise.all([refreshSidebar(), refreshNetworkStatus()]);
+    await refreshSidebar();
     const targetConvId =
-      res.conversationId ??
-      (identity ? directConversationId(identity.peerId, res.peerId) : null);
+      res.conversationId ?? (identity ? directConversationId(identity.peerId, res.peerId) : null);
     if (targetConvId) {
       setSelectedConversationId(targetConvId);
     }
-    const label = res.displayName || shortPeerId(res.peerId);
-    if (res.warnings && res.warnings.length > 0) {
-      setActionError(`${label} added with warning: ${res.warnings.join(' • ')}`);
-    } else {
-      setActionNotice(
-        refreshExisting
-          ? `Refreshed route & discovery record for ${label}`
-          : `Added contact: ${label}`
-      );
+  };
+
+  const handleSaveRename = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!activeThread?.peerId) {
+      return;
     }
+    const clean = titleDraft.trim();
+    if (!clean) {
+      setEditingTitle(false);
+      return;
+    }
+    setSavingTitle(true);
+    try {
+      await window.p2pBridge.callRpc('contacts.rename', {
+        peerId: activeThread.peerId,
+        displayName: clean
+      });
+      await refreshSidebar();
+      setEditingTitle(false);
+      setToastNotice(`Renamed to ${clean}`);
+    } catch (err) {
+      setToastError(err instanceof Error ? err.message : 'Could not rename contact.');
+    } finally {
+      setSavingTitle(false);
+    }
+  };
+
+  const handleCopyOwnHandle = async () => {
+    if (!identity?.handle) {
+      return;
+    }
+    await window.p2pBridge.copyText(identity.handle);
+    setCopiedOwnHandle(true);
+    setTimeout(() => setCopiedOwnHandle(false), 1500);
   };
 
   const handleSendMessage = async () => {
@@ -829,10 +1024,13 @@ export default function App() {
       return;
     }
     const replyTarget = replyingTo;
-    setActionError(null);
+    setToastError(null);
     setSendingMessage(true);
     setComposerText('');
     setReplyingTo(null);
+    if (composerRef.current) {
+      composerRef.current.style.height = 'auto';
+    }
     try {
       const params: Record<string, unknown> = {
         conversationId: selectedConversationId,
@@ -860,15 +1058,11 @@ export default function App() {
         ...prev,
         [selectedConversationId]: upsertOrderedMessage(prev[selectedConversationId] ?? [], optimistic)
       }));
-      await Promise.all([
-        loadConversationHistory(selectedConversationId),
-        refreshSidebar(),
-        refreshNetworkStatus()
-      ]);
+      await Promise.all([loadConversationHistory(selectedConversationId), refreshSidebar()]);
     } catch (err) {
       setComposerText(text);
       setReplyingTo(replyTarget);
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not send message.');
     } finally {
       setSendingMessage(false);
     }
@@ -876,7 +1070,7 @@ export default function App() {
 
   const handleRetryMessage = async (messageId: string) => {
     setRetryingIds((prev) => ({ ...prev, [messageId]: true }));
-    setActionError(null);
+    setToastError(null);
     try {
       const res = await window.p2pBridge.callRpc<SendMessageResponseDto>('messages.retry', {
         messageId
@@ -897,7 +1091,7 @@ export default function App() {
         return updated;
       });
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not retry message.');
     } finally {
       setRetryingIds((prev) => {
         const copy = { ...prev };
@@ -926,7 +1120,7 @@ export default function App() {
       await loadConversationHistory(selectedConversationId, before);
     } catch (err) {
       scrollRestoreRef.current = null;
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not load older messages.');
     } finally {
       setLoadingOlderConv(null);
     }
@@ -936,13 +1130,14 @@ export default function App() {
     if (!selectedConversationId || !daemonReady || activePeerBlocked) {
       return;
     }
-    setActionError(null);
+    setToastError(null);
     try {
       const res = await window.p2pBridge.callRpc<SendFileResponseDto>('files.send', {
         conversationId: selectedConversationId,
         filePath
       });
       setOutgoingTransfers((prev) => [
+        ...prev,
         {
           transferId: res.transferId,
           conversationId: selectedConversationId,
@@ -953,12 +1148,11 @@ export default function App() {
           state: 'OFFERED',
           startedAt: Date.now(),
           failureReason: res.failureReason
-        },
-        ...prev
+        }
       ]);
       void refreshFileTransfers();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not send file.');
     }
   };
 
@@ -979,13 +1173,12 @@ export default function App() {
     if (!selectedConversationId || !daemonReady || activePeerBlocked) {
       return;
     }
-    const files = Array.from(e.dataTransfer.files);
-    for (const file of files) {
+    for (const file of Array.from(e.dataTransfer.files)) {
       const localPath = window.p2pBridge.getDroppedFilePath(file);
       if (localPath) {
         await dispatchFileSend(localPath, file.name || localPath);
       } else {
-        setActionError('Could not read file path from drop event — use "Attach File" instead.');
+        setToastError('Could not attach that file — use the paperclip button instead.');
       }
     }
   };
@@ -995,7 +1188,7 @@ export default function App() {
     if (dest.canceled || !dest.filePath) {
       return;
     }
-    setActionError(null);
+    setToastError(null);
     try {
       await window.p2pBridge.callRpc('files.accept', {
         transferId: offer.transferId,
@@ -1011,17 +1204,14 @@ export default function App() {
       const persisted = await refreshFileTransfers();
       const after = persisted.find((tx) => tx.transferId === offer.transferId);
       if (!after || after.state === 'CANCELLED' || after.state === 'OFFERED') {
-        setActionError(
-          'This file offer is no longer active (expired or daemon restarted). Ask your contact to re-send the file.'
-        );
+        setToastError('This file offer expired. Ask the sender to share it again.');
       }
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not accept file.');
     }
   };
 
   const handleCancelTransfer = async (transferId: string) => {
-    setActionError(null);
     try {
       await window.p2pBridge.callRpc('files.cancel', { transferId });
       setIncomingOffers((prev) =>
@@ -1031,26 +1221,20 @@ export default function App() {
         prev.map((item) => (item.transferId === transferId ? { ...item, state: 'CANCELLED' } : item))
       );
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      setToastError(err instanceof Error ? err.message : 'Could not cancel transfer.');
     }
   };
 
-  const dismissTransfer = (transferId: string) => {
-    dismissedTransferIdsRef.current.add(transferId);
-    setIncomingOffers((prev) => prev.filter((item) => item.transferId !== transferId));
-    setOutgoingTransfers((prev) => prev.filter((item) => item.transferId !== transferId));
-  };
-
-  const handleOpenFile = useCallback(async (filePath: string) => {
+  const handleOpenFile = async (filePath: string) => {
     const err = await window.p2pBridge.openPath(filePath);
     if (err) {
-      setActionError(`Could not open file: ${err}`);
+      setToastError(`Could not open file: ${err}`);
     }
-  }, []);
+  };
 
-  const handleShowInFolder = useCallback(async (filePath: string) => {
+  const handleShowInFolder = async (filePath: string) => {
     await window.p2pBridge.showItemInFolder(filePath);
-  }, []);
+  };
 
   const handleFetchSafetyNumber = useCallback((peerId: string) => {
     return window.p2pBridge.callRpc<SafetyNumberDto>('contacts.safetyNumber', { peerId });
@@ -1077,11 +1261,11 @@ export default function App() {
         delete copy[peerId];
         return copy;
       });
-      setActionError(null);
-      await Promise.all([refreshSidebar(), refreshNetworkStatus()]);
+      setToastError(null);
+      await refreshSidebar();
       return res;
     },
-    [refreshNetworkStatus, refreshSidebar]
+    [refreshSidebar]
   );
 
   const handleToggleBlocked = useCallback(
@@ -1096,194 +1280,154 @@ export default function App() {
     [refreshBlockedPeers, refreshFileTransfers]
   );
 
-  const relayState = networkStatus?.relayState;
-  const relayOk = daemonReady && (networkStatus?.relayConnected ?? false);
-  const peerCount = networkStatus?.connectedPeerCount ?? 0;
-  const peerWord = peerCount === 1 ? 'peer' : 'peers';
+  // ---------------- Top-level Screens ----------------
 
-  const statusDotClass = !daemonConnected
-    ? 'err'
-    : daemonUninitialized || daemonLocked
-      ? 'warn'
-      : relayOk
-        ? 'ok'
-        : 'warn';
+  if (!daemonConnected) {
+    const failed = connStatus.phase === 'error';
+    return (
+      <div className="auth-stage">
+        <div className="auth-card auth-card-compact splash-card">
+          <div className="brand-mark" aria-hidden="true">
+            <svg width="26" height="26" viewBox="0 0 24 24" fill="none">
+              <path
+                d="M12 3L4.5 6.3V11.8C4.5 16.4 7.7 20.6 12 21.8C16.3 20.6 19.5 16.4 19.5 11.8V6.3L12 3Z"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                strokeLinejoin="round"
+              />
+              <path
+                d="M8.8 12.1L11 14.3L15.4 9.9"
+                stroke="currentColor"
+                strokeWidth="1.9"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+              />
+            </svg>
+          </div>
+          {failed ? (
+            <>
+              <div className="auth-heading">
+                <h1>Couldn&apos;t start background service</h1>
+                <p>{connStatus.error || 'Please try again in a moment.'}</p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary btn-block btn-lg"
+                onClick={() => void window.p2pBridge.connect(connStatus.profile)}
+              >
+                Try Again
+              </button>
+            </>
+          ) : (
+            <>
+              <div className="splash-spinner" aria-hidden="true" />
+              <div className="auth-heading">
+                <h1>Starting P2P Chat…</h1>
+                <p>Preparing your private messaging workspace.</p>
+              </div>
+            </>
+          )}
+        </div>
+      </div>
+    );
+  }
 
-  const statusLabel = !daemonConnected
-    ? connStatus.phase === 'connecting'
-      ? 'Connecting…'
-      : 'Daemon offline'
-    : daemonUninitialized
-      ? 'Setup required'
-      : daemonLocked
-        ? 'Vault locked'
-        : relayOk
-          ? relayState === 'FAILED_OVER'
-            ? `Backup relay (${peerCount} ${peerWord})`
-            : `Relay connected (${peerCount} ${peerWord})`
-          : relayState === 'CONNECTING'
-            ? `Connecting to relay… (${peerCount} ${peerWord})`
-            : `Direct only (${peerCount} ${peerWord})`;
+  if (daemonUninitialized || pendingHandleSetup) {
+    return (
+      <OnboardingScreen
+        mode={daemonUninitialized ? 'create' : 'claim-handle'}
+        existingDisplayName={identity?.displayName ?? null}
+        initialUsername={pendingHandleSetup?.initialUsername}
+        initialError={pendingHandleSetup?.error ?? null}
+        onCreateAccount={handleCreateAccount}
+        onClaimHandleOnly={handleClaimHandleOnly}
+        onSkipHandle={() => setPendingHandleSetup(null)}
+      />
+    );
+  }
 
-  const visibleIncoming = incomingOffers.filter(
-    (item) =>
-      !selectedConversationId ||
-      item.conversationId === selectedConversationId ||
-      item.state === 'OFFERED'
-  );
-  const visibleOutgoing = outgoingTransfers.filter(
-    (item) => !selectedConversationId || item.conversationId === selectedConversationId
-  );
+  if (daemonLocked) {
+    return (
+      <UnlockScreen
+        displayName={networkStatus?.displayName ?? null}
+        onUnlock={handleUnlockVault}
+      />
+    );
+  }
 
-  const hasMoreHistory = Boolean(
-    selectedConversationId && nextBeforeByConv[selectedConversationId]
-  );
+  const onlineDotClass = networkStatus?.relayConnected ? 'online' : 'connecting';
+  const hasMoreHistory = Boolean(selectedConversationId && nextBeforeByConv[selectedConversationId]);
+  const pendingOfferThread = otherChatPendingOffer
+    ? threadsByConvId.get(otherChatPendingOffer.conversationId)
+    : undefined;
+  const pendingOfferSender = pendingOfferThread
+    ? friendlyThreadTitle(pendingOfferThread.title, pendingOfferThread.handle)
+    : 'Someone';
 
   return (
     <div className="app-shell">
       <aside className="sidebar">
-        <div className="identity-header">
-          <div className="identity-top">
-            <div className="identity-user">
-              <div
-                className="avatar-circle"
-                style={avatarStyle(identity?.peerId ?? String(connStatus.profile.rpcPort))}
-              >
-                {avatarInitials(identity?.displayName ?? networkStatus?.displayName ?? 'P2P')}
-              </div>
-              <div style={{ minWidth: 0 }}>
-                <div className="identity-name">
-                  {identity?.displayName ??
-                    (daemonUninitialized
-                      ? 'New Node'
-                      : daemonLocked
-                        ? networkStatus?.displayName ?? 'Locked Node'
-                        : 'Not Connected')}
-                </div>
-                <div className="peer-id-chip mono">
-                  {identity?.handle ? `${identity.handle} • ` : ''}
-                  {identity
-                    ? shortPeerId(identity.peerId)
-                    : `${connStatus.profile.host}:${connStatus.profile.rpcPort}`}
-                </div>
-              </div>
-            </div>
-            <button
-              type="button"
-              className="status-pill"
-              onClick={() => setShowConnectModal(true)}
-              title="Configure or switch node-daemon connection"
-            >
-              <span className={`dot ${statusDotClass}`} />
-              <span>{daemonConnected ? `:${connStatus.profile.rpcPort}` : 'Connect'}</span>
-            </button>
-          </div>
-
-          <div className="sidebar-actions">
-            <button
-              type="button"
-              disabled={!daemonReady}
-              onClick={() => {
-                void refreshInviteInfo();
-                setShowInviteModal(true);
-              }}
-            >
-              My Invite & Node
-            </button>
-            <button
-              type="button"
-              className="primary"
-              disabled={!daemonReady}
-              onClick={() => setShowAddContactModal(true)}
-            >
-              + Add Contact
-            </button>
-          </div>
-
+        <div className="sidebar-header">
+          <h1 className="sidebar-title">Chats</h1>
           <button
             type="button"
-            className="btn-compact vault-btn"
-            disabled={!daemonReady}
-            onClick={() => {
-              void refreshBlockedPeers();
-              setShowVaultModal(true);
-            }}
+            className="btn-primary btn-sm sidebar-new-btn"
+            onClick={() => setShowNewChatModal(true)}
+            title="Start a new chat"
           >
-            {vaultStatus?.passphraseProtected ? '🔒 Vault & Privacy' : 'Vault & Privacy'}
+            + New Chat
           </button>
         </div>
 
-        <div className="search-wrap">
+        <div className="sidebar-search">
           <input
-            className="search-input"
             value={searchQuery}
-            disabled={!daemonReady}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="Search contacts & chats…"
+            placeholder="Search chats…"
+            aria-label="Search chats"
           />
-        </div>
-
-        <div className="thread-section-title">
-          Contacts & Chats ({filteredThreads.length})
         </div>
 
         <div className="thread-list">
           {filteredThreads.length === 0 ? (
-            <div style={{ padding: '14px 12px', fontSize: 13, color: 'var(--text-muted)' }}>
-              {!daemonConnected
-                ? 'Start node-daemon and connect above to load your encrypted vault.'
-                : daemonLocked
-                  ? 'Unlock your vault to load encrypted conversations.'
-                  : searchQuery.trim()
-                    ? 'No contacts match your search.'
-                    : 'No contacts yet. Click "+ Add Contact" to enter a @handle or invite code.'}
+            <div className="sidebar-empty">
+              {searchQuery.trim()
+                ? 'No matching chats.'
+                : 'No chats yet. Click "+ New Chat" to find a friend by their @username.'}
             </div>
           ) : (
             filteredThreads.map((thread) => {
+              const display = friendlyThreadTitle(thread.title, thread.handle);
               const unread = unreadCounts[thread.conversationId] ?? 0;
-              const pStatus = thread.peerId ? peerStatusByPeerId.get(thread.peerId) : undefined;
-              const pathBadge =
-                pStatus?.pathStatus && pStatus.pathStatus !== 'UNKNOWN'
-                  ? pStatus.pathStatus
-                  : null;
+              const isSelected = selectedConversationId === thread.conversationId;
+              const previewText = thread.lastMessagePreview || thread.handle || 'No messages yet';
 
               return (
                 <button
                   key={thread.conversationId}
                   type="button"
-                  className={`thread-item ${selectedConversationId === thread.conversationId ? 'active' : ''}`}
+                  className={`thread-item ${isSelected ? 'active' : ''}`}
                   onClick={() => setSelectedConversationId(thread.conversationId)}
                 >
-                  <div
-                    className="avatar-circle sm"
-                    style={avatarStyle(thread.peerId ?? thread.conversationId)}
-                  >
-                    {avatarInitials(thread.title)}
+                  <div className="avatar md" style={avatarStyle(thread.peerId ?? thread.conversationId)}>
+                    {avatarInitials(display)}
                   </div>
-                  <div className="thread-body">
-                    <div className="thread-title-row">
-                      <div className="thread-name-wrap">
-                        <span className="thread-name">{thread.title}</span>
+                  <div className="thread-content">
+                    <div className="thread-top-row">
+                      <div className="thread-name-group">
+                        <span className="thread-name">{display}</span>
                         {thread.verified && (
-                          <span className="verified-check" title="Safety number verified">
-                            ✓
+                          <span className="verified-icon" title="Verified">
+                            <VerifiedShieldIcon />
                           </span>
                         )}
-                        {thread.blocked && <span className="blocked-chip">Blocked</span>}
+                        {thread.blocked && <span className="pill-blocked">Blocked</span>}
                       </div>
-                      {unread > 0 && <span className="badge-unread">{unread}</span>}
+                      <span className="thread-time">{formatSidebarTime(thread.sortKeyMs)}</span>
                     </div>
-                    <div className="thread-sub">
-                      <span className="thread-preview">
-                        {thread.lastMessagePreview
-                          ? thread.lastMessagePreview
-                          : thread.peerId
-                            ? shortPeerId(thread.peerId)
-                            : 'Encrypted chat'}
-                      </span>
-                      {pathBadge && (
-                        <span className={`path-chip ${pathBadge}`}>{pathBadge}</span>
-                      )}
+                    <div className="thread-bottom-row">
+                      <span className="thread-preview">{previewText}</span>
+                      {unread > 0 && <span className="unread-badge">{unread}</span>}
                     </div>
                   </div>
                 </button>
@@ -1291,12 +1435,55 @@ export default function App() {
             })
           )}
         </div>
+
+        <div className="user-dock">
+          <div className="user-dock-left">
+            <div className="avatar-presence">
+              <div className="avatar sm" style={avatarStyle(identity?.displayName ?? 'Me')}>
+                {avatarInitials(identity?.displayName ?? 'Me')}
+              </div>
+              <span
+                className={`presence-dot ${onlineDotClass}`}
+                title={networkStatus?.relayConnected ? 'Online' : 'Connecting…'}
+              />
+            </div>
+            <div className="user-dock-meta">
+              <div className="user-dock-name">{identity?.displayName ?? 'Account'}</div>
+              <button
+                type="button"
+                className="user-dock-handle"
+                onClick={() => {
+                  if (identity?.handle) {
+                    void handleCopyOwnHandle();
+                  } else {
+                    setShowSettingsModal(true);
+                  }
+                }}
+                title={identity?.handle ? 'Click to copy your @username' : 'Claim a username'}
+              >
+                {copiedOwnHandle ? 'Copied!' : identity?.handle || 'Set @username'}
+              </button>
+            </div>
+          </div>
+          <button
+            type="button"
+            className="icon-btn"
+            aria-label="Settings"
+            title="Settings"
+            onClick={() => {
+              void refreshBlockedPeers();
+              setShowSettingsModal(true);
+            }}
+          >
+            <GearIcon />
+          </button>
+        </div>
       </aside>
 
       <main
-        className="main-pane"
+        className="chat-pane"
         onDragOver={(e) => {
-          if (daemonReady && selectedConversationId && !activePeerBlocked) {
+          if (selectedConversationId && !activePeerBlocked) {
             e.preventDefault();
             setDragActive(true);
           }
@@ -1310,94 +1497,114 @@ export default function App() {
       >
         {dragActive && (
           <div className="drop-overlay">
-            <div>Drop file to encrypt & offer to {activeThread?.title ?? 'peer'}</div>
-            <div style={{ fontSize: 12, fontWeight: 400, color: 'var(--text-secondary)' }}>
-              AES-256-GCM per-chunk AEAD + Signal Double Ratchet
-            </div>
+            <FileIcon />
+            <div>Drop file to send to {activeTitle}</div>
           </div>
         )}
 
-        <header className="topbar">
-          <div className="topbar-left">
-            {activeThread && (
-              <div
-                className="avatar-circle sm"
-                style={avatarStyle(activeThread.peerId ?? activeThread.conversationId)}
-              >
-                {avatarInitials(activeThread.title)}
+        {activeThread ? (
+          <header className="chat-header">
+            <div className="chat-header-left">
+              <div className="avatar sm" style={avatarStyle(activeThread.peerId ?? activeThread.conversationId)}>
+                {avatarInitials(activeTitle)}
               </div>
-            )}
-            <div className="topbar-title-group">
-              <div className="topbar-title-row">
-                <div className="topbar-title">
-                  {activeThread ? activeThread.title : 'P2P Post-Quantum Encrypted Chat'}
-                </div>
-                {activeThread?.peerId && (
-                  <button
-                    type="button"
-                    className={`verify-pill ${activeThread.verified ? 'verified' : 'unverified'}`}
-                    onClick={() => setShowSecurityModal(true)}
-                    title="Inspect 60-digit safety number, block peer, or reset session"
-                  >
-                    {activeThread.verified ? '✓ Verified' : 'Verify Safety Number'}
-                  </button>
+              <div className="chat-header-meta">
+                {editingTitle ? (
+                  <form className="rename-inline-form" onSubmit={handleSaveRename}>
+                    <input
+                      value={titleDraft}
+                      disabled={savingTitle}
+                      maxLength={64}
+                      onChange={(e) => setTitleDraft(e.target.value)}
+                      onBlur={() => setEditingTitle(false)}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Escape') {
+                          setEditingTitle(false);
+                        }
+                      }}
+                      autoFocus
+                    />
+                  </form>
+                ) : (
+                  <div className="chat-header-title-row">
+                    <span className="chat-header-title">{activeTitle}</span>
+                    {activeThread.peerId && (
+                      <button
+                        type="button"
+                        className="inline-pencil-btn"
+                        aria-label="Rename contact"
+                        title="Rename contact"
+                        onClick={() => {
+                          setTitleDraft(activeTitle === 'New Contact' ? '' : activeTitle);
+                          setEditingTitle(true);
+                        }}
+                      >
+                        ✎
+                      </button>
+                    )}
+                  </div>
                 )}
-              </div>
-              <div className="topbar-sub mono">
-                {activeThread?.peerId
-                  ? `${shortPeerId(activeThread.peerId)}${
-                      activePeerStatus?.pathStatus ? ` • ${activePeerStatus.pathStatus}` : ''
-                    }`
-                  : statusLabel}
+                <div className="chat-header-sub">
+                  {activeThread.handle || 'End-to-end encrypted'}
+                </div>
               </div>
             </div>
-          </div>
 
-          <div className="topbar-right">
-            <div className="status-pill" title={networkStatus?.activeRelay ?? 'No active relay'}>
-              <span className={`dot ${statusDotClass}`} />
-              <span>{statusLabel}</span>
-            </div>
-            <button type="button" onClick={() => setShowConnectModal(true)}>
-              Daemon
-            </button>
-          </div>
-        </header>
+            {activeThread.peerId && (
+              <button
+                type="button"
+                className={`safety-pill ${activeThread.verified ? 'verified' : ''}`}
+                onClick={() => setShowSafetyModal(true)}
+                title="View safety code & privacy options"
+              >
+                <VerifiedShieldIcon />
+                <span>{activeThread.verified ? 'Verified' : 'Safety Code'}</span>
+              </button>
+            )}
+          </header>
+        ) : (
+          <header className="chat-header chat-header-idle">
+            <span className="chat-header-title">P2P Chat</span>
+          </header>
+        )}
 
-        {!daemonConnected && (
-          <div className="banner-warning">
+        {otherChatPendingOffer && (
+          <div className="banner-bar info">
             <span>
-              {connStatus.error ??
-                `Not connected to node-daemon at ${connStatus.profile.host}:${connStatus.profile.rpcPort}.`}{' '}
-              (auto-retrying…)
+              {pendingOfferSender} wants to send you <strong>{otherChatPendingOffer.fileName}</strong> (
+              {formatBytes(otherChatPendingOffer.fileSize)})
             </span>
             <button
               type="button"
-              disabled={connStatus.phase === 'connecting'}
-              onClick={() => void window.p2pBridge.connect(connStatus.profile)}
+              className="btn-secondary btn-sm"
+              onClick={() => setSelectedConversationId(otherChatPendingOffer.conversationId)}
             >
-              {connStatus.phase === 'connecting' ? 'Connecting…' : 'Retry'}
+              View
             </button>
           </div>
         )}
 
         {activePeerUntrusted && activeThread?.peerId && (
-          <div className="banner-error">
+          <div className="banner-bar danger">
             <span>
-              Security alert: {activeThread.title}&apos;s identity key changed. Outbound messages are
-              held until you review & reset the session.
+              {activeTitle}&apos;s safety code changed. Messages are paused until you review it.
             </span>
-            <button type="button" onClick={() => setShowSecurityModal(true)}>
-              Review & Reset Session
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => setShowSafetyModal(true)}
+            >
+              Review
             </button>
           </div>
         )}
 
         {activePeerBlocked && activeThread?.peerId && (
-          <div className="banner-warning">
-            <span>This peer is blocked. Incoming frames are dropped prior to decryption.</span>
+          <div className="banner-bar warn">
+            <span>You blocked {activeTitle}.</span>
             <button
               type="button"
+              className="btn-secondary btn-sm"
               onClick={() => void handleToggleBlocked(activeThread.peerId!, false)}
             >
               Unblock
@@ -1405,45 +1612,53 @@ export default function App() {
           </div>
         )}
 
-        {actionError && (
-          <div className="banner-error">
-            <span>{actionError}</span>
-            <button type="button" onClick={() => setActionError(null)}>
+        {toastError && (
+          <div className="banner-bar danger">
+            <span>{toastError}</span>
+            <button type="button" className="btn-ghost btn-sm" onClick={() => setToastError(null)}>
               Dismiss
             </button>
           </div>
         )}
 
-        {actionNotice && (
-          <div className="banner-info">
-            <span>{actionNotice}</span>
-            <button type="button" onClick={() => setActionNotice(null)}>
+        {toastNotice && (
+          <div className="banner-bar success">
+            <span>{toastNotice}</span>
+            <button type="button" className="btn-ghost btn-sm" onClick={() => setToastNotice(null)}>
               Dismiss
             </button>
           </div>
         )}
 
-        <div className="messages-scroll" ref={messagesScrollRef}>
+        <div className="timeline-scroll" ref={messagesScrollRef}>
           {!activeThread ? (
-            <div className="empty-state">
-              <div className="encryption-chip">PQXDH (X25519 + Kyber-1024) • Double Ratchet</div>
-              <h2>
-                {daemonReady ? 'Select a contact to start messaging' : 'Waiting for node-daemon'}
-              </h2>
+            <div className="welcome-empty">
+              <div className="welcome-icon" aria-hidden="true">
+                <VerifiedShieldIcon />
+              </div>
+              <h2>Private, encrypted messaging</h2>
               <p>
-                {daemonReady
-                  ? 'Every message and file chunk is encrypted end-to-end inside your local vault before touching TCP or a cloud relay.'
-                  : 'Launch node-daemon (./gradlew :node-daemon:runDaemon) or open Daemon settings to connect to a custom port and data directory.'}
+                {threads.length === 0
+                  ? 'Find a friend by their @username to start your first conversation.'
+                  : 'Select a conversation on the left, or start a new chat.'}
               </p>
+              <button
+                type="button"
+                className="btn-primary btn-lg"
+                onClick={() => setShowNewChatModal(true)}
+              >
+                + New Chat
+              </button>
             </div>
-          ) : activeMessages.length === 0 ? (
-            <div className="empty-state">
-              <div className="encryption-chip">End-to-End Encrypted Direct Channel</div>
-              <h2>Say hello to {activeThread.title}</h2>
+          ) : timelineItems.length === 0 ? (
+            <div className="welcome-empty">
+              <div className="avatar lg" style={avatarStyle(activeThread.peerId ?? activeThread.conversationId)}>
+                {avatarInitials(activeTitle)}
+              </div>
+              <h2>Say hello to {activeTitle}</h2>
               <p>
-                Your first message automatically establishes a post-quantum PQXDH + Double Ratchet
-                session and verifies Ed25519 identity binding. You can also drag and drop files
-                here.
+                Messages and files you share here are private and end-to-end encrypted. Drag a file
+                into this window anytime to share it.
               </p>
             </div>
           ) : (
@@ -1452,102 +1667,276 @@ export default function App() {
                 <div className="load-older-wrap">
                   <button
                     type="button"
-                    className="btn-compact"
+                    className="btn-secondary btn-sm"
                     disabled={loadingOlderConv === selectedConversationId}
                     onClick={() => void handleLoadOlder()}
                   >
-                    {loadingOlderConv === selectedConversationId
-                      ? 'Loading older messages…'
-                      : 'Load older messages'}
+                    {loadingOlderConv === selectedConversationId ? 'Loading…' : 'Load older messages'}
                   </button>
                 </div>
               )}
-              {activeMessages.map((msg, idx) => {
-                const outgoing = identity ? msg.senderPeerId === identity.peerId : false;
-                const dayLabel = formatDayLabel(msg.hlcTimestamp);
-                const prevDayLabel =
-                  idx > 0 ? formatDayLabel(activeMessages[idx - 1].hlcTimestamp) : null;
+
+              {timelineItems.map((item, idx) => {
+                const dayLabel = formatDayLabel(item.timestampMs);
+                const prevDayLabel = idx > 0 ? formatDayLabel(timelineItems[idx - 1].timestampMs) : null;
                 const showDayDivider = Boolean(dayLabel && dayLabel !== prevDayLabel);
-                const quoted = msg.replyToMessageId
-                  ? activeMessageById.get(msg.replyToMessageId)
-                  : undefined;
+
+                if (item.kind === 'message') {
+                  const msg = item.message;
+                  const outgoing = identity ? msg.senderPeerId === identity.peerId : false;
+                  const prevItem = idx > 0 ? timelineItems[idx - 1] : undefined;
+                  const grouped =
+                    !showDayDivider &&
+                    prevItem?.kind === 'message' &&
+                    isSameMessageGroup(prevItem.message, msg);
+                  const quoted = msg.replyToMessageId
+                    ? activeMessageById.get(msg.replyToMessageId)
+                    : undefined;
+
+                  return (
+                    <React.Fragment key={item.id}>
+                      {showDayDivider && (
+                        <div className="day-divider">
+                          <span>{dayLabel}</span>
+                        </div>
+                      )}
+                      <div
+                        id={`msg-${msg.messageId}`}
+                        className={`msg-row ${outgoing ? 'out' : 'in'} ${grouped ? 'grouped' : ''} ${
+                          msg.state === 'FAILED' ? 'failed' : ''
+                        }`}
+                      >
+                        <div className="msg-bubble-wrap">
+                          <button
+                            type="button"
+                            className="msg-hover-reply"
+                            aria-label="Reply"
+                            title="Reply"
+                            onClick={() => {
+                              setReplyingTo(msg);
+                              composerRef.current?.focus();
+                            }}
+                          >
+                            <ReplyIcon />
+                          </button>
+
+                          <div className="msg-bubble">
+                            {msg.replyToMessageId && (
+                              <button
+                                type="button"
+                                className="reply-quote"
+                                onClick={() => {
+                                  if (quoted) {
+                                    document
+                                      .getElementById(`msg-${quoted.messageId}`)
+                                      ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                                  }
+                                }}
+                              >
+                                <span className="reply-quote-author">
+                                  {quoted
+                                    ? quoted.senderPeerId === identity?.peerId
+                                      ? 'You'
+                                      : activeTitle
+                                    : 'Earlier message'}
+                                </span>
+                                <span className="reply-quote-text">
+                                  {quoted ? quoted.content : 'Scroll up to view'}
+                                </span>
+                              </button>
+                            )}
+                            <span className="msg-text">{msg.content}</span>
+                            <span className="msg-inline-meta">
+                              <span className="msg-time">{formatClockTime(item.timestampMs)}</span>
+                              {outgoing && (
+                                <span className={`msg-tick ${msg.state}`}>
+                                  {renderTick(msg.state)}
+                                </span>
+                              )}
+                            </span>
+                          </div>
+                        </div>
+
+                        {outgoing && msg.state === 'FAILED' && (
+                          <div className="msg-failure-row">
+                            <span>{friendlyFailureMessage(msg.failureReason)}</span>
+                            <button
+                              type="button"
+                              className="retry-link"
+                              disabled={Boolean(retryingIds[msg.messageId])}
+                              onClick={() => void handleRetryMessage(msg.messageId)}
+                            >
+                              {retryingIds[msg.messageId] ? 'Retrying…' : 'Retry'}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
+                if (item.kind === 'incoming-file') {
+                  const offer = item.offer;
+                  const pct = transferProgressPct(offer.chunksReceived, offer.totalChunks, offer.state);
+                  const active = offer.state === 'ACCEPTED' || offer.state === 'IN_PROGRESS';
+                  const statusText =
+                    offer.state === 'OFFERED'
+                      ? 'Incoming file'
+                      : offer.state === 'COMPLETED'
+                        ? 'Saved'
+                        : offer.state === 'CANCELLED'
+                          ? 'Declined'
+                          : offer.state === 'FAILED'
+                            ? 'Transfer failed'
+                            : `Downloading… ${pct}%`;
+
+                  return (
+                    <React.Fragment key={item.id}>
+                      {showDayDivider && (
+                        <div className="day-divider">
+                          <span>{dayLabel}</span>
+                        </div>
+                      )}
+                      <div className="msg-row in">
+                        <div className="file-card">
+                          <div className="file-card-top">
+                            <div className="file-card-icon">
+                              <FileIcon />
+                            </div>
+                            <div className="file-card-info">
+                              <div className="file-card-name" title={offer.fileName}>
+                                {offer.fileName}
+                              </div>
+                              <div className="file-card-sub">
+                                {formatBytes(offer.fileSize)} · {statusText}
+                              </div>
+                            </div>
+                          </div>
+
+                          {active && (
+                            <div className="file-progress">
+                              <div className="file-progress-fill" style={{ width: `${pct}%` }} />
+                            </div>
+                          )}
+
+                          <div className="file-card-actions">
+                            {offer.state === 'OFFERED' && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-sm"
+                                  onClick={() => void handleAcceptFileOffer(offer)}
+                                >
+                                  Save As…
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-danger-ghost btn-sm"
+                                  onClick={() => void handleCancelTransfer(offer.transferId)}
+                                >
+                                  Decline
+                                </button>
+                              </>
+                            )}
+                            {active && (
+                              <button
+                                type="button"
+                                className="btn-danger-ghost btn-sm"
+                                onClick={() => void handleCancelTransfer(offer.transferId)}
+                              >
+                                Cancel
+                              </button>
+                            )}
+                            {offer.state === 'COMPLETED' && offer.savePath && (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-sm"
+                                  onClick={() => void handleOpenFile(offer.savePath!)}
+                                >
+                                  Open
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn-ghost btn-sm"
+                                  onClick={() => void handleShowInFolder(offer.savePath!)}
+                                >
+                                  Show in Folder
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </React.Fragment>
+                  );
+                }
+
+                const tx = item.transfer;
+                const pct = transferProgressPct(tx.chunksReceived, tx.totalChunks, tx.state);
+                const active = tx.state === 'ACCEPTED' || tx.state === 'IN_PROGRESS';
+                const statusText = tx.failureReason
+                  ? 'Could not deliver offer'
+                  : tx.state === 'OFFERED'
+                    ? 'Waiting for recipient…'
+                    : tx.state === 'COMPLETED'
+                      ? 'Sent'
+                      : tx.state === 'CANCELLED'
+                        ? 'Cancelled'
+                        : tx.state === 'FAILED'
+                          ? 'Failed'
+                          : `Sending… ${pct}%`;
 
                 return (
-                  <React.Fragment key={msg.messageId}>
+                  <React.Fragment key={item.id}>
                     {showDayDivider && (
-                      <div className="date-divider">
+                      <div className="day-divider">
                         <span>{dayLabel}</span>
                       </div>
                     )}
-                    <div
-                      id={`msg-${msg.messageId}`}
-                      className={`msg-row ${outgoing ? 'outgoing' : 'incoming'} ${
-                        msg.state === 'FAILED' ? 'failed' : ''
-                      }`}
-                    >
-                      <div className="msg-bubble">
-                        {msg.replyToMessageId && (
-                          <button
-                            type="button"
-                            className="reply-quote-box"
-                            onClick={() => {
-                              if (quoted) {
-                                document
-                                  .getElementById(`msg-${quoted.messageId}`)
-                                  ?.scrollIntoView({ behavior: 'smooth', block: 'center' });
-                              }
-                            }}
-                          >
-                            <span className="reply-quote-author">
-                              {quoted
-                                ? quoted.senderPeerId === identity?.peerId
-                                  ? 'You'
-                                  : activeThread.title
-                                : 'Quoted message'}
-                            </span>
-                            <span className="reply-quote-text">
-                              {quoted ? quoted.content : 'Older message above'}
-                            </span>
-                          </button>
+                    <div className="msg-row out">
+                      <div className="file-card file-card-out">
+                        <div className="file-card-top">
+                          <div className="file-card-icon">
+                            <FileIcon />
+                          </div>
+                          <div className="file-card-info">
+                            <div className="file-card-name" title={tx.fileName}>
+                              {tx.fileName}
+                            </div>
+                            <div className="file-card-sub">
+                              {tx.fileSize !== undefined ? `${formatBytes(tx.fileSize)} · ` : ''}
+                              {statusText}
+                            </div>
+                          </div>
+                        </div>
+
+                        {active && (
+                          <div className="file-progress">
+                            <div className="file-progress-fill" style={{ width: `${pct}%` }} />
+                          </div>
                         )}
-                        <div>{msg.content}</div>
-                      </div>
-                      <div className="msg-meta">
-                        <span>{formatTime(msg.hlcTimestamp)}</span>
-                        <button
-                          type="button"
-                          className="reply-inline-btn"
-                          onClick={() => {
-                            setReplyingTo(msg);
-                            composerRef.current?.focus();
-                          }}
-                        >
-                          Reply
-                        </button>
-                        {outgoing && (
-                          <span
-                            className={`state-tag ${msg.state}`}
-                            title={
-                              msg.state === 'FAILED'
-                                ? describeFailureReason(msg.failureReason)
-                                : msg.state
-                            }
-                          >
-                            {msg.state === 'FAILED'
-                              ? describeFailureReason(msg.failureReason)
-                              : renderDeliveryTick(msg.state)}
-                          </span>
-                        )}
-                        {outgoing && msg.state === 'FAILED' && (
-                          <button
-                            type="button"
-                            className="retry-btn"
-                            disabled={Boolean(retryingIds[msg.messageId])}
-                            onClick={() => void handleRetryMessage(msg.messageId)}
-                          >
-                            {retryingIds[msg.messageId] ? 'Retrying…' : 'Retry'}
-                          </button>
-                        )}
+
+                        <div className="file-card-actions">
+                          {tx.filePath && (
+                            <button
+                              type="button"
+                              className="btn-ghost btn-sm"
+                              onClick={() => void handleShowInFolder(tx.filePath)}
+                            >
+                              Show in Folder
+                            </button>
+                          )}
+                          {(tx.state === 'OFFERED' || active) && (
+                            <button
+                              type="button"
+                              className="btn-danger-ghost btn-sm"
+                              onClick={() => void handleCancelTransfer(tx.transferId)}
+                            >
+                              Cancel
+                            </button>
+                          )}
+                        </div>
                       </div>
                     </div>
                   </React.Fragment>
@@ -1558,152 +1947,107 @@ export default function App() {
           <div ref={messagesEndRef} />
         </div>
 
-        <TransferTray
-          incoming={visibleIncoming}
-          outgoing={visibleOutgoing}
-          onAccept={handleAcceptFileOffer}
-          onCancel={handleCancelTransfer}
-          onDismiss={dismissTransfer}
-          onOpenFile={handleOpenFile}
-          onShowInFolder={handleShowInFolder}
-        />
+        {activeThread && (
+          <div className="composer-shell">
+            {replyingTo && (
+              <div className="reply-bar">
+                <div className="reply-bar-content">
+                  <span className="reply-quote-author">
+                    Replying to{' '}
+                    {replyingTo.senderPeerId === identity?.peerId ? 'yourself' : activeTitle}
+                  </span>
+                  <span className="reply-quote-text">{replyingTo.content}</span>
+                </div>
+                <button
+                  type="button"
+                  className="icon-btn"
+                  aria-label="Cancel reply"
+                  onClick={() => setReplyingTo(null)}
+                >
+                  ✕
+                </button>
+              </div>
+            )}
 
-        {replyingTo && (
-          <div className="reply-composer-bar">
-            <div className="reply-composer-content">
-              <span className="reply-quote-author">
-                Replying to{' '}
-                {replyingTo.senderPeerId === identity?.peerId
-                  ? 'yourself'
-                  : activeThread?.title ?? shortPeerId(replyingTo.senderPeerId)}
-              </span>
-              <span className="reply-quote-text">{replyingTo.content}</span>
+            <div className="composer-bar">
+              <button
+                type="button"
+                className="icon-btn composer-attach"
+                aria-label="Attach file"
+                title="Attach file"
+                disabled={activePeerBlocked}
+                onClick={() => void handleSendFile()}
+              >
+                <PaperclipIcon />
+              </button>
+              <textarea
+                ref={composerRef}
+                rows={1}
+                disabled={activePeerBlocked}
+                value={composerText}
+                onChange={(e) => {
+                  setComposerText(e.target.value);
+                  e.target.style.height = 'auto';
+                  e.target.style.height = `${Math.min(e.target.scrollHeight, 128)}px`;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === 'Escape' && replyingTo) {
+                    e.preventDefault();
+                    setReplyingTo(null);
+                  } else if (e.key === 'Enter' && !e.shiftKey) {
+                    e.preventDefault();
+                    void handleSendMessage();
+                  }
+                }}
+                placeholder={activePeerBlocked ? 'Unblock to send messages…' : `Message ${activeTitle}`}
+              />
+              <button
+                type="button"
+                className="composer-send"
+                aria-label="Send message"
+                title="Send"
+                disabled={activePeerBlocked || sendingMessage || !composerText.trim()}
+                onClick={() => void handleSendMessage()}
+              >
+                <SendIcon />
+              </button>
             </div>
-            <button
-              type="button"
-              className="btn-compact"
-              aria-label="Cancel reply"
-              onClick={() => setReplyingTo(null)}
-            >
-              ✕
-            </button>
           </div>
         )}
-
-        <div className="composer">
-          <button
-            type="button"
-            disabled={!daemonReady || !selectedConversationId || activePeerBlocked}
-            onClick={() => void handleSendFile()}
-            title="Attach & encrypt a file (or drag & drop)"
-          >
-            Attach File
-          </button>
-          <textarea
-            ref={composerRef}
-            rows={1}
-            disabled={!daemonReady || !selectedConversationId || activePeerBlocked}
-            value={composerText}
-            onChange={(e) => setComposerText(e.target.value)}
-            onKeyDown={(e) => {
-              if (e.key === 'Escape' && replyingTo) {
-                e.preventDefault();
-                setReplyingTo(null);
-              } else if (e.key === 'Enter' && !e.shiftKey) {
-                e.preventDefault();
-                void handleSendMessage();
-              }
-            }}
-            placeholder={
-              !daemonConnected
-                ? 'Connect to daemon first…'
-                : daemonUninitialized
-                  ? 'Create your identity to begin…'
-                  : daemonLocked
-                    ? 'Unlock your vault to begin…'
-                    : !selectedConversationId
-                      ? 'Choose a conversation on the left…'
-                      : activePeerBlocked
-                        ? 'Unblock this peer to send messages…'
-                        : 'Write an encrypted message (Enter to send, Shift+Enter for newline)…'
-            }
-          />
-          <button
-            type="button"
-            className="primary"
-            disabled={
-              !daemonReady ||
-              !selectedConversationId ||
-              activePeerBlocked ||
-              sendingMessage ||
-              !composerText.trim()
-            }
-            onClick={() => void handleSendMessage()}
-          >
-            {sendingMessage ? 'Sending…' : 'Send'}
-          </button>
-        </div>
       </main>
 
-      <CreateIdentityModal
-        open={daemonConnected && daemonUninitialized && !showConnectModal}
-        onCreate={handleCreateIdentity}
-        onOpenConnectSettings={() => setShowConnectModal(true)}
-      />
-
-      <VaultModal
-        open={
-          (daemonConnected && daemonLocked && !showConnectModal) ||
-          (daemonReady && showVaultModal)
-        }
-        mode={daemonLocked ? 'unlock' : 'settings'}
-        vaultStatus={vaultStatus}
-        networkStatus={networkStatus}
-        blockedPeers={blockedPeers}
-        contacts={contacts}
-        onUnlock={handleUnlockVault}
-        onSetPassphrase={handleSetPassphrase}
-        onUnblockPeer={(peerId) => handleToggleBlocked(peerId, false)}
-        onOpenConnectSettings={() => setShowConnectModal(true)}
-        onClose={() => setShowVaultModal(false)}
-      />
-
-      <ConnectModal
-        open={showConnectModal}
-        status={connStatus}
-        onClose={() => setShowConnectModal(false)}
-        onConnect={handleConnect}
-      />
-
-      <AddContactModal
-        open={showAddContactModal}
+      <NewChatModal
+        open={showNewChatModal}
         existingContacts={contacts}
         ownPeerId={identity?.peerId ?? null}
-        onClose={() => setShowAddContactModal(false)}
+        ownHandle={identity?.handle ?? null}
+        onClose={() => setShowNewChatModal(false)}
         onResolveHandle={handleResolveHandle}
-        onAdd={handleAddContact}
+        onStartChat={handleStartChat}
       />
 
-      <InviteModal
-        open={showInviteModal}
+      <SettingsModal
+        open={showSettingsModal}
         identity={identity}
-        inviteInfo={inviteInfo}
-        networkStatus={networkStatus}
-        onRefreshInvite={refreshInviteInfo}
+        vaultStatus={vaultStatus}
+        blockedPeers={blockedPeers}
+        contacts={contacts}
         onSaveHandle={handleSaveHandle}
-        onClose={() => setShowInviteModal(false)}
+        onSetPassphrase={handleSetPassphrase}
+        onUnblockPeer={(peerId) => handleToggleBlocked(peerId, false)}
         onCopy={(text) => window.p2pBridge.copyText(text)}
+        onClose={() => setShowSettingsModal(false)}
       />
 
-      <SecurityModal
-        open={showSecurityModal}
+      <SafetyModal
+        open={showSafetyModal}
         peerId={activeThread?.peerId ?? null}
-        peerTitle={activeThread?.title ?? 'Peer'}
+        peerTitle={activeTitle || 'Contact'}
+        peerHandle={activeThread?.handle ?? null}
         verified={activeThread?.verified ?? false}
         isBlocked={activePeerBlocked}
         hasIdentityMismatch={activePeerUntrusted}
-        peerRouteStatus={activePeerStatus}
-        onClose={() => setShowSecurityModal(false)}
+        onClose={() => setShowSafetyModal(false)}
         onFetchSafetyNumber={handleFetchSafetyNumber}
         onToggleVerified={handleToggleVerified}
         onResetSession={handleResetSession}

@@ -23,6 +23,7 @@ m4c-test-file.txt
 client-desktop/node_modules/
 client-desktop/dist/
 client-desktop/dist-electron/
+client-desktop/build-resources/
 client-desktop/release/
 *.tsbuildinfo
 docs/Resume_*

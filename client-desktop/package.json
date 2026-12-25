@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Electron + React/TypeScript desktop client for p2p-chat node-daemon",
+  "author": "P2P Chat",
   "main": "dist-electron/electron/main.js",
   "scripts": {
     "dev": "node scripts/dev.mjs",
@@ -11,7 +12,43 @@
     "build:electron": "tsc -p tsconfig.electron.json",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.electron.json --noEmit",
     "test": "vitest run",
-    "start": "npm run build && electron ."
+    "start": "npm run build && electron .",
+    "stage:daemon": "node scripts/stage-daemon.mjs",
+    "pack:win": "npm run stage:daemon && npm run build && electron-builder --win --dir",
+    "dist:win": "npm run stage:daemon && npm run build && electron-builder --win portable nsis"
+  },
+  "build": {
+    "appId": "com.p2pchat.desktop",
+    "productName": "P2P Chat",
+    "directories": {
+      "output": "release"
+    },
+    "files": [
+      "dist/**/*",
+      "dist-electron/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "build-resources/daemon",
+        "to": "daemon"
+      },
+      {
+        "from": "build-resources/jre",
+        "to": "jre"
+      }
+    ],
+    "win": {
+      "target": [
+        "portable",
+        "nsis"
+      ],
+      "signAndEditExecutable": false
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true
+    }
   },
   "dependencies": {
     "ws": "^8.18.0"
@@ -23,6 +60,7 @@
     "@types/ws": "^8.5.13",
     "@vitejs/plugin-react": "^4.3.4",
     "electron": "^33.3.1",
+    "electron-builder": "^26.18.0",
     "react": "^18.3.1",
     "react-dom": "^18.3.1",
     "typescript": "^5.7.2",

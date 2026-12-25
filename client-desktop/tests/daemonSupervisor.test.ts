@@ -6,7 +6,9 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { DEFAULT_PUBLIC_RELAY } from '../electron/config';
 import {
   DaemonSupervisor,
+  discoverJdk21Home,
   probeDaemonHealth,
+  readJdkMajorVersion,
   resolveManagedRelayArgs
 } from '../electron/daemonSupervisor';
 
@@ -95,5 +97,29 @@ describe('daemonSupervisor relay args and health attachment', () => {
     });
     expect(result.managed).toBe(false);
     expect(result.profile.rpcPort).toBe(addr.port);
+  });
+
+  it('skips JDK 17 JAVA_HOME and selects JDK 21 from search roots', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'p2p-sup-jdk-'));
+    tempDirs.push(root);
+
+    const makeFakeJdk = async (name: string, version: string) => {
+      const home = path.join(root, name);
+      await fs.mkdir(path.join(home, 'bin'), { recursive: true });
+      await fs.writeFile(path.join(home, 'release'), `JAVA_VERSION="${version}"\n`, 'utf8');
+      await fs.writeFile(path.join(home, 'bin', 'java'), '', 'utf8');
+      await fs.writeFile(path.join(home, 'bin', 'java.exe'), '', 'utf8');
+      return home;
+    };
+
+    const jdk17 = await makeFakeJdk('jdk-17.0.21', '17.0.21');
+    const jdk21 = await makeFakeJdk('jdk-21.0.11', '21.0.11');
+    await makeFakeJdk('jdk-25.0.0', '25.0.0');
+
+    expect(readJdkMajorVersion(jdk17)).toBe(17);
+    expect(readJdkMajorVersion(jdk21)).toBe(21);
+
+    const selected = discoverJdk21Home({ JAVA_HOME: jdk17 }, [root]);
+    expect(selected).toBe(jdk21);
   });
 });

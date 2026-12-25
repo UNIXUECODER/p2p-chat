@@ -4,7 +4,11 @@ import {
   decodeInvitePayload,
   describeFailureReason,
   directConversationId,
+  friendlyFailureMessage,
+  friendlyThreadTitle,
   hydrateFileTransfers,
+  isSameMessageGroup,
+  looksLikeRawPeerId,
   mergeChatThreads,
   normalizeHistoryResponse,
   parseContactInput,
@@ -274,5 +278,51 @@ describe('mergeChatThreads blocked flag & hydrateFileTransfers', () => {
     expect(hydrated.outgoing[0].filePath).toBe('C:/docs/notes.pdf');
     expect(hydrated.outgoing[0].fileSize).toBe(8192);
     expect(hydrated.outgoing[0].chunksReceived).toBe(8);
+  });
+});
+
+describe('consumer presentation helpers', () => {
+  it('hides raw Peer IDs behind @handle or fallback label', () => {
+    const rawId = '12D3KooWQJwoJjfuvVkWwLcjrj5TnhBWTXdPG5dMoWQHJxJB4hFm';
+    expect(looksLikeRawPeerId(rawId)).toBe(true);
+    expect(looksLikeRawPeerId('Alice')).toBe(false);
+    expect(friendlyThreadTitle('Alice', '@alice')).toBe('Alice');
+    expect(friendlyThreadTitle(rawId, 'bob')).toBe('@bob');
+    expect(friendlyThreadTitle(rawId, null)).toBe('New Contact');
+    expect(friendlyFailureMessage('UNREACHABLE')).toContain('Waiting');
+  });
+
+  it('groups consecutive messages from the same sender within 3 minutes on the same day', () => {
+    const t0 = Date.UTC(2026, 11, 25, 10, 0, 0);
+    const m1: MessageDto = {
+      messageId: 'm1',
+      conversationId: 'c1',
+      senderPeerId: 'alice',
+      senderDeviceId: '0',
+      hlcTimestamp: `${String(t0).padStart(19, '0')}-0000000000-alice`,
+      contentType: 'text/plain',
+      content: 'hi',
+      state: 'SENT'
+    };
+    const m2: MessageDto = {
+      ...m1,
+      messageId: 'm2',
+      hlcTimestamp: `${String(t0 + 60_000).padStart(19, '0')}-0000000000-alice`
+    };
+    const m3Later: MessageDto = {
+      ...m1,
+      messageId: 'm3',
+      hlcTimestamp: `${String(t0 + 300_000).padStart(19, '0')}-0000000000-alice`
+    };
+    const m4Other: MessageDto = {
+      ...m2,
+      messageId: 'm4',
+      senderPeerId: 'bob'
+    };
+
+    expect(isSameMessageGroup(undefined, m1)).toBe(false);
+    expect(isSameMessageGroup(m1, m2)).toBe(true);
+    expect(isSameMessageGroup(m2, m3Later)).toBe(false);
+    expect(isSameMessageGroup(m1, m4Other)).toBe(false);
   });
 });

@@ -519,3 +519,55 @@ export function hydrateFileTransfers(
 
   return { incoming, outgoing };
 }
+
+export function looksLikeRawPeerId(value: string | null | undefined): boolean {
+  if (!value) {
+    return false;
+  }
+  const trimmed = value.trim();
+  return (trimmed.startsWith('12D3KooW') || trimmed.startsWith('16Uiu2HA')) && trimmed.length >= 32;
+}
+
+export function friendlyThreadTitle(title: string | null | undefined, handle?: string | null): string {
+  if (title && title.trim() && !looksLikeRawPeerId(title)) {
+    return title.trim();
+  }
+  if (handle && handle.trim()) {
+    const clean = handle.trim();
+    return clean.startsWith('@') ? clean : `@${clean}`;
+  }
+  return 'New Contact';
+}
+
+export function friendlyFailureMessage(reason?: string): string {
+  switch (reason) {
+    case 'PEER_BLOCKED':
+      return 'You blocked this user';
+    case 'UNTRUSTED_IDENTITY':
+      return 'Safety code changed — review to resume';
+    case 'UNREACHABLE':
+      return 'Waiting for recipient to come online…';
+    case 'EXPIRED':
+      return 'Message expired before delivery';
+    default:
+      return 'Could not send — tap Retry';
+  }
+}
+
+export function isSameMessageGroup(prev: MessageDto | undefined, curr: MessageDto): boolean {
+  if (!prev || prev.senderPeerId !== curr.senderPeerId) {
+    return false;
+  }
+  const prevMs = hlcPhysicalMs(prev.hlcTimestamp);
+  const currMs = hlcPhysicalMs(curr.hlcTimestamp);
+  if (prevMs === null || currMs === null) {
+    return false;
+  }
+  const a = new Date(prevMs);
+  const b = new Date(currMs);
+  const sameDay =
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate();
+  return sameDay && Math.abs(currMs - prevMs) <= 180_000;
+}
