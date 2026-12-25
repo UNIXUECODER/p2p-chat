@@ -11,6 +11,8 @@ COPY core-network ./core-network
 COPY core-storage ./core-storage
 COPY relay-server ./relay-server
 
+ENV GRADLE_OPTS="-Xmx512m -Dorg.gradle.daemon=false"
+
 # Trim settings.gradle.kts to only the modules relay-server depends on so Docker builds stay fast
 # and don't need native libsignal-client or unused daemon modules.
 RUN printf 'rootProject.name = "p2p-chat"\ninclude("core-identity","core-model","core-discovery","core-network","core-storage","relay-server")\n' > settings.gradle.kts \

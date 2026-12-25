@@ -72,6 +72,7 @@ public class RelayServerMain {
 
         MigrationRunner relayMigrations = new MigrationRunner("/db/relay-migration/", RELAY_MIGRATION_SCRIPTS);
         SqliteDatabase spoolDatabase = SqliteDatabase.openOrCreate(baseDir, "relay-spool.sqlite", relayMigrations);
+        SqliteDatabase discoveryDatabase = SqliteDiscoveryRecordStore.openDatabase(baseDir);
         SqliteRelaySpool spool = new SqliteRelaySpool(spoolDatabase.connection());
         spool.purgeExpired(Instant.now()).thenAccept(purged -> {
             if (purged > 0) {
@@ -81,7 +82,8 @@ public class RelayServerMain {
         spool.startPeriodicPurge(Duration.ofHours(1));
 
         RelayRegistry relayRegistry = new RelayRegistry(spool);
-        DiscoveryRegistry discoveryRegistry = new DiscoveryRegistry();
+        DiscoveryRegistry discoveryRegistry = new DiscoveryRegistry(
+                new SqliteDiscoveryRecordStore(discoveryDatabase));
         discoveryRegistry.startPeriodicEviction(Duration.ofMinutes(15));
 
         PeerNetworkService network = new Libp2pNetworkService();
@@ -93,6 +95,11 @@ public class RelayServerMain {
                 log.warn("error while stopping relay network host", e);
             }
             discoveryRegistry.close();
+            try {
+                discoveryDatabase.close();
+            } catch (SQLException e) {
+                log.warn("failed to close discovery database", e);
+            }
             spool.close();
             try {
                 spoolDatabase.close();

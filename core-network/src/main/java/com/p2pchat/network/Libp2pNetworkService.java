@@ -9,6 +9,10 @@ import io.libp2p.crypto.keys.Ed25519Kt;
 import io.libp2p.protocol.Ping;
 import io.libp2p.protocol.PingController;
 
+import java.net.Inet4Address;
+import java.net.Inet6Address;
+import java.net.InetAddress;
+import java.net.UnknownHostException;
 import java.util.Collections;
 import java.util.concurrent.TimeUnit;
 
@@ -55,14 +59,14 @@ public class Libp2pNetworkService implements PeerNetworkService {
 
     @Override
     public long pingPeer(String multiaddrString) throws Exception {
-        Multiaddr address = Multiaddr.fromString(multiaddrString);
+        Multiaddr address = Multiaddr.fromString(resolveDnsMultiaddr(multiaddrString));
         PingController pinger = new Ping().dial(host, address).getController().get();
         return pinger.ping().get();
     }
 
     @Override
     public void sendEnvelope(String multiaddrString, byte[] data) throws Exception {
-        Multiaddr address = Multiaddr.fromString(multiaddrString);
+        Multiaddr address = Multiaddr.fromString(resolveDnsMultiaddr(multiaddrString));
         // No-op callback here: this binding instance is only used to dial out.
         // Anything the other side sends back on this particular stream isn't
         // handled — fine for M2b's one-shot proof, revisit for real two-way flow (M2c).
@@ -109,7 +113,7 @@ public class Libp2pNetworkService implements PeerNetworkService {
             throw new IllegalArgumentException("timeoutMillis must be positive");
         }
         java.time.Duration timeout = java.time.Duration.ofMillis(timeoutMillis);
-        Multiaddr address = Multiaddr.fromString(relayMultiaddrString);
+        Multiaddr address = Multiaddr.fromString(resolveDnsMultiaddr(relayMultiaddrString));
         io.libp2p.core.PeerId peerId = address.getPeerId();
         if (peerId == null) {
             throw new IllegalArgumentException("Expected remote peer ID in the dial Multiaddr: " + relayMultiaddrString);
@@ -143,7 +147,7 @@ public class Libp2pNetworkService implements PeerNetworkService {
 
     @Override
     public void sendEnvelope(String multiaddrString, byte[] data, long timeoutMillis) throws Exception {
-        Multiaddr address = Multiaddr.fromString(multiaddrString);
+        Multiaddr address = Multiaddr.fromString(resolveDnsMultiaddr(multiaddrString));
         java.util.concurrent.CompletableFuture<? extends EnvelopeController> ctrlFuture =
                 new EnvelopeBinding((sender, incomingData) -> { })
                         .dial(host, address)
@@ -172,7 +176,7 @@ public class Libp2pNetworkService implements PeerNetworkService {
 
     @Override
     public DiscoveryController connectToDiscovery(String discoveryMultiaddrString) throws Exception {
-        Multiaddr address = Multiaddr.fromString(discoveryMultiaddrString);
+        Multiaddr address = Multiaddr.fromString(resolveDnsMultiaddr(discoveryMultiaddrString));
         // The requestHandler passed here is never actually used — DiscoveryProtocol's
         // Initiator role (which is what dialing out gets you) doesn't call it at all,
         // only the Responder role does. A no-op is passed only because the constructor
@@ -226,5 +230,68 @@ public class Libp2pNetworkService implements PeerNetworkService {
         } catch (Exception e) {
             throw new RuntimeException("Failed to start libp2p host", e);
         }
+    }
+
+    static String resolveDnsMultiaddr(String multiaddrString) throws UnknownHostException {
+        if (multiaddrString == null) {
+            return null;
+        }
+        String trimmed = multiaddrString.trim();
+        final String scheme;
+        final String prefix;
+        if (trimmed.startsWith("/dns4/")) {
+            scheme = "dns4";
+            prefix = "/dns4/";
+        } else if (trimmed.startsWith("/dns6/")) {
+            scheme = "dns6";
+            prefix = "/dns6/";
+        } else if (trimmed.startsWith("/dns/")) {
+            scheme = "dns";
+            prefix = "/dns/";
+        } else {
+            return multiaddrString;
+        }
+
+        int hostStart = prefix.length();
+        int slashAfterHost = trimmed.indexOf('/', hostStart);
+        String host = slashAfterHost < 0 ? trimmed.substring(hostStart) : trimmed.substring(hostStart, slashAfterHost);
+        String rest = slashAfterHost < 0 ? "" : trimmed.substring(slashAfterHost);
+        if (host.isEmpty()) {
+            throw new IllegalArgumentException("DNS multiaddr is missing hostname: " + multiaddrString);
+        }
+
+        InetAddress[] resolved = InetAddress.getAllByName(host);
+        if ("dns4".equals(scheme)) {
+            for (InetAddress addr : resolved) {
+                if (addr instanceof Inet4Address) {
+                    return "/ip4/" + addr.getHostAddress() + rest;
+                }
+            }
+            throw new UnknownHostException("No IPv4 address found for " + host);
+        }
+        if ("dns6".equals(scheme)) {
+            for (InetAddress addr : resolved) {
+                if (addr instanceof Inet6Address) {
+                    return "/ip6/" + stripIpv6Zone(addr.getHostAddress()) + rest;
+                }
+            }
+            throw new UnknownHostException("No IPv6 address found for " + host);
+        }
+        for (InetAddress addr : resolved) {
+            if (addr instanceof Inet4Address) {
+                return "/ip4/" + addr.getHostAddress() + rest;
+            }
+        }
+        for (InetAddress addr : resolved) {
+            if (addr instanceof Inet6Address) {
+                return "/ip6/" + stripIpv6Zone(addr.getHostAddress()) + rest;
+            }
+        }
+        throw new UnknownHostException("No IP address found for " + host);
+    }
+
+    private static String stripIpv6Zone(String address) {
+        int zoneIdx = address.indexOf('%');
+        return zoneIdx >= 0 ? address.substring(0, zoneIdx) : address;
     }
 }

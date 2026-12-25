@@ -12,6 +12,7 @@ import org.slf4j.LoggerFactory;
 
 import java.time.Duration;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.concurrent.ConcurrentHashMap;
@@ -52,6 +53,7 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
     private final long maxRecordTtlMillis;
     private final PublishRateLimiter rateLimiter;
     private final LongSupplier clock;
+    private final DiscoveryRecordStore store;
     private final ScheduledExecutorService evictionScheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread thread = new Thread(r, "discovery-eviction");
         thread.setDaemon(true);
@@ -68,6 +70,12 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
                 DEFAULT_MAX_PUBLISHES_PER_WINDOW, DEFAULT_RATE_WINDOW, System::currentTimeMillis);
     }
 
+    public DiscoveryRegistry(DiscoveryRecordStore store) {
+        this(DEFAULT_MAX_RECORD_BYTES, DEFAULT_MAX_RECORDS,
+                DEFAULT_MAX_PUBLISHES_PER_WINDOW, DEFAULT_RATE_WINDOW, DEFAULT_MAX_RECORD_TTL,
+                System::currentTimeMillis, store);
+    }
+
     public DiscoveryRegistry(int maxRecordBytes, int maxRecords, int maxPublishesPerWindow,
                              Duration rateWindow, LongSupplier clock) {
         this(maxRecordBytes, maxRecords, maxPublishesPerWindow, rateWindow, DEFAULT_MAX_RECORD_TTL, clock);
@@ -75,6 +83,12 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
 
     public DiscoveryRegistry(int maxRecordBytes, int maxRecords, int maxPublishesPerWindow,
                              Duration rateWindow, Duration maxRecordTtl, LongSupplier clock) {
+        this(maxRecordBytes, maxRecords, maxPublishesPerWindow, rateWindow, maxRecordTtl, clock, null);
+    }
+
+    public DiscoveryRegistry(int maxRecordBytes, int maxRecords, int maxPublishesPerWindow,
+                             Duration rateWindow, Duration maxRecordTtl, LongSupplier clock,
+                             DiscoveryRecordStore store) {
         if (maxRecordBytes < 1 || maxRecords < 1 || maxPublishesPerWindow < 1) {
             throw new IllegalArgumentException("record bounds and publish limit must be positive");
         }
@@ -90,7 +104,49 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
         this.maxRecords = maxRecords;
         this.maxRecordTtlMillis = maxRecordTtl.toMillis();
         this.clock = Objects.requireNonNull(clock, "clock must not be null");
+        this.store = store;
         this.rateLimiter = new PublishRateLimiter(maxPublishesPerWindow, rateWindow.toMillis(), Math.max(1024, maxRecords));
+        if (this.store != null) {
+            hydrateFromStore();
+        }
+    }
+
+    private void hydrateFromStore() {
+        long now = clock.getAsLong();
+        int purged = store.deleteExpired(now);
+        List<DiscoveryRecordStore.PersistedRecord> active = store.loadActive(now);
+        synchronized (storeGate) {
+            for (DiscoveryRecordStore.PersistedRecord row : active) {
+                if (records.size() >= maxRecords) {
+                    break;
+                }
+                final SignedDiscoveryRecord signed;
+                String claimedHandle;
+                try {
+                    signed = DiscoveryRecordCodec.verifySignedForPeer(row.payload(), PeerId.of(row.peerId()), now);
+                    claimedHandle = DiscoveryHandles.extractHandleOrNull(signed.extensions());
+                } catch (DiscoveryRecordException | RuntimeException e) {
+                    log.warn("purging invalid persisted discovery record for {}: {}", row.peerId(), e.getMessage());
+                    store.delete(row.peerId());
+                    continue;
+                }
+                DiscoveryRecord decoded = signed.record();
+                if (claimedHandle != null && handleOwners.containsKey(claimedHandle)) {
+                    log.warn("ignoring duplicate persisted handle @{} for {} (already owned by {})",
+                            claimedHandle, row.peerId(), handleOwners.get(claimedHandle));
+                    claimedHandle = null;
+                }
+                records.put(row.peerId(), new StoredRecord(
+                        row.payload().clone(), decoded.expiresAt(), decoded.sequence(), claimedHandle));
+                if (claimedHandle != null) {
+                    handleOwners.put(claimedHandle, row.peerId());
+                }
+            }
+        }
+        if (!records.isEmpty() || purged > 0) {
+            log.info("restored {} active discovery record(s) from store (purged {} expired)",
+                    records.size(), purged);
+        }
     }
 
     @Override
@@ -134,8 +190,11 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
 
         byte[] copy = payload.clone();
         synchronized (storeGate) {
+            String currentOwner = null;
+            String evictedOwnerKey = null;
+            StoredRecord evictedOwnerRecord = null;
             if (claimedHandle != null) {
-                String currentOwner = handleOwners.get(claimedHandle);
+                currentOwner = handleOwners.get(claimedHandle);
                 if (currentOwner != null && !currentOwner.equals(key)) {
                     StoredRecord ownerRecord = records.get(currentOwner);
                     if (ownerRecord != null && ownerRecord.expiresAtMillis() > now) {
@@ -145,9 +204,9 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
                         return;
                     }
                     if (ownerRecord != null) {
-                        records.remove(currentOwner, ownerRecord);
+                        evictedOwnerKey = currentOwner;
+                        evictedOwnerRecord = ownerRecord;
                     }
-                    handleOwners.remove(claimedHandle, currentOwner);
                 }
             }
 
@@ -166,6 +225,18 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
                             maxRecords, publisher, total);
                     return;
                 }
+            }
+            if (store != null) {
+                store.upsert(
+                        new DiscoveryRecordStore.PersistedRecord(
+                                key, copy, decoded.expiresAt(), decoded.sequence(), claimedHandle),
+                        evictedOwnerKey);
+            }
+            if (evictedOwnerKey != null) {
+                records.remove(evictedOwnerKey, evictedOwnerRecord);
+            }
+            if (claimedHandle != null && currentOwner != null && !currentOwner.equals(key)) {
+                handleOwners.remove(claimedHandle, currentOwner);
             }
             if (existing != null && existing.handle() != null && !existing.handle().equals(claimedHandle)) {
                 handleOwners.remove(existing.handle(), key);
@@ -209,8 +280,17 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
         long now = clock.getAsLong();
         if (entry.expiresAtMillis() <= now) {
             synchronized (storeGate) {
-                if (records.remove(resolvedPeerId, entry) && entry.handle() != null) {
-                    handleOwners.remove(entry.handle(), resolvedPeerId);
+                if (records.remove(resolvedPeerId, entry)) {
+                    if (entry.handle() != null) {
+                        handleOwners.remove(entry.handle(), resolvedPeerId);
+                    }
+                    if (store != null) {
+                        try {
+                            store.delete(resolvedPeerId);
+                        } catch (RuntimeException e) {
+                            log.warn("failed to delete expired discovery record for {}", resolvedPeerId, e);
+                        }
+                    }
                 }
             }
             log.debug("lookup for {}: found but expired, evicted", targetQuery);
@@ -223,13 +303,22 @@ public class DiscoveryRegistry implements DiscoveryRequestHandler, AutoCloseable
     /** Removes every stored entry whose {@code expiresAt} has elapsed at or before {@code nowMillis}. */
     public int evictExpired(long nowMillis) {
         int removed = 0;
-        for (var entry : records.entrySet()) {
-            StoredRecord value = entry.getValue();
-            if (value.expiresAtMillis() <= nowMillis && records.remove(entry.getKey(), value)) {
-                if (value.handle() != null) {
-                    handleOwners.remove(value.handle(), entry.getKey());
+        synchronized (storeGate) {
+            for (var entry : records.entrySet()) {
+                StoredRecord value = entry.getValue();
+                if (value.expiresAtMillis() <= nowMillis && records.remove(entry.getKey(), value)) {
+                    if (value.handle() != null) {
+                        handleOwners.remove(value.handle(), entry.getKey());
+                    }
+                    removed++;
                 }
-                removed++;
+            }
+            if (store != null) {
+                try {
+                    store.deleteExpired(nowMillis);
+                } catch (RuntimeException e) {
+                    log.warn("failed to purge expired discovery records from store", e);
+                }
             }
         }
         return removed;
