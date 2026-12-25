@@ -514,6 +514,7 @@ export default function App() {
               .callRpc<ConnectedPeerDto[]>('network.connectedPeers')
               .then(setConnectedPeers)
               .catch(() => {});
+            void refreshSidebar().catch(() => {});
           }
           break;
 

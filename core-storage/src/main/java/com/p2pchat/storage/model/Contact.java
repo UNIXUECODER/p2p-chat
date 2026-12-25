@@ -7,6 +7,10 @@ public record Contact(
         PeerId peerId,
         String displayName,
         boolean verified,
-        long addedAt
+        long addedAt,
+        String handle
 ) {
+    public Contact(PeerId peerId, String displayName, boolean verified, long addedAt) {
+        this(peerId, displayName, verified, addedAt, null);
+    }
 }

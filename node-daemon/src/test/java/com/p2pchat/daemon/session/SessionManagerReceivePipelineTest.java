@@ -625,6 +625,23 @@ class SessionManagerReceivePipelineTest {
         assertThat(fakeNetwork.sentTo()).isEmpty();
     }
 
+    @Test
+    void inboundChatMessageSeedsSenderDisplayNameIntoContacts() {
+        ChatMessagePayload chat = new ChatMessagePayload(
+                "f1f1f1f1-0000-4000-8000-000000000001", senderAddress,
+                new HlcTimestamp(System.currentTimeMillis(), 0, senderPeerId.value()),
+                directConversationId, "text/plain",
+                "hi alice".getBytes(StandardCharsets.UTF_8), null, null, "Bob", "bob");
+
+        assertThat(storage.getContact(senderPeerId)).isNull();
+        sessionManager.handleDecryptedPlaintext(senderPeerId, ChatMessageCodec.encode(chat));
+
+        var seeded = storage.getContact(senderPeerId);
+        assertThat(seeded).isNotNull();
+        assertThat(seeded.displayName()).isEqualTo("Bob");
+        assertThat(seeded.handle()).as("unverified chat claims must not populate verified handle").isNull();
+    }
+
     // ---------------------------------------------------------------- raw SQL verification helpers
 
     private String plaintextCacheOf(String messageId) throws Exception {

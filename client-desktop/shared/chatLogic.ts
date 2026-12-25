@@ -13,6 +13,7 @@ export interface ChatThreadItem {
   conversationId: string;
   peerId: string | null;
   title: string;
+  handle?: string | null;
   type: 'DIRECT' | 'GROUP' | string;
   verified: boolean;
   blocked?: boolean;
@@ -118,6 +119,7 @@ export function mergeChatThreads(
       conversationId: conv.conversationId,
       peerId,
       title,
+      handle: contact?.handle ?? null,
       type: conv.type,
       verified: contact?.verified ?? false,
       blocked: Boolean(peerId && blockedPeerIds?.has(peerId)),
@@ -140,6 +142,7 @@ export function mergeChatThreads(
         conversationId,
         peerId: contact.peerId,
         title: contact.displayName || contact.peerId,
+        handle: contact.handle ?? null,
         type: 'DIRECT',
         verified: contact.verified,
         blocked: Boolean(blockedPeerIds?.has(contact.peerId)),

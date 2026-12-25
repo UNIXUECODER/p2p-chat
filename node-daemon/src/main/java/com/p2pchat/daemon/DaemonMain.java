@@ -415,6 +415,11 @@ public final class DaemonMain {
                 System::currentTimeMillis);
         contactService.setOwnPeerId(sessions.localPeerId());
         pushResource(resources, resourcesLock, contactService);
+        sessions.setLocalProfileSupplier(() -> new SessionManager.LocalProfile(
+                identity.displayName(),
+                DiscoveryHandles.normalizeOrNull(storage.getDaemonState("identity.handle"))));
+        sessions.setInboundPeerHydrationHook(peer ->
+                contactService.hydrateInboundPeerProfile(peer, listener::onNetworkStatusChanged));
 
         OutboxWorker outboxWorker = new OutboxWorker(
                 storage, sessions, routingTable, listener, contactService::refreshRoute, DaemonMain::log);

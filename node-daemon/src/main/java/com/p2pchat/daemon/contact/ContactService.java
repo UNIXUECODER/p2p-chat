@@ -5,6 +5,7 @@ import com.p2pchat.discovery.DiscoveryHandles;
 import com.p2pchat.discovery.DiscoveryRecord;
 import com.p2pchat.discovery.DiscoveryRecordCodec;
 import com.p2pchat.discovery.DiscoveryRecordException;
+import com.p2pchat.discovery.SignedDiscoveryRecord;
 import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.MultiaddrPeerIds;
 import com.p2pchat.model.PeerId;
@@ -23,6 +24,7 @@ import java.util.ArrayList;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
@@ -101,6 +103,7 @@ public final class ContactService implements AutoCloseable {
     private final Duration lookupTimeout;
     private final LongSupplier clock;
     private final ExecutorService callbackExecutor;
+    private final ConcurrentHashMap<String, Long> recentInboundHydrations = new ConcurrentHashMap<>();
     private volatile PeerId ownPeerId;
 
     public ContactService(DiscoveryLookup discoveryLookup, StorageService storage,
@@ -343,7 +346,8 @@ public final class ContactService implements AutoCloseable {
                     String effectiveName = (verified.displayName() != null && !verified.displayName().isBlank())
                             ? verified.displayName()
                             : "@" + verified.handle();
-                    return persistVerifiedContactAndRoute(peerId, effectiveName, verified.record(), existing, now);
+                    return persistVerifiedContactAndRoute(
+                            peerId, effectiveName, verified.record(), existing, now, verified.handle());
                 }, callbackExecutor)
                 .exceptionally(this::describeFailure);
     }
@@ -392,6 +396,92 @@ public final class ContactService implements AutoCloseable {
                 }, callbackExecutor);
     }
 
+    /**
+     * Asynchronously resolves an inbound sender's signed discovery record to populate their
+     * verified {@code @handle} and display name without overwriting a user-customized contact name.
+     */
+    public CompletableFuture<Contact> hydrateInboundPeerProfile(PeerId senderPeerId, Runnable onUpdated) {
+        if (senderPeerId == null || senderPeerId.equals(this.ownPeerId)) {
+            return CompletableFuture.completedFuture(null);
+        }
+        Contact current = storage.getContact(senderPeerId);
+        long now = clock.getAsLong();
+        Long lastAttempt = recentInboundHydrations.get(senderPeerId.value());
+        if (current != null && !isPlaceholderName(current.displayName(), senderPeerId) && current.handle() != null) {
+            if (lastAttempt != null && now - lastAttempt < 300_000L) {
+                return CompletableFuture.completedFuture(current);
+            }
+        } else if (lastAttempt != null && now - lastAttempt < 30_000L) {
+            return CompletableFuture.completedFuture(current);
+        }
+        recentInboundHydrations.put(senderPeerId.value(), now);
+
+        PeerRoute existingRoute = routingTable.get(senderPeerId);
+        String discoveryAddress = existingRoute != null && existingRoute.relayMultiaddr() != null
+                ? existingRoute.relayMultiaddr()
+                : defaultRelayMultiaddrSupplier.get();
+        if (discoveryAddress == null || discoveryAddress.isBlank()) {
+            return CompletableFuture.completedFuture(current);
+        }
+
+        return discoveryLookup.lookup(discoveryAddress, senderPeerId.value())
+                .orTimeout(lookupTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .thenApplyAsync(lookupResult -> {
+                    if (lookupResult == null || !lookupResult.found()) {
+                        return null;
+                    }
+                    long verifiedNow = clock.getAsLong();
+                    SignedDiscoveryRecord signed;
+                    String verifiedHandle;
+                    try {
+                        signed = DiscoveryRecordCodec.verifySignedForPeer(
+                                lookupResult.payload(), senderPeerId, verifiedNow);
+                        enforceNoSequenceRollback(senderPeerId, signed.record());
+                        verifiedHandle = DiscoveryHandles.extractHandleOrNull(signed.extensions());
+                    } catch (DiscoveryRecordException | RouteVerificationException e) {
+                        return null;
+                    }
+                    String verifiedName = DiscoveryHandles.extractDisplayNameOrNull(signed.extensions());
+
+                    Contact existing = storage.getContact(senderPeerId);
+                    boolean changed = false;
+                    if (existing == null) {
+                        String chosen = (verifiedName != null && !verifiedName.isBlank())
+                                ? verifiedName
+                                : (verifiedHandle != null ? "@" + verifiedHandle : senderPeerId.value());
+                        storage.saveContact(new Contact(senderPeerId, chosen, false, verifiedNow, verifiedHandle));
+                        changed = true;
+                    } else {
+                        if (isPlaceholderName(existing.displayName(), senderPeerId)
+                                && (verifiedName != null || verifiedHandle != null)) {
+                            String chosen = verifiedName != null ? verifiedName : "@" + verifiedHandle;
+                            storage.updateContactDisplayName(senderPeerId, chosen);
+                            changed = true;
+                        }
+                        if (verifiedHandle != null && !verifiedHandle.equals(existing.handle())) {
+                            storage.updateContactHandle(senderPeerId, verifiedHandle);
+                            changed = true;
+                        }
+                    }
+
+                    Contact updated = storage.getContact(senderPeerId);
+                    routingTable.upsert(buildObservedRoute(
+                            senderPeerId,
+                            updated != null ? updated.displayName() : verifiedName,
+                            signed.record(),
+                            verifiedNow));
+                    if (changed && onUpdated != null) {
+                        onUpdated.run();
+                    }
+                    return updated;
+                }, callbackExecutor)
+                .exceptionally(ignored -> null);
+    }
+
+    private static boolean isPlaceholderName(String name, PeerId peerId) {
+        return name == null || name.isBlank() || name.equals(peerId.value()) || name.startsWith("@");
+    }
+
     private ContactAddResult resolveLookupResult(InviteCode decoded, DiscoveryLookupResult lookupResult, Contact existing) {
         if (!lookupResult.found()) {
             return new ContactAddResult.Failed(ContactAddResult.Reason.PEER_NOT_FOUND,
@@ -399,26 +489,40 @@ public final class ContactService implements AutoCloseable {
         }
 
         long now = clock.getAsLong();
-        DiscoveryRecord record;
+        SignedDiscoveryRecord signed;
+        String verifiedHandle;
         try {
-            record = verifyRecordChecked(decoded.peerId(), lookupResult.payload(), now);
+            signed = DiscoveryRecordCodec.verifySignedForPeer(lookupResult.payload(), decoded.peerId(), now);
+            enforceNoSequenceRollback(decoded.peerId(), signed.record());
+            verifiedHandle = DiscoveryHandles.extractHandleOrNull(signed.extensions());
+        } catch (DiscoveryRecordException e) {
+            return new ContactAddResult.Failed(
+                    ContactAddResult.Reason.VERIFICATION_FAILED, e.reason() + ": " + e.getMessage());
         } catch (RouteVerificationException e) {
             return new ContactAddResult.Failed(ContactAddResult.Reason.VERIFICATION_FAILED, e.getMessage());
         }
 
-        return persistVerifiedContactAndRoute(decoded.peerId(), decoded.displayName(), record, existing, now);
+        String displayName = (decoded.displayName() != null && !decoded.displayName().isBlank())
+                ? decoded.displayName()
+                : DiscoveryHandles.extractDisplayNameOrNull(signed.extensions());
+        return persistVerifiedContactAndRoute(
+                decoded.peerId(), displayName, signed.record(), existing, now, verifiedHandle);
     }
 
     private ContactAddResult persistVerifiedContactAndRoute(
-            PeerId peerId, String displayName, DiscoveryRecord record, Contact existing, long now) {
+            PeerId peerId, String displayName, DiscoveryRecord record, Contact existing,
+            long now, String verifiedHandle) {
         Contact contact;
         if (existing == null) {
             // verified = false always on initial add — discovery signature != out-of-band safety-number verification.
-            contact = new Contact(peerId, displayName, false, now);
+            contact = new Contact(peerId, displayName, false, now, verifiedHandle);
             storage.saveContact(contact);
         } else {
             if (displayName != null && !displayName.isBlank()) {
                 storage.updateContactDisplayName(peerId, displayName);
+            }
+            if (verifiedHandle != null && !verifiedHandle.isBlank()) {
+                storage.updateContactHandle(peerId, verifiedHandle);
             }
             Contact reloaded = storage.getContact(peerId);
             contact = reloaded != null ? reloaded : existing;

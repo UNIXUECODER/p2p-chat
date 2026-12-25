@@ -67,7 +67,7 @@ class ConfigLoaderTest {
         assertThat(config.tokenFile()).isEqualTo(expectedDataDir.resolve("rpc-token"));
         assertThat(config.allowedOrigins()).isEmpty();
         assertThat(config.maxAcceptedFileSizeBytes()).isEqualTo(2147483648L);
-        assertThat(config.recordTtlHours()).isEqualTo(24);
+        assertThat(config.recordTtlHours()).isEqualTo(168);
         assertThat(config.refreshHours()).isEqualTo(6);
         assertThat(config.failoverAfterSeconds()).isEqualTo(180);
         assertThat(loaded.warnings()).isEmpty();
@@ -362,5 +362,22 @@ class ConfigLoaderTest {
         assertThatThrownBy(() -> load(Map.of(), "--config", invalid.toString()))
                 .isInstanceOf(ConfigException.class)
                 .hasMessageContaining("network.failoverAfterSeconds");
+    }
+
+    @Test
+    void environmentRelayOverridesConfigAndSupportsNone() throws Exception {
+        Path file = writeConfig("env-relay.json", """
+                {"configVersion":1,"relays":[{"multiaddr":"%s"}]}""".formatted(RELAY));
+
+        ConfigLoader.Loaded viaEnv = load(Map.of(ConfigLoader.ENV_RELAY, RELAY_2), "--config", file.toString());
+        assertThat(viaEnv.config().relays()).containsExactly(RELAY_2);
+
+        ConfigLoader.Loaded viaNone = load(Map.of(ConfigLoader.ENV_RELAY, "none"), "--config", file.toString());
+        assertThat(viaNone.config().relays()).isEmpty();
+        assertThat(viaNone.config().primaryRelay()).isNull();
+
+        ConfigLoader.Loaded flagWins = load(Map.of(ConfigLoader.ENV_RELAY, "none"),
+                "--config", file.toString(), "--relay", RELAY);
+        assertThat(flagWins.config().relays()).containsExactly(RELAY);
     }
 }

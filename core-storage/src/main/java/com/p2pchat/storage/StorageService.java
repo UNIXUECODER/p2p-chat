@@ -274,6 +274,11 @@ public interface StorageService {
         // optional default no-op for lightweight test doubles
     }
 
+    /** Updates an existing contact's verified {@code @handle} (stored without leading {@code '@'}). */
+    default void updateContactHandle(PeerId peerId, String handle) {
+        // optional default no-op for lightweight test doubles
+    }
+
     /** Adds or updates a peer on the persistent blocklist. */
     default void blockPeer(PeerId peerId, String reason, long blockedAt) {
         throw new UnsupportedOperationException("blockPeer not implemented");

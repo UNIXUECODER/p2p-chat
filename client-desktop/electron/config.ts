@@ -3,6 +3,9 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import type { DaemonConnectionProfile } from '../shared/types';
 
+export const DEFAULT_PUBLIC_RELAY =
+  '/ip4/130.210.125.14/tcp/9100/p2p/12D3KooWQJwoJjfuvVkWwLcjrj5TnhBWTXdPG5dMoWQHJxJB4hFm';
+
 export function defaultProfile(env: NodeJS.ProcessEnv = process.env, argv: string[] = process.argv): DaemonConnectionProfile {
   const defaultDataDir = env.P2PCHAT_DATA_DIR || path.join(os.homedir(), '.p2p-chat');
   const envPort = env.P2PCHAT_RPC_PORT ? Number.parseInt(env.P2PCHAT_RPC_PORT, 10) : NaN;

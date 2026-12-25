@@ -63,6 +63,7 @@ export interface ResetSessionResponseDto {
 export interface ContactDto {
   peerId: string;
   displayName: string | null;
+  handle?: string | null;
   verified: boolean;
   addedAt: number;
 }
@@ -194,6 +195,7 @@ export interface ConnectionStatus {
   phase: ConnectionPhase;
   profile: DaemonConnectionProfile;
   error: string | null;
+  managedDaemon?: boolean;
 }
 
 export type DaemonEvent =

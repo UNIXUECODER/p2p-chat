@@ -138,12 +138,13 @@ public final class SqliteStorageService implements StorageService {
 
     @Override
     public void saveContact(Contact contact) {
-        String sql = "INSERT INTO contacts (peer_id, display_name, verified, added_at) VALUES (?, ?, ?, ?)";
+        String sql = "INSERT INTO contacts (peer_id, display_name, verified, added_at, handle) VALUES (?, ?, ?, ?, ?)";
         runUpdate(sql, statement -> {
             statement.setString(1, contact.peerId().value());
             statement.setString(2, contact.displayName());
             statement.setInt(3, contact.verified() ? 1 : 0);
             statement.setLong(4, contact.addedAt());
+            statement.setString(5, contact.handle());
         });
     }
 
@@ -168,6 +169,16 @@ public final class SqliteStorageService implements StorageService {
         String sql = "UPDATE contacts SET display_name = ? WHERE peer_id = ?";
         runUpdate(sql, statement -> {
             statement.setString(1, displayName);
+            statement.setString(2, peerId.value());
+        });
+    }
+
+    @Override
+    public void updateContactHandle(PeerId peerId, String handle) {
+        String normalized = (handle == null || handle.isBlank()) ? null : handle.trim();
+        String sql = "UPDATE contacts SET handle = ? WHERE peer_id = ?";
+        runUpdate(sql, statement -> {
+            statement.setString(1, normalized);
             statement.setString(2, peerId.value());
         });
     }
@@ -541,7 +552,7 @@ public final class SqliteStorageService implements StorageService {
     @Override
     public List<Contact> listContacts() {
         List<Contact> results = new ArrayList<>();
-        String sql = "SELECT peer_id, display_name, verified, added_at FROM contacts " +
+        String sql = "SELECT peer_id, display_name, verified, added_at, handle FROM contacts " +
                 "ORDER BY display_name COLLATE NOCASE ASC, peer_id ASC";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql);
@@ -571,7 +582,7 @@ public final class SqliteStorageService implements StorageService {
 
     @Override
     public Contact getContact(PeerId peerId) {
-        String sql = "SELECT peer_id, display_name, verified, added_at FROM contacts WHERE peer_id = ?";
+        String sql = "SELECT peer_id, display_name, verified, added_at, handle FROM contacts WHERE peer_id = ?";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             statement.setString(1, peerId.value());
@@ -597,7 +608,8 @@ public final class SqliteStorageService implements StorageService {
                 new PeerId(resultSet.getString("peer_id")),
                 resultSet.getString("display_name"),
                 resultSet.getInt("verified") != 0,
-                resultSet.getLong("added_at")
+                resultSet.getLong("added_at"),
+                resultSet.getString("handle")
         );
     }
 

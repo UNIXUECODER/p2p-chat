@@ -7,6 +7,10 @@ import com.p2pchat.model.wire.WireExtensions;
 
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.Locale;
+import java.util.regex.Pattern;
 
 /**
  * Wire format, matching {@code core-filetransfer.wire.FileTransferMessageCodec}'s convention
@@ -53,6 +57,11 @@ public final class ChatMessageCodec {
     private static final byte CHAT_MESSAGE_MARKER = 2;
     private static final byte DELIVERY_RECEIPT_MARKER = 3;
     private static final byte READ_RECEIPT_MARKER = 4;
+
+    public static final int EXTENSION_SENDER_HANDLE = 0x0001;
+    public static final int EXTENSION_SENDER_DISPLAY_NAME = 0x0002;
+    private static final int MAX_DISPLAY_NAME_CODE_POINTS = 64;
+    private static final Pattern HANDLE_PATTERN = Pattern.compile("^[a-z0-9][a-z0-9_]{2,31}$");
 
     private static final byte PROTOCOL_VERSION = 2;
 
@@ -109,6 +118,7 @@ public final class ChatMessageCodec {
         byte[] replyToBytes = hasReply ? utf8(chat.replyToMessageId()) : new byte[0];
         byte[] bindingSig = chat.identityBindingSignature();
         boolean hasBinding = bindingSig != null;
+        List<WireExtension> effectiveExtensions = buildProfileExtensions(extensions, chat);
 
         int size = 1 + 1
                 + 4 + messageIdBytes.length
@@ -121,7 +131,7 @@ public final class ChatMessageCodec {
                 + (hasReply ? 4 + replyToBytes.length : 0)
                 + 1
                 + (hasBinding ? ChatMessagePayload.IDENTITY_BINDING_SIGNATURE_BYTES : 0)
-                + WireExtensions.encodedSize(extensions);
+                + WireExtensions.encodedSize(effectiveExtensions);
 
         ByteBuffer buf = ByteBuffer.allocate(size);
         buf.put(CHAT_MESSAGE_MARKER);
@@ -140,7 +150,7 @@ public final class ChatMessageCodec {
         if (hasBinding) {
             buf.put(bindingSig);
         }
-        WireExtensions.putBlock(buf, extensions);
+        WireExtensions.putBlock(buf, effectiveExtensions);
         return buf.array();
     }
 
@@ -177,11 +187,92 @@ public final class ChatMessageCodec {
         } else if (bindingFlag != NO_IDENTITY_BINDING) {
             throw new IllegalArgumentException("Invalid identity-binding flag: " + bindingFlag);
         }
-        WireExtensions.getBlock(buf, java.util.Set.of());
+        List<WireExtension> extensions = WireExtensions.getBlock(buf, java.util.Set.of());
         WireExtensions.ensureExhausted(buf);
+        String senderHandle = extractSanitizedHandle(extensions);
+        String senderDisplayName = extractSanitizedDisplayName(extensions);
         return new ChatMessagePayload(
                 messageId, senderAddress, hlcTimestamp, conversationId, contentType,
-                content, replyToMessageId, bindingSig);
+                content, replyToMessageId, bindingSig, senderDisplayName, senderHandle);
+    }
+
+    private static List<WireExtension> buildProfileExtensions(List<WireExtension> base, ChatMessagePayload chat) {
+        boolean hasHandleExt = false;
+        boolean hasDisplayNameExt = false;
+        if (base != null) {
+            for (WireExtension ext : base) {
+                if (ext.type() == EXTENSION_SENDER_HANDLE) {
+                    hasHandleExt = true;
+                } else if (ext.type() == EXTENSION_SENDER_DISPLAY_NAME) {
+                    hasDisplayNameExt = true;
+                }
+            }
+        }
+        String sanitizedHandle = sanitizeHandle(chat.senderHandle());
+        String sanitizedDisplayName = sanitizeDisplayName(chat.senderDisplayName());
+        boolean addHandle = !hasHandleExt && sanitizedHandle != null;
+        boolean addDisplayName = !hasDisplayNameExt && sanitizedDisplayName != null;
+        if (!addHandle && !addDisplayName) {
+            return base == null ? List.of() : base;
+        }
+        List<WireExtension> combined = base == null ? new ArrayList<>(2) : new ArrayList<>(base);
+        if (addHandle) {
+            combined.add(new WireExtension(EXTENSION_SENDER_HANDLE, utf8(sanitizedHandle)));
+        }
+        if (addDisplayName) {
+            combined.add(new WireExtension(EXTENSION_SENDER_DISPLAY_NAME, utf8(sanitizedDisplayName)));
+        }
+        return combined;
+    }
+
+    private static String extractSanitizedHandle(List<WireExtension> extensions) {
+        for (WireExtension ext : extensions) {
+            if (ext.type() == EXTENSION_SENDER_HANDLE) {
+                return sanitizeHandle(new String(ext.data(), StandardCharsets.UTF_8));
+            }
+        }
+        return null;
+    }
+
+    private static String extractSanitizedDisplayName(List<WireExtension> extensions) {
+        for (WireExtension ext : extensions) {
+            if (ext.type() == EXTENSION_SENDER_DISPLAY_NAME) {
+                return sanitizeDisplayName(new String(ext.data(), StandardCharsets.UTF_8));
+            }
+        }
+        return null;
+    }
+
+    private static String sanitizeHandle(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.startsWith("@")) {
+            trimmed = trimmed.substring(1);
+        }
+        String lower = trimmed.toLowerCase(Locale.ROOT);
+        return HANDLE_PATTERN.matcher(lower).matches() ? lower : null;
+    }
+
+    private static String sanitizeDisplayName(String raw) {
+        if (raw == null) {
+            return null;
+        }
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) {
+            return null;
+        }
+        if (trimmed.codePointCount(0, trimmed.length()) > MAX_DISPLAY_NAME_CODE_POINTS) {
+            return null;
+        }
+        boolean hasForbidden = trimmed.codePoints().anyMatch(cp -> {
+            int type = Character.getType(cp);
+            return type == Character.CONTROL
+                    || type == Character.LINE_SEPARATOR
+                    || type == Character.PARAGRAPH_SEPARATOR;
+        });
+        return hasForbidden ? null : trimmed;
     }
 
     private static byte[] encodeDeliveryReceipt(DeliveryReceiptPayload delivery, java.util.List<WireExtension> extensions) {

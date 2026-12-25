@@ -8,11 +8,17 @@ import type {
   SelectedFileResult
 } from '../shared/types';
 import { defaultProfile, resolveAuthToken } from './config';
+import { DaemonSupervisor } from './daemonSupervisor';
 import { DaemonRpcClient, JsonRpcClientError } from './rpcClient';
 import { createNodeWebSocketFactory } from './wsAdapter';
 
 let mainWindow: BrowserWindow | null = null;
 const initialProfile = defaultProfile(process.env, process.argv);
+const daemonSupervisor = new DaemonSupervisor({
+  isPackaged: app.isPackaged,
+  resourcesPath: process.resourcesPath,
+  repoRootDir: path.resolve(__dirname, '..', '..', '..')
+});
 // Isolate Chromium's userData/GPU cache per RPC port so running multiple Electron windows
 // side-by-side on Windows (--rpc-port=9401 and --rpc-port=9402) avoids cache lock errors.
 app.setPath('userData', path.join(app.getPath('userData'), `profile-${initialProfile.rpcPort}`));
@@ -99,11 +105,18 @@ async function connectToDaemon(
   connectInFlight = true;
 
   try {
-    const token = await resolveAuthToken(merged);
-    const wsUrl = `ws://${merged.host}:${merged.rpcPort}/v1?token=${encodeURIComponent(token)}`;
+    const ensured = await daemonSupervisor.ensureRunning(merged);
+    const activeProfile = ensured.profile;
+    const token = await resolveAuthToken(activeProfile);
+    const wsUrl = `ws://${activeProfile.host}:${activeProfile.rpcPort}/v1?token=${encodeURIComponent(token)}`;
     await rpcClient.connect(wsUrl);
     reconnectAttempt = 0;
-    emitStatus({ phase: 'connected', profile: merged, error: null });
+    emitStatus({
+      phase: 'connected',
+      profile: activeProfile,
+      error: null,
+      managedDaemon: ensured.managed
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     emitStatus({ phase: 'error', profile: merged, error: message });
@@ -247,6 +260,10 @@ void app.whenReady().then(() => {
       createWindow();
     }
   });
+});
+
+app.on('before-quit', () => {
+  void daemonSupervisor.stop();
 });
 
 app.on('window-all-closed', () => {

@@ -77,9 +77,13 @@ final class RpcJsonMapper {
     }
 
     static JsonObject contactJson(Contact contact, String conversationId, List<String> warnings) {
+        String formattedHandle = (contact.handle() == null || contact.handle().isBlank())
+                ? null
+                : (contact.handle().startsWith("@") ? contact.handle() : "@" + contact.handle());
         JsonObject.Builder builder = JsonObject.builder()
                 .put("peerId", contact.peerId().value())
                 .put("displayName", contact.displayName())
+                .put("handle", formattedHandle == null ? JsonNull.INSTANCE : new JsonString(formattedHandle))
                 .put("verified", contact.verified())
                 .put("addedAt", contact.addedAt());
         if (conversationId != null) {

@@ -52,6 +52,7 @@ public final class ConfigLoader {
 
     public static final String ENV_CONFIG = "P2PCHAT_CONFIG";
     public static final String ENV_DATA_DIR = "P2PCHAT_DATA_DIR";
+    public static final String ENV_RELAY = "P2PCHAT_RELAY";
     public static final String ENV_VAULT_PASSPHRASE = "P2PCHAT_VAULT_PASSPHRASE";
     public static final String CONFIG_FILE_NAME = "config.json";
     public static final String DEFAULT_DATA_DIR_NAME = ".p2p-chat";
@@ -67,7 +68,7 @@ public final class ConfigLoader {
               "relays": [],
               "rpc": { "port": 9400, "tokenFile": null, "allowedOrigins": [] },
               "files": { "maxAcceptedFileSizeBytes": 2147483648 },
-              "discovery": { "recordTtlHours": 24, "refreshHours": 6 }
+              "discovery": { "recordTtlHours": 168, "refreshHours": 6 }
             }
             """;
 
@@ -144,6 +145,18 @@ public final class ConfigLoader {
             relays = new ArrayList<>();
             for (String relay : cli.relays()) {
                 relays.add(validateRelay(relay, "--relay"));
+            }
+        } else if (notBlank(env.get(ENV_RELAY))) {
+            String rawEnvRelay = env.get(ENV_RELAY).trim();
+            if (rawEnvRelay.equalsIgnoreCase("none") || rawEnvRelay.equalsIgnoreCase("direct")) {
+                relays = List.of();
+            } else {
+                relays = new ArrayList<>();
+                for (String entry : rawEnvRelay.split(",")) {
+                    if (notBlank(entry)) {
+                        relays.add(validateRelay(entry, ENV_RELAY));
+                    }
+                }
             }
         }
         Path tokenFile = file.tokenFile() != null ? file.tokenFile() : dataDir.resolve(DEFAULT_TOKEN_FILE_NAME);

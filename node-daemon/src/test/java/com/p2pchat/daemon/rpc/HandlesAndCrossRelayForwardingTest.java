@@ -222,6 +222,37 @@ class HandlesAndCrossRelayForwardingTest {
                 .isEqualTo(1);
     }
 
+    @Test
+    void hydrateInboundPeerProfilePopulatesHandleAndPreservesCustomRename() throws Exception {
+        String relayAddr = "/ip4/198.51.100.60/tcp/9100/p2p/12D3KooWRelayHydrate";
+        InMemoryRelayHub relay = new InMemoryRelayHub(relayAddr, PeerId.of("12D3KooWRelayHydrate"));
+        relays.put(relayAddr, relay);
+        cleanup.add(relay.discovery::close);
+
+        NatIsolatedDaemon alice = new NatIsolatedDaemon("hyd-alice", "Alice", relayAddr);
+        NatIsolatedDaemon bob = new NatIsolatedDaemon("hyd-bob", "Bob", relayAddr);
+        bob.rpc("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"identity.setHandle\",\"params\":{\"handle\":\"@bob\"}}");
+
+        // Hydrate Bob on Alice purely from Bob's signed discovery record (no contacts.add call).
+        var hydrated = alice.contactService.hydrateInboundPeerProfile(bob.peerId, null).get();
+        assertThat(hydrated).isNotNull();
+        assertThat(hydrated.displayName()).isEqualTo("Bob");
+        assertThat(hydrated.handle()).isEqualTo("bob");
+
+        String listJson = alice.rpc("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"contacts.list\"}");
+        assertThat(listJson).contains("\"displayName\":\"Bob\"").contains("\"handle\":\"@bob\"");
+
+        // User sets a custom nickname via contacts.rename; subsequent hydration must preserve it.
+        String renamed = alice.rpc(
+                "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"contacts.rename\",\"params\":{\"peerId\":\""
+                        + bob.peerId.value() + "\",\"displayName\":\"Bobby\"}}");
+        assertThat(renamed).contains("\"displayName\":\"Bobby\"").contains("\"handle\":\"@bob\"");
+
+        var afterRename = alice.contactService.hydrateInboundPeerProfile(bob.peerId, null).get();
+        assertThat(afterRename.displayName()).isEqualTo("Bobby");
+        assertThat(afterRename.handle()).isEqualTo("bob");
+    }
+
     /** Offline spooling is out of scope here: both peers stay online, so nothing is ever queued. */
     private static final class NoopRelaySpool implements RelaySpool {
         @Override
@@ -274,6 +305,7 @@ class HandlesAndCrossRelayForwardingTest {
         final PeerNetworkService net;
         final SessionManager sessionManager;
         ForeignRelayPool foreignRelayPool;
+        final ContactService contactService;
         final JsonRpcRouter router;
         final java.util.concurrent.atomic.AtomicInteger relayDialCount = new java.util.concurrent.atomic.AtomicInteger();
 
@@ -409,6 +441,7 @@ class HandlesAndCrossRelayForwardingTest {
                     System::currentTimeMillis);
             cs.setOwnPeerId(peerId);
             cleanup.add(cs);
+            this.contactService = cs;
 
             OutboxWorker outbox = new OutboxWorker(storage, sessionManager, routing, listener, cs::refreshRoute, s -> { });
             cleanup.add(outbox);

@@ -384,6 +384,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 case "contacts.add" -> handleContactsAdd(request);
                 case "contacts.resolveHandle" -> handleContactsResolveHandle(request);
                 case "contacts.list" -> handleContactsList(request);
+                case "contacts.rename" -> handleContactsRename(request);
                 case "contacts.verify" -> handleContactsVerify(request);
                 case "contacts.safetyNumber" -> handleContactsSafetyNumber(request);
                 case "contacts.block" -> handleContactsBlock(request);
@@ -799,6 +800,47 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
     private CompletableFuture<JsonRpcResponse> handleContactsList(JsonRpcRequest request) {
         return CompletableFuture.completedFuture(
                 new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactsJson(storage.listContacts())));
+    }
+
+    private CompletableFuture<JsonRpcResponse> handleContactsRename(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        if (peerId.equals(sessionManager.localPeerId())) {
+            throw new JsonRpcParamException("cannot rename this daemon's own peerId");
+        }
+        String displayName = request.requireString("displayName").trim();
+        if (displayName.isEmpty()) {
+            throw new JsonRpcParamException("\"displayName\" must not be blank");
+        }
+        if (displayName.codePointCount(0, displayName.length()) > JavaIdentityService.MAX_DISPLAY_NAME_LENGTH) {
+            throw new JsonRpcParamException("\"displayName\" is longer than "
+                    + JavaIdentityService.MAX_DISPLAY_NAME_LENGTH + " characters");
+        }
+        boolean bad = displayName.codePoints().anyMatch(cp -> {
+            int type = Character.getType(cp);
+            return type == Character.CONTROL
+                    || type == Character.LINE_SEPARATOR
+                    || type == Character.PARAGRAPH_SEPARATOR;
+        });
+        if (bad) {
+            throw new JsonRpcParamException("\"displayName\" must not contain control or line-break characters");
+        }
+
+        if (storage.getContact(peerId) != null) {
+            storage.updateContactDisplayName(peerId, displayName);
+        } else if ((routingTable != null && routingTable.get(peerId) != null)
+                || (sessionManager != null && sessionManager.hasSession(peerId))) {
+            storage.saveContact(new Contact(peerId, displayName, false, clock.getAsLong(), null));
+        } else {
+            return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                    request.id(),
+                    JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
+        }
+        if (routingTable != null && routingTable.get(peerId) != null) {
+            routingTable.upsert(new PeerRoute(peerId, null, null, displayName, null, clock.getAsLong()));
+        }
+        return CompletableFuture.completedFuture(
+                new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactJson(storage.getContact(peerId))));
     }
 
     private CompletableFuture<JsonRpcResponse> handleContactsResolveHandle(JsonRpcRequest request)

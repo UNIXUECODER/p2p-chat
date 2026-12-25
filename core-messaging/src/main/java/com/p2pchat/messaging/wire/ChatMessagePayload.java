@@ -82,7 +82,9 @@ public record ChatMessagePayload(
         String contentType,
         byte[] content,
         String replyToMessageId,
-        byte[] identityBindingSignature
+        byte[] identityBindingSignature,
+        String senderDisplayName,
+        String senderHandle
 ) implements ChatWireMessage {
 
     public static final int IDENTITY_BINDING_SIGNATURE_BYTES = 64;
@@ -97,7 +99,20 @@ public record ChatMessagePayload(
             String contentType,
             byte[] content,
             String replyToMessageId) {
-        this(messageId, senderAddress, hlcTimestamp, conversationId, contentType, content, replyToMessageId, null);
+        this(messageId, senderAddress, hlcTimestamp, conversationId, contentType, content, replyToMessageId, null, null, null);
+    }
+
+    public ChatMessagePayload(
+            String messageId,
+            String senderAddress,
+            HlcTimestamp hlcTimestamp,
+            String conversationId,
+            String contentType,
+            byte[] content,
+            String replyToMessageId,
+            byte[] identityBindingSignature) {
+        this(messageId, senderAddress, hlcTimestamp, conversationId, contentType, content, replyToMessageId,
+                identityBindingSignature, null, null);
     }
 
     public ChatMessagePayload {
@@ -121,6 +136,8 @@ public record ChatMessagePayload(
             }
             identityBindingSignature = identityBindingSignature.clone();
         }
+        senderDisplayName = (senderDisplayName != null && senderDisplayName.isBlank()) ? null : senderDisplayName;
+        senderHandle = (senderHandle != null && senderHandle.isBlank()) ? null : senderHandle;
     }
 
     @Override
@@ -143,12 +160,15 @@ public record ChatMessagePayload(
                 && Objects.equals(contentType, other.contentType)
                 && Arrays.equals(content, other.content)
                 && Objects.equals(replyToMessageId, other.replyToMessageId)
-                && Arrays.equals(identityBindingSignature, other.identityBindingSignature);
+                && Arrays.equals(identityBindingSignature, other.identityBindingSignature)
+                && Objects.equals(senderDisplayName, other.senderDisplayName)
+                && Objects.equals(senderHandle, other.senderHandle);
     }
 
     @Override
     public int hashCode() {
-        int result = Objects.hash(messageId, senderAddress, hlcTimestamp, conversationId, contentType, replyToMessageId);
+        int result = Objects.hash(messageId, senderAddress, hlcTimestamp, conversationId, contentType,
+                replyToMessageId, senderDisplayName, senderHandle);
         result = 31 * result + Arrays.hashCode(content);
         result = 31 * result + Arrays.hashCode(identityBindingSignature);
         return result;

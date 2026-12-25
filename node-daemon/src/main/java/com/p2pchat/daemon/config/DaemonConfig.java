@@ -49,7 +49,7 @@ public record DaemonConfig(
     public static final int DEFAULT_RPC_PORT = 9400;
     public static final String DEFAULT_DISPLAY_NAME = "anonymous";
     public static final long DEFAULT_MAX_ACCEPTED_FILE_SIZE_BYTES = 2L * 1024 * 1024 * 1024;
-    public static final int DEFAULT_RECORD_TTL_HOURS = 24;
+    public static final int DEFAULT_RECORD_TTL_HOURS = 168;
     public static final int DEFAULT_REFRESH_HOURS = 6;
     public static final int DEFAULT_FAILOVER_AFTER_SECONDS = 180;
 

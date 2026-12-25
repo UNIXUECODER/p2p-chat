@@ -243,4 +243,27 @@ class ChatMessageCodecTest {
         assertThat(decoded.identityBindingSignature()).isEqualTo(sig);
         assertThat(decoded).isEqualTo(msg);
     }
+
+    @Test
+    void senderProfileExtensionsRoundTripAndSanitizeMalformedValues() {
+        ChatMessagePayload msg = new ChatMessagePayload(
+                MESSAGE_ID, SENDER_ADDRESS, HLC, "conv-1", "text/plain",
+                "hi".getBytes(StandardCharsets.UTF_8), null, null, "Bob", "bob");
+
+        ChatMessagePayload decoded = (ChatMessagePayload) ChatMessageCodec.decode(ChatMessageCodec.encode(msg));
+        assertThat(decoded.senderDisplayName()).isEqualTo("Bob");
+        assertThat(decoded.senderHandle()).isEqualTo("bob");
+        assertThat(decoded).isEqualTo(msg);
+
+        ChatMessagePayload base = new ChatMessagePayload(
+                MESSAGE_ID, SENDER_ADDRESS, HLC, "conv-1", "text/plain",
+                "hi".getBytes(StandardCharsets.UTF_8), null);
+        byte[] badWire = ChatMessageCodec.encode(base, List.of(
+                new WireExtension(ChatMessageCodec.EXTENSION_SENDER_HANDLE, "bad handle!".getBytes(StandardCharsets.UTF_8)),
+                new WireExtension(ChatMessageCodec.EXTENSION_SENDER_DISPLAY_NAME, "Bob\nEvil".getBytes(StandardCharsets.UTF_8))));
+        ChatMessagePayload sanitized = (ChatMessagePayload) ChatMessageCodec.decode(badWire);
+        assertThat(sanitized.senderHandle()).isNull();
+        assertThat(sanitized.senderDisplayName()).isNull();
+        assertThat(sanitized.messageId()).isEqualTo(MESSAGE_ID);
+    }
 }

@@ -43,6 +43,7 @@ import com.p2pchat.network.RelayFrame;
 import com.p2pchat.network.RelayFrameType;
 import com.p2pchat.network.RelaySession;
 import com.p2pchat.storage.StorageService;
+import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.Conversation;
 import com.p2pchat.storage.model.ConversationType;
 import com.p2pchat.storage.model.DeliveryState;
@@ -164,6 +165,14 @@ public final class SessionManager implements AutoCloseable {
     private volatile Runnable preKeyConsumedHook;
     // F-8b: notified when a new Signal session becomes ready so OutboxWorker can flush queued messages.
     private volatile Runnable sessionEstablishedHook;
+    // Supplies this node's display name and optional @handle to embed in outbound ChatMessagePayload DR-7 extensions.
+    private volatile Supplier<LocalProfile> localProfileSupplier = () -> null;
+    // Triggered asynchronously on inbound chats/file offers so verified @handles & names hydrate in the background.
+    private volatile Consumer<PeerId> inboundPeerHydrationHook = ignored -> { };
+
+    /** Outbound sender profile carried inside encrypted ChatMessagePayload DR-7 extensions. */
+    public record LocalProfile(String displayName, String handle) {
+    }
     // F-8c / DR-10: receives relay STORED frames (F-8b outbox correlation + test hook).
     private volatile Consumer<RelayFrame> storedAckHook;
     private final AtomicLong relayTrackingSeq = new AtomicLong(1L);
@@ -207,6 +216,14 @@ public final class SessionManager implements AutoCloseable {
     /** F-8b: notified whenever a new Signal session is established (outbound or verified inbound). */
     public void setSessionEstablishedHook(Runnable sessionEstablishedHook) {
         this.sessionEstablishedHook = sessionEstablishedHook;
+    }
+
+    public void setLocalProfileSupplier(Supplier<LocalProfile> localProfileSupplier) {
+        this.localProfileSupplier = localProfileSupplier != null ? localProfileSupplier : () -> null;
+    }
+
+    public void setInboundPeerHydrationHook(Consumer<PeerId> inboundPeerHydrationHook) {
+        this.inboundPeerHydrationHook = inboundPeerHydrationHook != null ? inboundPeerHydrationHook : ignored -> { };
     }
 
     private void notifySessionEstablished() {
@@ -604,9 +621,12 @@ public final class SessionManager implements AutoCloseable {
                 byte[] chatBindingSig = !peersWithVerifiedInboundReply.contains(targetPeerId.value())
                         ? signBindingFor(targetPeerId)
                         : null;
+                LocalProfile localProfile = localProfileSupplier != null ? localProfileSupplier.get() : null;
                 ChatMessagePayload payload = new ChatMessagePayload(
                         messageId, ownAddress, timestamp, conversationId, "text/plain",
-                        content, replyToMessageId, chatBindingSig);
+                        content, replyToMessageId, chatBindingSig,
+                        localProfile != null ? localProfile.displayName() : null,
+                        localProfile != null ? localProfile.handle() : null);
                 frame = sessions.encrypt(remote, ChatMessageCodec.encode(payload));
             } catch (Exception e) {
                 SendFailureReason reason = hasCause(e, UntrustedIdentityException.class)
@@ -1243,10 +1263,12 @@ public final class SessionManager implements AutoCloseable {
                 storage.saveMessage(message);
                 return message;
             });
+            seedInboundContactProfile(sender, chat.senderDisplayName(), chat.senderHandle());
             // Only for a genuine new message, never a re-acked duplicate -- see
             // DaemonEventListener.onMessageReceived's own Javadoc: "never before" persistence,
             // and never for something the caller should already know about from the first time.
             emit(() -> listener.onMessageReceived(received));
+            triggerInboundHydration(sender);
         }
 
         // Delivery receipt, always -- for a genuine new message and for a re-acked duplicate
@@ -1274,6 +1296,7 @@ public final class SessionManager implements AutoCloseable {
             case FileOfferPayload offer -> {
                 recordInboundFallbackRouteIfUnknown(sender, offer.senderAddress());
                 fileTransferHandler.onFileOffer(sender, offer);
+                triggerInboundHydration(sender);
             }
             case FileChunkRequestPayload request -> fileTransferHandler.onFileChunkRequest(sender, request);
             case FileChunkPayload chunk -> fileTransferHandler.onFileChunk(sender, chunk);
@@ -1285,6 +1308,45 @@ public final class SessionManager implements AutoCloseable {
      * route exists yet, enabling direct/relay replies and accurate {@code connectedPeers} reporting
      * without ever overwriting an existing discovery-verified route (preserving F-6).
      */
+    private void seedInboundContactProfile(PeerId sender, String claimedDisplayName, String claimedHandle) {
+        if (storage == null || sender == null) {
+            return;
+        }
+        try {
+            Contact existing = storage.getContact(sender);
+            String candidateName = (claimedDisplayName != null && !claimedDisplayName.isBlank())
+                    ? claimedDisplayName.trim()
+                    : (claimedHandle != null && !claimedHandle.isBlank() ? "@" + claimedHandle.trim() : null);
+            long now = System.currentTimeMillis();
+            if (existing == null && candidateName != null) {
+                storage.saveContact(new Contact(sender, candidateName, false, now, null));
+                storage.upsertPeerRoute(new PeerRoute(sender, null, null, candidateName, null, now));
+            } else if (existing != null && claimedDisplayName != null && !claimedDisplayName.isBlank()) {
+                String currentName = existing.displayName();
+                if (currentName == null || currentName.isBlank()
+                        || currentName.equals(sender.value()) || currentName.startsWith("@")) {
+                    String trimmed = claimedDisplayName.trim();
+                    storage.updateContactDisplayName(sender, trimmed);
+                    storage.upsertPeerRoute(new PeerRoute(sender, null, null, trimmed, null, now));
+                }
+            }
+        } catch (RuntimeException e) {
+            log.debug("could not seed inbound contact profile for {}: {}", sender, e.getMessage());
+        }
+    }
+
+    private void triggerInboundHydration(PeerId sender) {
+        Consumer<PeerId> hook = this.inboundPeerHydrationHook;
+        if (hook == null || sender == null) {
+            return;
+        }
+        try {
+            hook.accept(sender);
+        } catch (RuntimeException e) {
+            log.debug("inbound peer hydration hook threw for {}: {}", sender, e.getMessage());
+        }
+    }
+
     private void recordInboundFallbackRouteIfUnknown(PeerId sender, String embeddedSenderAddress) {
         if (storage == null || sender == null) {
             return;
