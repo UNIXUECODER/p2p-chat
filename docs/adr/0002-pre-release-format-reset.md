@@ -49,6 +49,8 @@ Per §11 of `docs/pre-m6h-hardening-plan.md`, closing Track A / §10.5 requires 
 - **`A-3b` (`F-8c` ACK-based spool deletion & `STORED` confirmation):** Implemented and closed in this ADR.
 - **`A-3d` (`F-7a` global spool quota, per-sender spool quota, and live-path frame size ceiling) and remaining Track F items (`F-7b/c`, `F-8a/b/d`, `F-10`, `F-12`, `F-13e`):** Explicitly **deferred** past the format-break window. All of these operate node-locally or on server-side relay validation without altering any wire frame layout, codec version, or libp2p protocol ID, and can land strictly compatibly under ADR-0001 once external builds exist.
 
+> **Update (2026-12-26):** code for the deferred items above has since been added, except `F-13e`. Current status is in the hardening plan.
+
 ## Consequences
 
 - Nodes/relays built prior to this reset (`/0.1.0`, codec `v1`, `0x02`/`0x03` discovery records, un-AAD chunks) cannot communicate with post-reset binaries and fail fast (`UnsupportedProtocolVersionException` / `MALFORMED` / AEAD authentication failure). All local relay and daemon processes must be restarted on matching builds.

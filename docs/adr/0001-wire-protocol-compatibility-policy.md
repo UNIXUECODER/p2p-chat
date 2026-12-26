@@ -6,8 +6,7 @@
 
 ## Status
 
-Accepted. Partially implemented — see "Current implementation status" below for the honest gap
-check between what this document decides and what the code actually does today.
+Accepted and implemented.
 
 ## Context
 
@@ -55,38 +54,15 @@ itself may have changed, not just its content, so there's no safe partial interp
 back to the way there is for an unrecognized marker or an extra field. Refusing clearly is the
 honest response, not a stricter version of the same tolerance.
 
-## Current implementation status (honest gap check, not a separate follow-up document)
+## Current implementation status (updated 2026-12-26, from reading the code)
 
-- **Category 3 — implemented.** All four B-1 codecs throw `UnsupportedProtocolVersionException`
-  (itself an `IllegalArgumentException`, so existing broad catch sites keep working — see that
-  exception's own Javadoc) for a version mismatch. Matches this decision as written.
-
-- **Category 1 — NOT yet implemented; this is a real, tracked gap, not a rounding error.**
-  `ApplicationMessageRouter.dispatch()` currently *throws* `IllegalArgumentException` for
-  `GROUP_OP`, `PRESENCE_PING`, and any genuinely unrecognized marker — the opposite of "ignore and
-  log." Writing this ADR is what surfaced the gap: the router's own reserved-marker handling
-  predates B-2 and was written when "a marker this build doesn't implement" and "a marker that's
-  simply wrong" were still the same case in practice. They aren't anymore, now that `GROUP_OP` and
-  `PRESENCE_PING` are concretely on a roadmap (M8, presence) rather than hypothetically reserved.
-  **Deliberately not fixed in this same commit.** Changing `dispatch()`'s return contract for this
-  case (does it return `null`? A new `DispatchedMessage.Unknown` variant callers must handle in
-  every existing exhaustive `switch`, including `SessionManager`'s?) is a real design decision with
-  its own regression surface across every caller of `dispatch()`, not a one-line fix — exactly the
-  kind of change this hardening pass has been deliberately scoping tightly and testing
-  individually, not bundling into a documentation commit. Tracked as a follow-up, next in line
-  after this ADR, before M6h.
-
-- **Category 2 — not applicable yet, not a gap.** None of the four B-1 codecs have an extensible
-  "unknown trailing field" concept — they're fixed positional binary formats, not a TLV or
-  protobuf-style structure with room for forward-compatible additions. This category is written
-  down now as a commitment for *if and when* such a mechanism is added (a natural companion to any
-  future work on extensible message formats), not because it applies to today's wire formats.
+- **Category 1:** `ApplicationMessageRouter` returns `DispatchedMessage.Unknown` for reserved and unrecognized markers instead of throwing.
+- **Category 2:** extensions now exist (`WireExtensions`, added with ADR-0002) for relay and application frames.
+- **Category 3:** codecs throw `UnsupportedProtocolVersionException` on a version mismatch.
 
 ## Consequences
 
-- The next time a marker value needs handling in `ApplicationMessageRouter`, the answer is already
-  decided: recognized-but-unimplemented is a log line, not an exception. The follow-up item above
-  is that decision waiting to be executed, not re-derived.
+- A recognized but unimplemented marker is a log line, not an exception.
 - `UnsupportedProtocolVersionException`'s existence (B-1) is retroactively justified by something
   more than "the audit asked for it" — it's the concrete mechanism Category 3 of this policy
   depends on already existing before this ADR could even describe using it.

@@ -46,7 +46,7 @@ Connect clients with     : --relay /ip4/203.0.113.42/tcp/9100/p2p/12D3KooWChURXx
 ==================================================================
 ```
 
-> **Persistence:** The Docker named volume `relay_data` (`/data`) persists `identity.key` / `identity.pub`, `relay-discovery.sqlite` (all claimed `@usernames` and signed discovery records), and `relay-spool.sqlite` (offline message spool) across container rebuilds and reboots, keeping the relay's `12D3KooW...` Peer ID and registered handles permanent.
+> **Persistence:** The Docker named volume `relay_data` (`/data`) persists `identity.key` / `identity.pub`, `relay-discovery.sqlite` (all claimed `@usernames` and signed discovery records), and `relay-spool.sqlite` (offline message spool) across container rebuilds and reboots, keeping the relay's `12D3KooW...` Peer ID stable. A claimed handle is held only while its record is refreshed; after about 6 days offline it can be claimed by someone else.
 
 ---
 

@@ -1,75 +1,83 @@
-# Pre-M6H Hardening & Remediation Plan
+# Hardening Plan and Project Status
 
-> **Status:** Proposed — not yet started
->
-> **Update (M6g-5):** Phase 0 (hygiene) and Phase 1 (the four 🔴 findings — C-1 through C-4) below
-> are done and tested (see README's own M6g-5 section and `docs/M6-roadmap-and-decisions.md` for
-> the full writeup, and `docs/verification-vocabulary.md` for what "tested" means here precisely).
-> This document's own findings and reasoning are left exactly as originally written below —
-> this note records status, it doesn't edit the audit. Tracks A and B, and Phases 2 onward, are
-> still open.
->
-> **Update (M6g-6):** Track B (protocol versioning — B-1, B-2, B-3) below is also done — see
-> README's M6g-6 section and `docs/adr/0001-wire-protocol-compatibility-policy.md`. Writing B-3's
-> ADR surfaced a real gap between the policy it documents and `ApplicationMessageRouter`'s actual
-> behavior for unrecognized markers (throws; the policy says ignore+log) — recorded as a tracked
-> follow-up in the ADR itself, not fixed in the same pass, and not yet run on real hardware (see
-> the same README section for exactly what is and isn't confirmed).
->
-> **Update (Track A-1 & A-2):** Track A-1 (persistent relay session, keepalive, exponential backoff)
-> and Track A-2 (relay inbound frame handling via `handleRelayDeliveredFrame`, ADR-0001 unknown
-> marker compliance) are both complete, unit-tested (403/403 tests passing repository-wide), and
-> verified on real hardware via 3-terminal test matrix (two NAT-simulated daemons exchanging messages
-> and delivery receipts over relay). Track A-3 (relay store-and-forward spool) is next.
->
-> **Update (second-pass audit, 2026-10-02):** A second audit pass against HEAD `194da04` found
-> issues the first pass did not. Nothing above is edited; the new material is §10–§16 at the end
-> of this document. In short: **A-4 is expanded** into seven parts (§11), because the relay
-> *selection*, startup behaviour, the invite code's `d` field and publication of this node's own
-> discovery record turned out to be larger than "a config file"; **thirteen new items, Track F**
-> (§12), cover the shared-database-connection race (reproduced), ratchet thread-safety, transport
-> framing, receipt authorization, identity binding, resource bounds, delivery reliability, the
-> pre-key lifecycle, path selection, API/lifecycle defects, I/O-thread blocking, and smaller
-> defects; a **format-break window** (§10.5) batches every wire change into one coordinated
-> change; and a **decision register** (§13) lists the choices that need a human. Two stress tests
-> (F-2, F-3) are being run by the project owner; their results go in §15. §9's statement that the
-> concurrency is "correct and well-reasoned" is amended (§10.3). Track A-3 stands for its stated
-> checkpoint, with follow-ups. Track A-4 remains open.
->
-> **Update (2026-10-03):** The project owner's stress tests for F-2 and F-3 are in and recorded in
-> §15. **All three suspected defects reproduced on the real stack**: concurrent `encrypt` on one
-> session produced duplicate message counters (F-2); a 2 MiB write arrived as two 1 MiB
-> `onMessage` calls on the pinned jvm-libp2p 1.3.4 (F-3a); and 20 sequential `sendEnvelope` calls
-> left 20 open streams on *both* sender and receiver (F-3b). F-2 and F-3b lose their
-> "provisional/unconfirmed" status; F-3b is upgraded to 🔴. §15 also records six caveats about the
-> tests as run (one since resolved; notably that the F-2 tests assert nothing) and the conversion
-> each needs to become a regression test under R-5. A follow-up run on the exact production store
-> composition has since reproduced F-2 as well: 4 distinct counters across 20 frames.
->
-> **Update (2026-10-03, decisions):** DR-1…DR-9 are **accepted with amendments** and DR-10 is
-> added (§13). Review of the decisions surfaced three gaps, now folded in: **F-8b** retries could
-> multiply spooled copies (fix: relay `STORED` ack, DR-10); **F-5** needs a quarantine rule because
-> the binding arrives inside the encrypted session, possibly after the first chat message; **F-9**
-> adds a signed record `sequence` so a relay cannot replay an older record. F-6's dial policy is
-> tightened (attached-subnet rule, DNS handling) and shared with F-10b.
->
-> **Update (2026-10-03, F-1):** **F-1 is implemented** and delivered as a patch, awaiting your
-> Gradle run on the pinned versions (status under F-1). Writing its tests surfaced two further
-> failure modes on the original code: overlapping transactions *throw* at runtime, and an `Error`
-> inside a transaction *commits* partial work.
->
-> **Update (2026-12-13 / 2026-12-14 — A-4a/c/d/e, M7, F-3a/F-3b, F-9 & Transfer Hardening):**
-> `DaemonMain` (`A-4a`, `A-4c`, `A-4d`/`A-4e`), the Electron/React desktop client (`client-desktop`,
-> M7), **F-3a / F-3b** (`/0.2.0` Netty length-prefixed framing up to 2 MiB and controller/stream close
-> on both ends), and **F-9** (`PreKeyBundlePoolCodec`, `PreKeyManager` K=20 OPKs / low-water 5 /
-> 10-min cooldown / 7-day rotation / 30-day retention, `DiscoveryRecord` `0x03` with signed `sequence`
-> + `issuedAt`, `V005` `daemon_state` + `peer_routes` rollback/freshness tracking, 10-min stale
-> bundle refresh) are implemented and verified (`🧪 Tested (local run)` + multi-process Windows
-> `✅ Verified (hardware)`). Follow-up file-transfer hardening adds `<dest>.part` staging with a
-> persistent handle, SQLite WAL mode, `countReceivedChunks`, and 32-chunk windowed requests. The
-> §10.5 format-break window is **CLOSED** as of `2026-12-14` via [`ADR-0002`](adr/0002-pre-release-format-reset.md)
-> (**F-5**, **F-8c** / `DR-10`, **F-13g**, and **DR-7** implemented, tested across **640 tests, 0 failures, 4 skipped**, and **✅ Verified (hardware)** on multi-process Windows runs).
->
+## Current status (updated 2026-12-26)
+
+**This section is the only current status record.** Everything from "Original audit" down is kept as the reference for findings and designs. Status labels down there are historical.
+
+### Goal
+
+An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises below. No new features until it does. Group chat is not part of it.
+
+### The promises
+
+| # | Promise | Today |
+|:--|:--|:--|
+| 1 | A message is never silently lost, and “Delivered” only means it arrived | ❌ P1, P5 |
+| 2 | A new contact’s first message gets through | ❌ P2 |
+| 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ❌ P3, P4 |
+| 4 | Nobody can pose as a contact you have already added | Not yet checked |
+| 5 | Restarting the app or relay loses nothing | ❌ P3 |
+| 6 | A stranger cannot cheaply knock out the relay for everyone | ❌ P6 |
+
+### Broken, in the order to fix
+
+| ID | What goes wrong | How we know | Fixed when a test shows |
+|:--|:--|:--|:--|
+| P1 | The relay answers `STORED` even when it only forwarded live (`spoolId=0`). The sender stops retrying, so a message into a dead connection is lost. An undelivered message also still reads “Sent” after the 7-day expiry. (F-8c, DR-10) | Relay half reproduced; sender half read | A message to a dead link later arrives, or is shown as not delivered |
+| P2 | Used one-time keys stay in the published record until the next republish (6 hours), unless fewer than 5 remain. A sender who picks one cannot be decrypted, and retries reuse it. The F-9 test re-picks on collision, so it cannot catch this. | Read | Senders picking at random, after keys are used, all get through or recover |
+| P3 | Unfinished file transfers are not reloaded after either side restarts. The resume test re-offers the same transfer ID, which the app never does. | Read | A transfer finishes after restarting the sender, and after restarting the receiver |
+| P4 | The sender shows a file as completed once chunks are sent, before the receiver has verified it. | Read | The sender shows completed only after the receiver confirms the hash |
+| P5 | A message that fails to decrypt is logged and dropped, with no notice or repair. | Read | The failure is visible and the session recovers |
+| P6 | 50 throwaway identities fill the relay’s offline spool; honest messages are then rejected. F-7 accepted this as mitigation only. | Reproduced | Decide the limit first (below) |
+
+### Also open
+
+- An `@handle` can be claimed by someone else once its record expires (about 6 days).
+- The relay never removes per-peer `drainStates` entries, so memory only grows.
+- Electron 33.4.11 is flagged high severity by `npm audit`.
+- The README overstates privacy (the relay sees who messages whom; discovery records carry an address) and does not say that file transfer needs both people online.
+- C-5, malformed-input tests: partial.
+- C-6, threat model: not written. Add it to `architecture-spec.md` §8.
+- D-5, crash, soak and two-process end-to-end tests: partial.
+- F-13e, throughput benchmark: not done.
+
+### Original items
+
+- **Code found for them** (not re-tested in this review): A-1 to A-4, B-1 to B-3, C-1 to C-4, D-1 to D-3, D-6, F-1 to F-7, F-10 to F-12, F-13a–d, f, g. F-8 and F-9 are built too, but see P1 and P2.
+- **Partial:** C-5, D-5, Track E.
+- **Open:** C-6, F-13e.
+- **Not checkable** from a source export: D-4 (commit hygiene).
+
+### Last test results
+
+- This review (2026-12-26): desktop client typecheck, build and 24 tests passed; `core-model`, `core-identity`, `core-discovery`, `core-messaging`, `core-filetransfer` and `core-storage` had 206 tests pass and 1 skip.
+- Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
+- Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
+
+### Decisions needed from the owner
+
+1. **Relay abuse (P6):** how much resistance does the MVP need? Free identities mean it can be made costlier, not impossible.
+2. **Handles:** should a name stay reserved for its owner after they go offline, and for how long?
+
+### Not in the MVP unless the owner says so
+
+Group chat (M8), direct connections beyond the local network (NAT traversal, Phase 6), and file transfer to someone who is offline.
+
+### How to label a claim
+
+| Badge | Meaning |
+|:--|:--|
+| ✅ **Verified (hardware)** | Run on real machines with real dependencies; record the date and method |
+| 🧪 **Tested (CI)** or **(local run)** | Automated tests ran and passed |
+| 🔨 **Compiles** | Builds; nothing was executed |
+| ✍️ **Reviewed** | Read against the source; not executed |
+
+State the badge with the claim. Never upgrade a badge without the run that earns it; edit the entry and date it. If someone other than the author did the hardware check, say so.
+
+---
+
+## Original audit
+
 > **Author:** Audit pass conducted against commit `3a14054` (M6g-4)
 > **Scope:** Everything that should be done *before* M6h (`DaemonMain`), and before M7 (UI).
 >
@@ -486,7 +494,7 @@ the report, and set a floor that ratchets upward rather than a fixed target.
 ### D-3. Resolve the verification-status contradiction
 
 `README.md`'s M6g-4 section claims *"39/39 Gradle tasks green repository-wide."*
-`docs/M6g-gap-analysis-and-plan.md:368` states *"none of its new tests have actually been
+`docs/history/M6g-gap-analysis-and-plan.md:368` states *"none of its new tests have actually been
 executed."* Both cannot be true.
 
 Per the project owner: **everything through M6g-4 has been fully verified on live hardware,

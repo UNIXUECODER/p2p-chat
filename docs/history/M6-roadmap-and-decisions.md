@@ -133,7 +133,7 @@ flowchart TD
 
 #### **M6g — JSON-RPC Method Surface, Push Events & Error Vocabulary (revised)**
 
-> **Revised post-M6f:** A gap analysis (`docs/M6g-gap-analysis-and-plan.md`) revealed that M6g's original scope assumed backend capabilities that don't exist yet. M6g is split into four sub-milestones following the M6e-1/M6e-2 precedent.
+> **Revised post-M6f:** A gap analysis (`docs/history/M6g-gap-analysis-and-plan.md`) revealed that M6g's original scope assumed backend capabilities that don't exist yet. M6g is split into four sub-milestones following the M6e-1/M6e-2 precedent.
 
 ##### M6g-1 — StorageService Read-Side Expansion ✅ (Verified)
 * **Goal**: Fill the read-side gaps in `StorageService` that every `*.list` RPC method needs.
