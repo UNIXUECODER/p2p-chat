@@ -18,6 +18,9 @@ public interface ManagedPreKeyStore extends SignalProtocolStore {
     /** Count of currently unconsumed one-time EC pre-keys in storage. */
     int countPreKeys();
 
+    /** Physically deletes one-time pre-keys that were first used at or before {@code cutoffMillis}. */
+    void purgeConsumedPreKeys(long cutoffMillis);
+
     /** Physically deletes an expired Kyber pre-key and its base-key replay rows beyond retention. */
     void removeKyberPreKey(int kyberPreKeyId);
 }

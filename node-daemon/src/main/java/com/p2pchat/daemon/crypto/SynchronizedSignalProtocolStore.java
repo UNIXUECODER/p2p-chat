@@ -132,6 +132,18 @@ public final class SynchronizedSignalProtocolStore implements ManagedPreKeyStore
     }
 
     @Override
+    public void purgeConsumedPreKeys(long cutoffMillis) {
+        synchronized (lock) {
+            if (delegate instanceof ManagedPreKeyStore managed) {
+                managed.purgeConsumedPreKeys(cutoffMillis);
+                return;
+            }
+            throw new UnsupportedOperationException(
+                    "Delegate store does not implement ManagedPreKeyStore: " + delegate.getClass().getName());
+        }
+    }
+
+    @Override
     public int countPreKeys() {
         synchronized (lock) {
             if (delegate instanceof ManagedPreKeyStore managed) {

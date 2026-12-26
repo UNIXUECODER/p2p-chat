@@ -30,6 +30,7 @@ import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 class PreKeyManagerTest {
 
@@ -47,9 +48,9 @@ class PreKeyManagerTest {
         database = SqliteDatabase.openOrCreate(tempDir);
         IdentityKeyPair identity = IdentityKeyPair.generate();
         int regId = KeyHelper.generateRegistrationId(false);
-        sqliteStore = new SqliteSignalProtocolStore(database, identity, regId);
-        syncStore = new SynchronizedSignalProtocolStore(sqliteStore);
         clockMillis = new AtomicLong(1_000_000L);
+        sqliteStore = new SqliteSignalProtocolStore(database, identity, regId, clockMillis::get);
+        syncStore = new SynchronizedSignalProtocolStore(sqliteStore);
         manager = new PreKeyManager(
                 syncStore,
                 clockMillis::get,
@@ -100,9 +101,7 @@ class PreKeyManagerTest {
                     new LibsignalSecureSessionService(senderStore, senderAddress);
 
             PreKeyBundle selected = PreKeyBundleCodec.decode(poolBytes, picker);
-            while (!consumedOpks.add(selected.getPreKeyId())) {
-                selected = PreKeyBundleCodec.decode(poolBytes, picker);
-            }
+            consumedOpks.add(selected.getPreKeyId()); // may repeat, as real senders' picks can
 
             senderSessionService.establishSession(bobAddress, selected);
 
@@ -113,7 +112,37 @@ class PreKeyManagerTest {
             assertThat(new String(decrypted, StandardCharsets.UTF_8)).isEqualTo("hello-" + s);
         }
 
-        assertThat(syncStore.countPreKeys()).isEqualTo(15);
+        assertThat(syncStore.countPreKeys()).isEqualTo(20 - consumedOpks.size());
+    }
+
+    @Test
+    void aSecondSenderWhoPickedAUsedKeyGetsThroughUntilTheKeyIsPurged() throws Exception {
+        PreKeyBundle shared = PreKeyBundleCodec.decode(manager.ensurePoolReadyAndEncode(), new Random(7));
+        SignalProtocolAddress bobAddress = new SignalProtocolAddress("bob", 1);
+        LibsignalSecureSessionService bob = new LibsignalSecureSessionService(syncStore, bobAddress);
+
+        sendFirstMessage(bob, bobAddress, shared, "first");
+        assertThat(syncStore.countPreKeys()).isEqualTo(19);
+
+        clockMillis.addAndGet(Duration.ofDays(13).toMillis());
+        manager.ensurePoolReadyAndEncode();
+        sendFirstMessage(bob, bobAddress, shared, "second");
+
+        clockMillis.addAndGet(Duration.ofDays(1).toMillis());
+        manager.ensurePoolReadyAndEncode();
+        assertThatThrownBy(() -> sendFirstMessage(bob, bobAddress, shared, "third"))
+                .isInstanceOf(Exception.class);
+    }
+
+    private static void sendFirstMessage(LibsignalSecureSessionService recipient, SignalProtocolAddress recipientAddress,
+                                         PreKeyBundle bundle, String name) throws Exception {
+        SignalProtocolAddress senderAddress = new SignalProtocolAddress(name, 1);
+        LibsignalSecureSessionService sender = new LibsignalSecureSessionService(
+                new InMemorySignalProtocolStore(IdentityKeyPair.generate(), KeyHelper.generateRegistrationId(false)),
+                senderAddress);
+        sender.establishSession(recipientAddress, bundle);
+        EncryptedFrame frame = sender.encrypt(recipientAddress, name.getBytes(StandardCharsets.UTF_8));
+        assertThat(new String(recipient.decrypt(senderAddress, frame), StandardCharsets.UTF_8)).isEqualTo(name);
     }
 
     @Test

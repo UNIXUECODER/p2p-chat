@@ -72,14 +72,17 @@ class SqliteSignalProtocolStoreTest {
         }
 
         @Test
-        void removeActuallyDeletesTheRow() {
-            // The actual point of this whole milestone: a consumed one-time pre-key must be
-            // physically gone, not soft-deleted, or forward secrecy doesn't survive a restart.
+        void aUsedKeyStopsBeingPublishedButStaysLoadableUntilPurged() throws InvalidKeyIdException {
             store.storePreKey(7, newPreKey(7));
 
             store.removePreKey(7);
+            assertThat(store.countPreKeys()).isZero();
+            assertThat(store.loadPreKeys()).isEmpty();
+            assertThat(store.loadPreKey(7)).isNotNull();
 
+            store.purgeConsumedPreKeys(System.currentTimeMillis());
             assertThat(store.containsPreKey(7)).isFalse();
+            assertThatThrownBy(() -> store.loadPreKey(7)).isInstanceOf(InvalidKeyIdException.class);
         }
 
         @Test
@@ -269,7 +272,7 @@ class SqliteSignalProtocolStoreTest {
             firstStore.storeSignedPreKey(3, signedPreKey);
             firstStore.storeSession(bob, session);
             firstStore.storePreKey(7, preKey);
-            firstStore.removePreKey(7); // consumed before "restart" -- must not come back
+            firstStore.removePreKey(7); // consumed before "restart" -- must not be published again
             firstStore.saveIdentity(bob, identity);
             first.close();
 
@@ -281,7 +284,7 @@ class SqliteSignalProtocolStoreTest {
 
             assertThat(reopenedStore.containsSignedPreKey(3)).isTrue();
             assertThat(reopenedStore.containsSession(bob)).isTrue();
-            assertThat(reopenedStore.containsPreKey(7)).isFalse();
+            assertThat(reopenedStore.countPreKeys()).isZero(); // still marked used
             assertThat(reopenedStore.getIdentity(bob).serialize()).isEqualTo(identity.serialize());
 
             reopened.close();

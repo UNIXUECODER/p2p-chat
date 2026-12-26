@@ -25,6 +25,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.UUID;
+import java.util.function.LongSupplier;
 
 /**
  * M6e-1: a real, persistent {@link SignalProtocolStore}, backed by the same SQLite database
@@ -91,8 +92,16 @@ public final class SqliteSignalProtocolStore implements ManagedPreKeyStore, Prov
     private final int localRegistrationId;
     private final ThreadLocal<Integer> provisionalSaveDepth = ThreadLocal.withInitial(() -> 0);
 
+    private final LongSupplier clock;
+
     public SqliteSignalProtocolStore(SqliteDatabase database, IdentityKeyPair localIdentityKeyPair,
                                       int localRegistrationId) {
+        this(database, localIdentityKeyPair, localRegistrationId, System::currentTimeMillis);
+    }
+
+    SqliteSignalProtocolStore(SqliteDatabase database, IdentityKeyPair localIdentityKeyPair,
+                              int localRegistrationId, LongSupplier clock) {
+        this.clock = clock;
         this.database = database;
         this.localIdentityKeyPair = localIdentityKeyPair;
         this.localRegistrationId = localRegistrationId;
@@ -270,23 +279,37 @@ public final class SqliteSignalProtocolStore implements ManagedPreKeyStore, Prov
         return exists("SELECT 1 FROM signal_pre_keys WHERE prekey_id = ?", preKeyId);
     }
 
+    /**
+     * Marks the key as used: it is no longer published, but {@link #loadPreKey} still returns it,
+     * so a second sender who picked it from the same public pool can be decrypted.
+     * {@link #purgeConsumedPreKeys} deletes it after the grace period. Until then, forward secrecy
+     * for messages sent before the first reply is weaker than with an immediate delete. Replay of
+     * a captured first message is still rejected by {@link #markKyberPreKeyUsed}.
+     */
     @Override
     public void removePreKey(int preKeyId) {
-        // The actual point of this whole class, per the M6 roadmap: a consumed one-time pre-key
-        // is physically deleted, not just marked used, so it can never be replayed even from a
-        // compromised copy of this database file after the fact -- forward secrecy holding
-        // across restarts depends on this being a real DELETE, not a soft flag.
-        runUpdate("DELETE FROM signal_pre_keys WHERE prekey_id = ?", statement -> statement.setInt(1, preKeyId));
+        runUpdate("UPDATE signal_pre_keys SET consumed_at = ? WHERE prekey_id = ? AND consumed_at IS NULL",
+                statement -> {
+                    statement.setLong(1, clock.getAsLong());
+                    statement.setInt(2, preKeyId);
+                });
+    }
+
+    @Override
+    public void purgeConsumedPreKeys(long cutoffMillis) {
+        runUpdate("DELETE FROM signal_pre_keys WHERE consumed_at <= ?",
+                statement -> statement.setLong(1, cutoffMillis));
     }
 
     @Override
     public List<PreKeyRecord> loadPreKeys() {
-        return queryList("SELECT record FROM signal_pre_keys ORDER BY prekey_id ASC", PreKeyRecord::new);
+        return queryList("SELECT record FROM signal_pre_keys WHERE consumed_at IS NULL ORDER BY prekey_id ASC",
+                PreKeyRecord::new);
     }
 
     @Override
     public int countPreKeys() {
-        String sql = "SELECT COUNT(*) FROM signal_pre_keys";
+        String sql = "SELECT COUNT(*) FROM signal_pre_keys WHERE consumed_at IS NULL";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql);
              ResultSet resultSet = statement.executeQuery()) {

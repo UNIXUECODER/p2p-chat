@@ -48,6 +48,8 @@ public final class PreKeyManager {
     public static final Duration DEFAULT_RETENTION_AGE = Duration.ofDays(30);
 
     private static final int MAX_PUBLISHED_OPKS = 256;
+    /** A used one-time key is kept this long: 7 days in a sender's outbox plus 7 in the relay spool. */
+    private static final long CONSUMED_OPK_GRACE_MILLIS = Duration.ofDays(14).toMillis();
 
     private final ManagedPreKeyStore store;
     private final LongSupplier clock;
@@ -250,6 +252,7 @@ public final class PreKeyManager {
     }
 
     private void pruneExpiredKeys(long now, int activeSignedId, int activeKyberId) {
+        store.purgeConsumedPreKeys(now - CONSUMED_OPK_GRACE_MILLIS);
         for (SignedPreKeyRecord signed : store.loadSignedPreKeys()) {
             if (signed.getId() != activeSignedId && (now - signed.getTimestamp()) >= retentionAgeMillis) {
                 store.removeSignedPreKey(signed.getId());

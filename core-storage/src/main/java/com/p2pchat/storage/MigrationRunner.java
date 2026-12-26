@@ -45,7 +45,8 @@ public final class MigrationRunner {
             "V006__identity_binding.sql",
             "V007__outbox.sql",
             "V008__trust_replies_and_transfers.sql",
-            "V009__contact_handles.sql"
+            "V009__contact_handles.sql",
+            "V010__consumed_prekeys.sql"
     );
 
     private static final String DEFAULT_RESOURCE_ROOT = "/db/migration/";
