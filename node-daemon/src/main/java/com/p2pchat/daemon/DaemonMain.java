@@ -402,7 +402,7 @@ public final class DaemonMain {
             pushResource(resources, resourcesLock, publisher);
             DiscoveryPublisher publisherForHook = publisher;
             sessions.setPreKeyConsumedHook(
-                    () -> preKeyManager.maybeReplenishAfterConsume(publisherForHook::requestPublish));
+                    () -> preKeyManager.onPreKeyMessage(publisherForHook::requestPublish));
             relayManager.setOnRelayChanged(publisherForHook::requestPublish);
             relayManager.startAsync();
             publisher.start();

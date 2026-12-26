@@ -60,6 +60,7 @@ public final class PreKeyManager {
 
     private final Object lifecycleLock = new Object();
     private long lastReplenishAtMillis = Long.MIN_VALUE;
+    private int lastEncodedPreKeyCount = -1;
 
     public PreKeyManager(ManagedPreKeyStore store) {
         this(store, System::currentTimeMillis, DEFAULT_POOL_SIZE, DEFAULT_LOW_WATER_MARK,
@@ -148,7 +149,9 @@ public final class PreKeyManager {
                         activeKyber.getKeyPair().getPublicKey().serialize(),
                         activeKyber.getSignature(),
                         opkDtos);
-                return PreKeyBundlePoolCodec.encode(pool);
+                byte[] encoded = PreKeyBundlePoolCodec.encode(pool);
+                lastEncodedPreKeyCount = existingOpks.size();
+                return encoded;
             } catch (InvalidKeyException e) {
                 throw new IllegalStateException("Corrupt stored pre-key record", e);
             }
@@ -183,6 +186,22 @@ public final class PreKeyManager {
             requestPublish.run();
         }
         return replenished;
+    }
+
+    /**
+     * Run after each decrypted PreKey message. Replenishes if needed, and asks for a republish
+     * whenever the pool differs from the last encoded one, so a used key stops being advertised.
+     * A sender holding an older record can still pick a used key.
+     */
+    public void onPreKeyMessage(Runnable requestPublish) {
+        maybeReplenishAfterConsume(null);
+        boolean stale;
+        synchronized (lifecycleLock) {
+            stale = store.countPreKeys() != lastEncodedPreKeyCount;
+        }
+        if (stale) {
+            requestPublish.run();
+        }
     }
 
     private boolean canReplenish(long now) {

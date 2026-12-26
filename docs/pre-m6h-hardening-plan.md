@@ -23,7 +23,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 
 | ID | What goes wrong | How we know | Fixed when a test shows |
 |:--|:--|:--|:--|
-| P2 | Used one-time keys stay in the published record until the next republish (6 hours), unless fewer than 5 remain. A sender who picks one cannot be decrypted, and retries reuse it. The F-9 test re-picks on collision, so it cannot catch this. | Read | Senders picking at random, after keys are used, all get through or recover |
+| P2 | Two senders can pick the same one-time key; only the first can be decrypted, and the second’s retries reuse it. A used key is now republished away at once (✍️ Reviewed, awaiting test run), but senders reading the record while the recipient is offline can still collide: about 42% that at least one of five does. The F-9 tests re-pick on collision, so they cannot catch this. | Read | Senders picking at random, after keys are used, all get through |
 | P3 | Unfinished file transfers are not reloaded after either side restarts. The resume test re-offers the same transfer ID, which the app never does. | Read | A transfer finishes after restarting the sender, and after restarting the receiver |
 | P4 | The sender shows a file as completed once chunks are sent, before the receiver has verified it. | Read | The sender shows completed only after the receiver confirms the hash |
 | P5 | A message that fails to decrypt is logged and dropped, with no notice or repair. | Read | The failure is visible and the session recovers |
@@ -64,7 +64,8 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 ### Decisions needed from the owner
 
 1. **Relay abuse (P6):** how much resistance does the MVP need? Free identities mean it can be made costlier, not impossible.
-2. **Handles:** should a name stay reserved for its owner after they go offline, and for how long?
+2. **One-time keys (P2):** keep a used key for 14 days, so a second sender who picked it still gets through? It reverses the current delete-at-once rule; see P2.
+3. **Handles:** should a name stay reserved for its owner after they go offline, and for how long?
 
 ### Not in the MVP unless the owner says so
 

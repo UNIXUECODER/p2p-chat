@@ -117,6 +117,23 @@ class PreKeyManagerTest {
     }
 
     @Test
+    void aUsedOneTimeKeyTriggersExactlyOneRepublishLongBeforeTheLowWaterMark() {
+        manager.ensurePoolReadyAndEncode();
+        AtomicInteger publishRequests = new AtomicInteger();
+
+        manager.onPreKeyMessage(publishRequests::incrementAndGet);
+        assertThat(publishRequests.get()).isZero(); // nothing used
+
+        syncStore.removePreKey(syncStore.loadPreKeys().get(0).getId());
+        manager.onPreKeyMessage(publishRequests::incrementAndGet);
+        assertThat(publishRequests.get()).isEqualTo(1);
+
+        manager.ensurePoolReadyAndEncode(); // what the publisher does
+        manager.onPreKeyMessage(publishRequests::incrementAndGet);
+        assertThat(publishRequests.get()).isEqualTo(1);
+    }
+
+    @Test
     void lowWaterMarkReplenishesToPoolSizeAndCooldownRateLimitsPublishRequests() {
         manager.ensurePoolReadyAndEncode();
         assertThat(syncStore.countPreKeys()).isEqualTo(20);
