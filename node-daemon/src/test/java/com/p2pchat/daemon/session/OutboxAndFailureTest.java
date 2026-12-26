@@ -119,9 +119,10 @@ class OutboxAndFailureTest {
         assertThat(untrustedOutbox.nextAttemptAt()).isEqualTo(Long.MAX_VALUE);
         awaitCondition(() -> alice.deliveryEvents.contains(untrusted.messageId() + ":FAILED:UNTRUSTED_IDENTITY"));
 
-        // Remove the NO_SESSION_NO_BUNDLE entry so only UNTRUSTED_IDENTITY stays in outbox,
+        // Remove prior outbox entries so only UNTRUSTED_IDENTITY stays in outbox,
         // and verify automatic outbox sweeps NEVER retry UNTRUSTED_IDENTITY even on relay reconnect reschedule.
         alice.storage.deleteOutboxEntry(noBundle.messageId());
+        alice.storage.deleteOutboxEntry(pinned.messageId());
         alice.storage.rescheduleRetryableFailures(System.currentTimeMillis() + 1_000_000L);
         AtomicLong clock = new AtomicLong(System.currentTimeMillis() + 1_000_000L);
         OutboxWorker worker = new OutboxWorker(
