@@ -193,7 +193,10 @@ export function applyDeliveryStateUpdate(
       return msg;
     }
     const currentRank = deliveryStateRank(msg.state);
-    if (currentRank > targetRank) {
+    // Mirrors StorageService#expireUnconfirmed: the one permitted step down.
+    const expiredUnconfirmed =
+      msg.state === 'SENT' && newState === 'FAILED' && failureReason === 'EXPIRED';
+    if (currentRank > targetRank && !expiredUnconfirmed) {
       return msg;
     }
     if (currentRank === targetRank) {
@@ -269,7 +272,7 @@ export function describeFailureReason(reason?: string): string {
     case 'STORAGE':
       return 'Local database write error';
     case 'EXPIRED':
-      return 'Expired after 7 days in outbox';
+      return 'No delivery confirmation after 7 days';
     case 'UNREACHABLE':
       return 'Peer offline — queued in outbox for automatic retry';
     default:

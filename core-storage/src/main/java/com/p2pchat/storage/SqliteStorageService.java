@@ -425,6 +425,20 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public boolean expireUnconfirmed(String messageId) {
+        String sql = "UPDATE messages SET delivery_state = ? WHERE message_id = ? AND delivery_state = ?";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setString(1, DeliveryState.FAILED.name());
+            statement.setString(2, messageId);
+            statement.setString(3, DeliveryState.SENT.name());
+            return statement.executeUpdate() > 0;
+        } catch (SQLException e) {
+            throw new RuntimeException("Storage write failed: " + e.getMessage(), e);
+        }
+    }
+
+    @Override
     public int cancelStaleOfferedTransfers(long createdBeforeEpochMs) {
         String sql = "UPDATE file_transfers SET state = ? WHERE state = ? AND created_at < ?";
         try (SqliteDatabase.Lease lease = database.lease();

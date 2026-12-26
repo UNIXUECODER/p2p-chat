@@ -108,6 +108,19 @@ describe('monotonic delivery state updates & HLC ordering', () => {
     expect(retried[0].failureReason).toBeUndefined();
   });
 
+  it('marks an unconfirmed SENT message FAILED only on expiry, and accepts a late receipt', () => {
+    const sent: MessageDto = { ...baseMsg, state: 'SENT' };
+    expect(applyDeliveryStateUpdate([sent], 'm1', 'FAILED', 'UNREACHABLE')[0].state).toBe('SENT');
+
+    const expired = applyDeliveryStateUpdate([sent], 'm1', 'FAILED', 'EXPIRED');
+    expect(expired[0].state).toBe('FAILED');
+    expect(expired[0].failureReason).toBe('EXPIRED');
+    expect(applyDeliveryStateUpdate(expired, 'm1', 'DELIVERED')[0].state).toBe('DELIVERED');
+
+    const delivered: MessageDto = { ...baseMsg, state: 'DELIVERED' };
+    expect(applyDeliveryStateUpdate([delivered], 'm1', 'FAILED', 'EXPIRED')[0].state).toBe('DELIVERED');
+  });
+
   it('normalizes F-11c paginated history responses and legacy arrays', () => {
     const page = normalizeHistoryResponse({
       messages: [baseMsg],

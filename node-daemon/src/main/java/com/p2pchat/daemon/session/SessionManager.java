@@ -392,7 +392,10 @@ public final class SessionManager implements AutoCloseable {
         long trackingId = RelayFrame.trackingIdOfStored(frame);
         if (trackingId > 0) {
             String trackedMessageId = pendingRelaySends.remove(trackingId);
-            if (trackedMessageId != null && storage != null && !closing) {
+            // A live forward is acknowledged with spoolId 0: the relay saved nothing, so the
+            // outbox must keep its resends until the recipient's delivery receipt arrives.
+            boolean spooled = frame.spoolId() > RelayFrame.LIVE_DELIVERY_SPOOL_ID;
+            if (spooled && trackedMessageId != null && storage != null && !closing) {
                 try {
                     inboundExecutor.submit(() -> {
                         if (closing) {

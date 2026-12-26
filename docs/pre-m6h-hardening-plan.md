@@ -23,7 +23,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 
 | ID | What goes wrong | How we know | Fixed when a test shows |
 |:--|:--|:--|:--|
-| P1 | The relay answers `STORED` even when it only forwarded live (`spoolId=0`). The sender stops retrying, so a message into a dead connection is lost. An undelivered message also still reads “Sent” after the 7-day expiry. (F-8c, DR-10) | Relay half reproduced; sender half read | A message to a dead link later arrives, or is shown as not delivered |
+| P1 | Live forwards were acknowledged as `STORED` (`spoolId=0`), so the sender stopped retrying and a message into a dead connection was lost. **Fix written 2026-12-26, awaiting CI:** only a real spool ID stops retries (3 live retries, hourly), and a message with no receipt after 7 days now shows as failed. A dead link that outlasts the retries still needs a manual Retry. (F-8c, DR-10) | ✍️ Reviewed (daemon); 🧪 Tested (local run) for storage and client | `liveForwardAckKeepsResendingAndUnconfirmedMessageExpiresAsFailed` passes in CI |
 | P2 | Used one-time keys stay in the published record until the next republish (6 hours), unless fewer than 5 remain. A sender who picks one cannot be decrypted, and retries reuse it. The F-9 test re-picks on collision, so it cannot catch this. | Read | Senders picking at random, after keys are used, all get through or recover |
 | P3 | Unfinished file transfers are not reloaded after either side restarts. The resume test re-offers the same transfer ID, which the app never does. | Read | A transfer finishes after restarting the sender, and after restarting the receiver |
 | P4 | The sender shows a file as completed once chunks are sent, before the receiver has verified it. | Read | The sender shows completed only after the receiver confirms the hash |
@@ -51,6 +51,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 ### Last test results
 
 - This review (2026-12-26): desktop client typecheck, build and 24 tests passed; `core-model`, `core-identity`, `core-discovery`, `core-messaging`, `core-filetransfer` and `core-storage` had 206 tests pass and 1 skip.
+- After the P1 change: `core-storage` 64 tests and desktop client 25 tests passed.
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

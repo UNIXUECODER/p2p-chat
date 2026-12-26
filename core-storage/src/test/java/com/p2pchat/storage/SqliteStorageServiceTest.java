@@ -602,4 +602,17 @@ class SqliteStorageServiceTest {
         assertThat(updated.verified()).isTrue();
         assertThat(updated.displayName()).isEqualTo("New Name");
     }
+
+    @Test
+    void expireUnconfirmedOnlyMovesSentToFailedAndALateReceiptStillApplies() {
+        seedMessage("exp", "9000-1", new PeerId("alice"), DeliveryState.SENDING);
+        assertThat(storageService.expireUnconfirmed("exp")).isFalse();
+
+        storageService.updateDeliveryState("exp", DeliveryState.SENT);
+        assertThat(storageService.expireUnconfirmed("exp")).isTrue();
+        assertThat(storageService.expireUnconfirmed("exp")).isFalse();
+
+        assertThat(storageService.updateDeliveryState("exp", DeliveryState.DELIVERED)).isTrue();
+        assertThat(storageService.expireUnconfirmed("exp")).isFalse();
+    }
 }

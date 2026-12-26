@@ -241,7 +241,8 @@ public final class OutboxWorker implements AutoCloseable {
                     if (peer == null) {
                         throw new IllegalStateException("no target route/outbox entry for message " + messageId);
                     }
-                    entry = new OutboxEntry(messageId, peer, 0, now, null, false, 0, message.createdAt());
+                    // A manual retry starts a new expiry window; the message's age must not expire it at once.
+                    entry = new OutboxEntry(messageId, peer, 0, now, null, false, 0, now);
                     storage.saveOutboxEntry(entry);
                 }
                 PeerRoute route = resolvedRoute != null ? resolvedRoute : routingTable.get(entry.targetPeerId());
@@ -268,6 +269,10 @@ public final class OutboxWorker implements AutoCloseable {
                 if (changed) {
                     listener.onDeliveryStateChanged(entry.messageId(), DeliveryState.FAILED, expiredReason);
                 }
+            } else if (message.state() == DeliveryState.SENT && storage.expireUnconfirmed(entry.messageId())) {
+                log.accept("[outbox] no delivery receipt for message " + entry.messageId() + " to "
+                        + entry.targetPeerId() + " after " + maxAge.toDays() + " days");
+                listener.onDeliveryStateChanged(entry.messageId(), DeliveryState.FAILED, "EXPIRED");
             }
             storage.deleteOutboxEntry(entry.messageId());
             return false;

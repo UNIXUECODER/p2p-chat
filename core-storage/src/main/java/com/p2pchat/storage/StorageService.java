@@ -198,6 +198,14 @@ public interface StorageService {
     boolean updateDeliveryState(String messageId, DeliveryState newState);
 
     /**
+     * The one permitted step down in rank: {@code SENT} to {@code FAILED}, for a message whose
+     * delivery was never confirmed within the outbox lifetime. A later receipt still advances it.
+     *
+     * @return {@code true} only if the message was {@code SENT} and is now {@code FAILED}
+     */
+    boolean expireUnconfirmed(String messageId);
+
+    /**
      * F-7d: cancels every transfer still in {@code OFFERED} whose {@code created_at} is before
      * {@code createdBeforeEpochMs}, and returns how many it changed. {@code ACCEPTED},
      * {@code IN_PROGRESS}, {@code PAUSED} and finished transfers are never touched -- those are the

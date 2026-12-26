@@ -8,6 +8,7 @@ package com.p2pchat.storage.model;
  * FAILED} is declared last), so {@link Enum#ordinal()} must never be used to compare states. Use
  * {@link #rank()}: {@code SENDING < FAILED < SENT < DELIVERED < READ}. A state only ever moves to
  * a strictly higher rank; {@code SqliteStorageService} enforces that in SQL so no caller can bypass it.
+ * The single exception is {@code StorageService#expireUnconfirmed} ({@code SENT} to {@code FAILED}).
  */
 public enum DeliveryState {
     SENDING,

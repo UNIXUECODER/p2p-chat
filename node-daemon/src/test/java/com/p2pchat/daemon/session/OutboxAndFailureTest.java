@@ -350,6 +350,50 @@ class OutboxAndFailureTest {
         assertThat(alice.storage.getOutboxEntry(unconfirmedSend.messageId()).sentResends()).isEqualTo(3);
     }
 
+    @Test
+    void liveForwardAckKeepsResendingAndUnconfirmedMessageExpiresAsFailed() throws Exception {
+        NodeFixture alice = createNode("alice-live");
+        NodeFixture bob = createNode("bob-live");
+
+        // The relay forwards live (spoolId 0) into a link that never delivers.
+        alice.network.relayEchoStored.set(true);
+        alice.network.echoSpoolId.set(RelayFrame.LIVE_DELIVERY_SPOOL_ID);
+        RelaySession relaySession = new RelaySession(alice.network, RELAY_ADDR);
+        relaySession.connect();
+        alice.sessions.setRelaySessionForTesting(relaySession);
+        closeables.add(relaySession);
+
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+
+        ChatSendResult sent = alice.sessions.sendChatMessage(
+                bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "into-the-void").get(5, TimeUnit.SECONDS);
+        alice.sessions.awaitPendingInboundAndAckTasksForTesting();
+
+        OutboxEntry entry = alice.storage.getOutboxEntry(sent.messageId());
+        assertThat(entry.relayStored()).isFalse();
+        int framesAfterSend = alice.network.relayedFrames.size();
+
+        AtomicLong clock = new AtomicLong(entry.createdAt());
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                3, clock::get, msg -> { });
+        closeables.add(worker);
+
+        for (int i = 0; i < 5; i++) {
+            clock.addAndGet(Duration.ofHours(1).toMillis());
+            worker.processDueOnce();
+        }
+        assertThat(alice.network.relayedFrames).hasSize(framesAfterSend + 3);
+
+        clock.set(entry.createdAt() + Duration.ofDays(7).toMillis());
+        worker.processDueOnce();
+        assertThat(alice.storage.getOutboxEntry(sent.messageId())).isNull();
+        assertThat(alice.storage.getMessage(sent.messageId()).state()).isEqualTo(DeliveryState.FAILED);
+        assertThat(alice.deliveryEvents).contains(sent.messageId() + ":FAILED:EXPIRED");
+    }
+
     private NodeFixture createNode(String dirName) throws Exception {
         KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());
@@ -427,6 +471,8 @@ class OutboxAndFailureTest {
         private final PeerId localPeerId;
         final AtomicBoolean failDirect = new AtomicBoolean(false);
         final AtomicBoolean relayEchoStored = new AtomicBoolean(false);
+        /** Spool id in the echoed STORED; 0 is what the relay sends for a live forward. */
+        final AtomicLong echoSpoolId = new AtomicLong(42L);
         final List<byte[]> directWires = new CopyOnWriteArrayList<>();
         final List<byte[]> attemptedFailedDirectWires = new CopyOnWriteArrayList<>();
         final List<RelayFrame> relayedFrames = new CopyOnWriteArrayList<>();
@@ -458,7 +504,7 @@ class OutboxAndFailureTest {
                     if (frame.type() == RelayFrameType.FORWARD) {
                         relayedFrames.add(frame);
                         if (relayEchoStored.get()) {
-                            onEvent.onFrame(localPeerId, RelayFrame.stored(frame.peerId(), 42L, frame.spoolId()));
+                            onEvent.onFrame(localPeerId, RelayFrame.stored(frame.peerId(), echoSpoolId.get(), frame.spoolId()));
                         }
                     }
                 }
