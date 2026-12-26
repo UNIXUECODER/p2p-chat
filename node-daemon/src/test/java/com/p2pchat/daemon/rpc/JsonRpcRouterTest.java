@@ -397,6 +397,19 @@ class JsonRpcRouterTest {
         assertThat(response).contains("\"content\":\"hi there\"");
     }
 
+    @Test
+    void messagesHistoryReportsAnExpiredFailureAfterItsOutboxRowIsGone() {
+        storage.saveConversation(new com.p2pchat.storage.model.Conversation(
+                "direct-a-b", com.p2pchat.storage.model.ConversationType.DIRECT, "12D3KooWOther", 1L));
+        storage.saveMessage(new Message("m-2", "direct-a-b", PeerId.of(OWN_PEER_ID), DeviceId.DEFAULT,
+                "hlc-2", "text/plain", "never confirmed".getBytes(StandardCharsets.UTF_8), DeliveryState.FAILED, 10L));
+
+        String response = send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"messages.history\",\"params\":"
+                + "{\"conversationId\":\"direct-a-b\"}}");
+
+        assertThat(response).contains("\"failureReason\":\"EXPIRED\"");
+    }
+
     // ==================================================================== files.accept
 
     @Test

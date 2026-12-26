@@ -38,6 +38,7 @@ import com.p2pchat.model.security.VaultLockedException;
 import com.p2pchat.network.PeerNetworkService;
 import com.p2pchat.network.PeerPathTracker;
 import com.p2pchat.storage.StorageService;
+import com.p2pchat.storage.model.OutboxEntry;
 import com.p2pchat.storage.model.Contact;
 import com.p2pchat.storage.model.Conversation;
 import com.p2pchat.storage.model.ConversationType;
@@ -1269,7 +1270,19 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         }
         MessageHistoryPage page = storage.queryMessagesBefore(conversationId, before, limit);
         return CompletableFuture.completedFuture(new JsonRpcResponse.Success(
-                request.id(), RpcJsonMapper.messagesHistoryJson(page.messages(), page.nextBefore())));
+                request.id(), RpcJsonMapper.messagesHistoryJson(page.messages(), page.nextBefore(), this::storedFailureReason)));
+    }
+
+    /**
+     * Why a FAILED message failed. The outbox row holds the last error until it is removed, and a
+     * FAILED message loses its row only when it expires.
+     */
+    private String storedFailureReason(Message message) {
+        if (message.state() != DeliveryState.FAILED) {
+            return null;
+        }
+        OutboxEntry entry = storage.getOutboxEntry(message.messageId());
+        return entry == null ? "EXPIRED" : entry.lastError();
     }
 
     private CompletableFuture<JsonRpcResponse> handleFilesSend(JsonRpcRequest request)

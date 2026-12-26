@@ -566,7 +566,7 @@ public final class SessionManager implements AutoCloseable {
                     }
                     safeUpdateDeliveryState(messageId, DeliveryState.SENT);
                     safeUpdateOutboxAttempt(
-                            messageId, 1, now + OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL.toMillis(), null, 0);
+                            messageId, 1, now + OutboxWorker.DEFAULT_SENT_RESEND_DELAYS.get(0).toMillis(), null, 0);
                     return new ChatSendResult(messageId, outcome.status());
                 });
     }

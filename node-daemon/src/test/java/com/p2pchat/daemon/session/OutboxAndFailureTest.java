@@ -126,7 +126,7 @@ class OutboxAndFailureTest {
         AtomicLong clock = new AtomicLong(System.currentTimeMillis() + 1_000_000L);
         OutboxWorker worker = new OutboxWorker(
                 alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
-                Duration.ofSeconds(10), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                Duration.ofSeconds(10), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
                 3, clock::get, msg -> { });
         closeables.add(worker);
         assertThat(worker.processDueOnce()).isZero();
@@ -196,7 +196,7 @@ class OutboxAndFailureTest {
         AtomicLong clock = new AtomicLong(t0);
         OutboxWorker worker = new OutboxWorker(
                 alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
-                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
                 3, clock::get, msg -> { });
         closeables.add(worker);
         worker.start();
@@ -270,7 +270,7 @@ class OutboxAndFailureTest {
         AtomicLong clock = new AtomicLong(System.currentTimeMillis() + 10_000L);
         OutboxWorker worker = new OutboxWorker(
                 alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
-                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
                 3, clock::get, msg -> { });
         closeables.add(worker);
 
@@ -320,7 +320,7 @@ class OutboxAndFailureTest {
         AtomicLong clock = new AtomicLong(storedOutbox.createdAt());
         OutboxWorker worker = new OutboxWorker(
                 alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
-                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
                 3, clock::get, msg -> { });
         closeables.add(worker);
 
@@ -343,7 +343,7 @@ class OutboxAndFailureTest {
         clock.set(alice.storage.getOutboxEntry(unconfirmedSend.messageId()).createdAt());
 
         for (int i = 0; i < 5; i++) {
-            clock.addAndGet(Duration.ofHours(1).toMillis());
+            clock.addAndGet(Duration.ofHours(3).toMillis());
             worker.processDueOnce();
         }
         assertThat(alice.network.relayedFrames).hasSize(countAfterInitial + 3);
@@ -377,14 +377,23 @@ class OutboxAndFailureTest {
         AtomicLong clock = new AtomicLong(entry.createdAt());
         OutboxWorker worker = new OutboxWorker(
                 alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
-                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_INTERVAL,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
                 3, clock::get, msg -> { });
         closeables.add(worker);
 
-        for (int i = 0; i < 5; i++) {
-            clock.addAndGet(Duration.ofHours(1).toMillis());
-            worker.processDueOnce();
-        }
+        // Resends come 2 min, then 15 min, then 3 h apart, and then stop.
+        clock.set(entry.nextAttemptAt());
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(sent.messageId()).nextAttemptAt())
+                .isEqualTo(clock.get() + Duration.ofMinutes(15).toMillis());
+        clock.addAndGet(Duration.ofMinutes(15).toMillis());
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        assertThat(alice.storage.getOutboxEntry(sent.messageId()).nextAttemptAt())
+                .isEqualTo(clock.get() + Duration.ofHours(3).toMillis());
+        clock.addAndGet(Duration.ofHours(3).toMillis());
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        clock.addAndGet(Duration.ofHours(3).toMillis());
+        assertThat(worker.processDueOnce()).isZero();
         assertThat(alice.network.relayedFrames).hasSize(framesAfterSend + 3);
 
         clock.set(entry.createdAt() + Duration.ofDays(7).toMillis());

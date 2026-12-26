@@ -57,7 +57,13 @@ public final class OutboxWorker implements AutoCloseable {
 
     public static final Duration DEFAULT_POLL_INTERVAL = Duration.ofSeconds(2);
     public static final Duration DEFAULT_MAX_AGE = Duration.ofDays(7);
-    public static final Duration DEFAULT_SENT_RESEND_INTERVAL = Duration.ofHours(1);
+    /**
+     * Waits before each resend of a sent but unconfirmed message; the last entry repeats. The
+     * first comes after a recipient whose link dropped has had time to reconnect (60 s keepalive
+     * plus 10 s pong timeout).
+     */
+    public static final List<Duration> DEFAULT_SENT_RESEND_DELAYS =
+            List.of(Duration.ofMinutes(2), Duration.ofMinutes(15), Duration.ofHours(3));
     public static final int DEFAULT_MAX_UNCONFIRMED_SENT_RESENDS = 3;
 
     private static final int DUE_BATCH_LIMIT = 50;
@@ -69,7 +75,7 @@ public final class OutboxWorker implements AutoCloseable {
     private final BundleRefresher bundleRefresher;
     private final Duration pollInterval;
     private final Duration maxAge;
-    private final Duration sentResendInterval;
+    private final List<Duration> sentResendDelays;
     private final int maxUnconfirmedSentResends;
     private final LongSupplier clock;
     private final Consumer<String> log;
@@ -87,7 +93,7 @@ public final class OutboxWorker implements AutoCloseable {
                         BundleRefresher bundleRefresher,
                         Consumer<String> log) {
         this(storage, sessionManager, routingTable, listener, bundleRefresher,
-                DEFAULT_POLL_INTERVAL, DEFAULT_MAX_AGE, DEFAULT_SENT_RESEND_INTERVAL,
+                DEFAULT_POLL_INTERVAL, DEFAULT_MAX_AGE, DEFAULT_SENT_RESEND_DELAYS,
                 DEFAULT_MAX_UNCONFIRMED_SENT_RESENDS, System::currentTimeMillis, log);
     }
 
@@ -98,7 +104,7 @@ public final class OutboxWorker implements AutoCloseable {
                         BundleRefresher bundleRefresher,
                         Duration pollInterval,
                         Duration maxAge,
-                        Duration sentResendInterval,
+                        List<Duration> sentResendDelays,
                         int maxUnconfirmedSentResends,
                         LongSupplier clock,
                         Consumer<String> log) {
@@ -109,7 +115,10 @@ public final class OutboxWorker implements AutoCloseable {
         this.bundleRefresher = bundleRefresher;
         this.pollInterval = Objects.requireNonNull(pollInterval, "pollInterval must not be null");
         this.maxAge = Objects.requireNonNull(maxAge, "maxAge must not be null");
-        this.sentResendInterval = Objects.requireNonNull(sentResendInterval, "sentResendInterval must not be null");
+        this.sentResendDelays = List.copyOf(Objects.requireNonNull(sentResendDelays, "sentResendDelays must not be null"));
+        if (this.sentResendDelays.isEmpty()) {
+            throw new IllegalArgumentException("sentResendDelays must not be empty");
+        }
         if (maxUnconfirmedSentResends < 0) {
             throw new IllegalArgumentException("maxUnconfirmedSentResends must be non-negative");
         }
@@ -130,6 +139,10 @@ public final class OutboxWorker implements AutoCloseable {
             return THIRD_RETRY_DELAY_MS;
         }
         return MAX_RETRY_BACKOFF_MS;
+    }
+
+    private long sentResendDelayMillis(int resendsSoFar) {
+        return sentResendDelays.get(Math.min(resendsSoFar, sentResendDelays.size() - 1)).toMillis();
     }
 
     public synchronized void start() {
@@ -340,7 +353,7 @@ public final class OutboxWorker implements AutoCloseable {
         if (sendOutcome.status() != ConnectivityStatus.UNREACHABLE) {
             boolean stateChanged = storage.updateDeliveryState(entry.messageId(), DeliveryState.SENT);
             int nextSentResends = isSentState ? entry.sentResends() + 1 : entry.sentResends();
-            long nextAttempt = finishNow + sentResendInterval.toMillis();
+            long nextAttempt = finishNow + sentResendDelayMillis(nextSentResends);
             storage.updateOutboxAttempt(entry.messageId(), entry.attempts() + 1, nextAttempt, null, nextSentResends);
             if (stateChanged) {
                 listener.onDeliveryStateChanged(entry.messageId(), DeliveryState.SENT);
@@ -356,7 +369,7 @@ public final class OutboxWorker implements AutoCloseable {
             int nextSentResends = entry.sentResends() + 1;
             long nextAt = nextSentResends >= maxUnconfirmedSentResends
                     ? entry.createdAt() + maxAge.toMillis()
-                    : finishNow + sentResendInterval.toMillis();
+                    : finishNow + sentResendDelayMillis(nextSentResends);
             storage.updateOutboxAttempt(entry.messageId(), entry.attempts() + 1, nextAt, reason.name(), nextSentResends);
             return new ChatSendResult(entry.messageId(), ConnectivityStatus.UNREACHABLE, reason.name());
         }

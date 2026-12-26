@@ -19,6 +19,7 @@ import com.p2pchat.storage.model.TransferState;
 import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
+import java.util.function.Function;
 
 /**
  * M6g-4: maps this project's domain records onto the JSON shapes {@code
@@ -130,6 +131,14 @@ final class RpcJsonMapper {
 
     /** See class Javadoc for why the JSON key is {@code content}, not {@code plaintext}. */
     static JsonObject messageJson(Message message) {
+        return messageBuilder(message).build();
+    }
+
+    private static JsonObject messageJson(Message message, String failureReason) {
+        return messageBuilder(message).put("failureReason", failureReason).build();
+    }
+
+    private static JsonObject.Builder messageBuilder(Message message) {
         return JsonObject.builder()
                 .put("messageId", message.messageId())
                 .put("conversationId", message.conversationId())
@@ -141,8 +150,7 @@ final class RpcJsonMapper {
                 .put("state", message.state().name())
                 .put("replyToMessageId", message.replyToMessageId() == null
                         ? JsonNull.INSTANCE : new JsonString(message.replyToMessageId()))
-                .put("createdAt", message.createdAt())
-                .build();
+                .put("createdAt", message.createdAt());
     }
 
     static JsonObject blockedPeerJson(BlockedPeer blocked) {
@@ -184,18 +192,16 @@ final class RpcJsonMapper {
                 .build();
     }
 
-    static JsonArray messagesJson(List<Message> messages) {
-        JsonArray.Builder builder = JsonArray.builder();
-        for (Message message : messages) {
-            builder.add(messageJson(message));
-        }
-        return builder.build();
-    }
-
     /** F-11c: paginated history envelope containing ascending messages and optional {@code nextBefore}. */
-    static JsonObject messagesHistoryJson(List<Message> messages, String nextBefore) {
+    static JsonObject messagesHistoryJson(List<Message> messages, String nextBefore,
+                                          Function<Message, String> failureReason) {
+        JsonArray.Builder items = JsonArray.builder();
+        for (Message message : messages) {
+            String reason = failureReason.apply(message);
+            items.add(reason == null ? messageJson(message) : messageJson(message, reason));
+        }
         return JsonObject.builder()
-                .put("messages", messagesJson(messages))
+                .put("messages", items.build())
                 .put("nextBefore", nextBefore == null ? JsonNull.INSTANCE : new JsonString(nextBefore))
                 .build();
     }
