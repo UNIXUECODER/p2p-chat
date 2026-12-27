@@ -221,6 +221,12 @@ public interface StorageService {
      */
     void saveTransferKey(String transferId, byte[] fileKey, String peerAddress);
 
+    /**
+     * Makes every unconfirmed message to {@code peerId} due again, including ones the relay held
+     * and ones out of resends, because the peer has asked for them. Untrusted-identity rows stay parked.
+     */
+    int wakeOutboxForResend(PeerId peerId, long dueAtMillis);
+
     /** Transfers that still hold a key and are neither completed nor cancelled. */
     List<com.p2pchat.storage.model.ResumableTransfer> resumableTransfers();
 

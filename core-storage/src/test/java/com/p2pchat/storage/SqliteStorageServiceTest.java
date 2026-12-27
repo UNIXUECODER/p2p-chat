@@ -636,4 +636,24 @@ class SqliteStorageServiceTest {
                 .isEqualTo(com.p2pchat.storage.model.TransferState.COMPLETED);
         assertThat(storageService.getFileTransfer("nope")).isNull();
     }
+
+    @Test
+    void wakingForAResendReachesHeldAndExhaustedRowsButNotUntrustedOnes() {
+        PeerId bob = new PeerId("bob");
+        for (String id : java.util.List.of("held", "exhausted", "untrusted", "other-peer")) {
+            seedMessage(id, "9000-" + id, new PeerId("alice"), DeliveryState.SENT);
+            storageService.saveOutboxEntry(new com.p2pchat.storage.model.OutboxEntry(
+                    id, id.equals("other-peer") ? new PeerId("carol") : bob, 1, 999_999L,
+                    id.equals("untrusted") ? "UNTRUSTED_IDENTITY" : null, false, 3, 1L));
+        }
+        storageService.markOutboxRelayStored("held");
+
+        assertThat(storageService.wakeOutboxForResend(bob, 5L)).isEqualTo(2);
+
+        assertThat(storageService.getOutboxEntry("held").relayStored()).isFalse();
+        assertThat(storageService.getOutboxEntry("held").nextAttemptAt()).isEqualTo(5L);
+        assertThat(storageService.getOutboxEntry("exhausted").sentResends()).isZero();
+        assertThat(storageService.getOutboxEntry("untrusted").nextAttemptAt()).isEqualTo(999_999L);
+        assertThat(storageService.getOutboxEntry("other-peer").nextAttemptAt()).isEqualTo(999_999L);
+    }
 }

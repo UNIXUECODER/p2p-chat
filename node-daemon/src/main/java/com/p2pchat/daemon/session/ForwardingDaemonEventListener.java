@@ -73,4 +73,9 @@ public final class ForwardingDaemonEventListener implements DaemonEventListener 
     public void onPeerIdentityChanged(PeerId peer, String direction) {
         delegate.onPeerIdentityChanged(peer, direction);
     }
+
+    @Override
+    public void onMessageUnreadable(PeerId peer) {
+        delegate.onMessageUnreadable(peer);
+    }
 }

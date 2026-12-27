@@ -433,6 +433,20 @@ public final class DaemonMain {
         outboxRef.set(outboxWorker);
         pushResource(resources, resourcesLock, outboxWorker);
         sessions.setSessionEstablishedHook(outboxWorker::triggerNow);
+        sessions.setResendRequestedHook(outboxWorker::triggerNow);
+        sessions.setRepairTargetLookup(peer -> contactService.refreshRoute(peer).thenApply(route -> {
+            if (route == null || route.preKeyBundle() == null) {
+                return null;
+            }
+            try {
+                return new SessionManager.RepairTarget(
+                        com.p2pchat.crypto.PreKeyBundleCodec.decode(
+                                route.preKeyBundle(), new java.security.SecureRandom()),
+                        route.directMultiaddr(), route.relayMultiaddr());
+            } catch (org.signal.libsignal.protocol.InvalidKeyException e) {
+                throw new java.util.concurrent.CompletionException(e);
+            }
+        }));
         outboxWorker.start();
         if (sessions.isRelayConnected()) {
             outboxWorker.onRelayConnected();

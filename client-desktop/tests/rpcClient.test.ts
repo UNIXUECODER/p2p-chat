@@ -153,6 +153,13 @@ describe('DaemonRpcClient', () => {
     client.close();
   });
 
+  it('parses event.message.unreadable', () => {
+    expect(parseDaemonEvent('event.message.unreadable', { peerId: '12D3KooWAlice' })).toEqual({
+      event: 'message.unreadable',
+      payload: { peerId: '12D3KooWAlice' }
+    });
+  });
+
   it('parses event.security.identityChanged and LOCKED network.statusChanged events', () => {
     const idChanged = parseDaemonEvent('event.security.identityChanged', {
       peerId: '12D3KooWBob',

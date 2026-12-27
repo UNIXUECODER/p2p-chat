@@ -75,6 +75,10 @@ public interface DaemonEventListener {
     default void onPeerIdentityChanged(PeerId peer, String direction) {
     }
 
+    /** Fires when a message from {@code peer} could not be decrypted; at most hourly per peer. */
+    default void onMessageUnreadable(PeerId peer) {
+    }
+
     /** A listener that does nothing — for callers (tests, or a daemon run with no RPC layer attached yet) that don't need one. */
     DaemonEventListener NONE = new DaemonEventListener() {
     };

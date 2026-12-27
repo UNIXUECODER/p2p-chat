@@ -258,6 +258,7 @@ export default function App() {
   const [conversations, setConversations] = useState<ConversationDto[]>([]);
   const [blockedPeers, setBlockedPeers] = useState<BlockedPeerDto[]>([]);
   const [untrustedPeers, setUntrustedPeers] = useState<Record<string, boolean>>({});
+  const [unreadablePeers, setUnreadablePeers] = useState<string[]>([]);
   const [selectedConversationId, setSelectedConversationId] = useState<string | null>(null);
   const [messagesByConv, setMessagesByConv] = useState<Record<string, MessageDto[]>>({});
   const [nextBeforeByConv, setNextBeforeByConv] = useState<Record<string, string | null>>({});
@@ -318,6 +319,7 @@ export default function App() {
     setConversations([]);
     setBlockedPeers([]);
     setUntrustedPeers({});
+    setUnreadablePeers([]);
     setSelectedConversationId(null);
     setMessagesByConv({});
     setNextBeforeByConv({});
@@ -719,6 +721,14 @@ export default function App() {
             }
             return changed ? updated : prev;
           });
+          break;
+        }
+
+        case 'message.unreadable': {
+          const { peerId } = evt.payload;
+          if (peerId) {
+            setUnreadablePeers((prev) => (prev.includes(peerId) ? prev : [...prev, peerId]));
+          }
           break;
         }
 
@@ -1599,6 +1609,23 @@ export default function App() {
             </button>
           </div>
         )}
+
+        {unreadablePeers.map((peerId) => (
+          <div className="banner-bar warn" key={peerId}>
+            <span>
+              A message from{' '}
+              {contacts.find((c) => c.peerId === peerId)?.displayName || `${peerId.slice(0, 12)}…`}{' '}
+              couldn’t be read. The app is trying to get it sent again.
+            </span>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => setUnreadablePeers((prev) => prev.filter((id) => id !== peerId))}
+            >
+              Dismiss
+            </button>
+          </div>
+        ))}
 
         {activePeerUntrusted && activeThread?.peerId && (
           <div className="banner-bar danger">

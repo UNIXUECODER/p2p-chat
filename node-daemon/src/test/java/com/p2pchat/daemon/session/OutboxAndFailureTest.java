@@ -50,6 +50,8 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -430,6 +432,63 @@ class OutboxAndFailureTest {
                 bob.peerId, null, RELAY_ADDR, conv, new HlcTimestamp(9001L, 1, bob.peerId.value()).toString())
                 .get(5, TimeUnit.SECONDS);
         assertThat(alice.network.relayedFrames).hasSize(before + 1);
+    }
+
+    @Test
+    void anUnreadableMessageRepairsTheSessionAndIsResent() throws Exception {
+        NodeFixture alice = createNode("alice-repair");
+        NodeFixture bob = createNode("bob-repair");
+        for (NodeFixture node : List.of(alice, bob)) {
+            RelaySession relay = new RelaySession(node.network, RELAY_ADDR);
+            relay.connect();
+            node.sessions.setRelaySessionForTesting(relay);
+            closeables.add(relay);
+            node.network.failDirect.set(true); // everything goes by relay, where deliver() can see it
+        }
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+        bob.routingTable.upsert(new PeerRoute(alice.peerId, null, RELAY_ADDR, "Alice", null, 10L));
+        PreKeyBundle alicesBundle = alice.firstBundle();
+        bob.sessions.setRepairTargetLookup(peer -> CompletableFuture.completedFuture(
+                new SessionManager.RepairTarget(alicesBundle, null, RELAY_ADDR)));
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        AtomicInteger toBob = new AtomicInteger();
+        AtomicInteger toAlice = new AtomicInteger();
+
+        alice.sessions.sendChatMessage(bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "one")
+                .get(5, TimeUnit.SECONDS);
+        deliver(alice, bob, toBob);
+        deliver(bob, alice, toAlice); // handshake response and receipt: Alice's session is now acknowledged
+
+        bob.signalStore.deleteAllSessions(alice.peerId.value()); // Bob loses the session
+        ChatSendResult lost = alice.sessions
+                .sendChatMessage(bob.peerId, null, RELAY_ADDR, null, conv, "two").get(5, TimeUnit.SECONDS);
+        int bobFrames = bob.network.relayedFrames.size();
+        deliver(alice, bob, toBob);
+        assertThat(bob.receivedMessageIds).doesNotContain(lost.messageId());
+
+        awaitCondition(() -> bob.network.relayedFrames.size() > bobFrames); // the resend request
+        deliver(bob, alice, toAlice);
+        OutboxWorker worker = new OutboxWorker(
+                alice.storage, alice.sessions, alice.routingTable, alice.listener, null,
+                Duration.ofHours(1), OutboxWorker.DEFAULT_MAX_AGE, OutboxWorker.DEFAULT_SENT_RESEND_DELAYS,
+                3, () -> System.currentTimeMillis() + 1, msg -> { });
+        closeables.add(worker);
+        worker.processDueOnce();
+        deliver(alice, bob, toBob);
+
+        assertThat(bob.receivedMessageIds).contains(lost.messageId());
+    }
+
+    /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */
+    private static void deliver(NodeFixture from, NodeFixture to, AtomicInteger cursor) throws Exception {
+        from.sessions.awaitPendingInboundAndAckTasksForTesting();
+        while (cursor.get() < from.network.relayedFrames.size()) {
+            RelayFrame frame = from.network.relayedFrames.get(cursor.getAndIncrement());
+            if (frame.type() == RelayFrameType.FORWARD) {
+                to.sessions.submitInboundEnvelopeForTesting(from.peerId, frame.payload()).get(5, TimeUnit.SECONDS);
+            }
+        }
+        to.sessions.awaitPendingInboundAndAckTasksForTesting();
     }
 
     private NodeFixture createNode(String dirName) throws Exception {

@@ -996,6 +996,20 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public int wakeOutboxForResend(PeerId peerId, long dueAtMillis) {
+        String sql = "UPDATE outbox SET next_attempt_at = ?, relay_stored = 0, sent_resends = 0, last_error = NULL " +
+                "WHERE target_peer_id = ? AND (last_error IS NULL OR last_error <> 'UNTRUSTED_IDENTITY')";
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql)) {
+            statement.setLong(1, dueAtMillis);
+            statement.setString(2, peerId.value());
+            return statement.executeUpdate();
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to wake outbox entries for " + peerId, e);
+        }
+    }
+
+    @Override
     public int rescheduleAllOutboxForPeer(PeerId targetPeerId, long dueAtMillis) {
         String sql = "UPDATE outbox SET next_attempt_at = ?, last_error = NULL " +
                 "WHERE target_peer_id = ? " +

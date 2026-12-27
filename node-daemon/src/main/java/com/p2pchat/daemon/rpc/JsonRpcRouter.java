@@ -1624,4 +1624,9 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 .build();
         broadcastEvent("event.security.identityChanged", params);
     }
+
+    @Override
+    public void onMessageUnreadable(PeerId peer) {
+        broadcastEvent("event.message.unreadable", JsonObject.builder().put("peerId", peer.value()).build());
+    }
 }

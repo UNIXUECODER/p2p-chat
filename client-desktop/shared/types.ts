@@ -219,6 +219,7 @@ export type DaemonEvent =
       };
     }
   | { event: 'network.statusChanged'; payload: NetworkStatusDto }
+  | { event: 'message.unreadable'; payload: { peerId: string } }
   | {
       event: 'security.identityChanged';
       payload: { peerId: string; direction: string };

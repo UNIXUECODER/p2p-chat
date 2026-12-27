@@ -110,6 +110,9 @@ public final class SessionManager implements AutoCloseable {
 
     private final PeerNetworkService network;
     private final StorageService storage;
+    private final SessionRepair sessionRepair;
+    private volatile Function<PeerId, CompletableFuture<RepairTarget>> repairTargetLookup;
+    private volatile Runnable resendRequestedHook;
     private final SignalProtocolStore signalStore;
     private final FileTransferHandler fileTransferHandler;
     private final DaemonEventListener listener;
@@ -191,6 +194,7 @@ public final class SessionManager implements AutoCloseable {
                            FileTransferHandler fileTransferHandler, DaemonEventListener listener) {
         this.network = network;
         this.storage = storage;
+        this.sessionRepair = storage != null ? new SessionRepair(storage, System::currentTimeMillis) : null;
         this.signalStore = signalStore;
         this.fileTransferHandler = fileTransferHandler;
         this.listener = listener;
@@ -207,6 +211,20 @@ public final class SessionManager implements AutoCloseable {
                 this.inboundExecutor,
                 DEFAULT_QUARANTINE_TTL,
                 DEFAULT_MAX_QUARANTINED_MESSAGES_PER_PEER);
+    }
+
+    /** What is needed to start a fresh session with a peer whose message could not be read. */
+    public record RepairTarget(PreKeyBundle bundle, String directMultiaddr, String relayMultiaddr) {
+    }
+
+    /** Fetches the peer's current published pre-key bundle; may complete with {@code null}. */
+    public void setRepairTargetLookup(Function<PeerId, CompletableFuture<RepairTarget>> lookup) {
+        this.repairTargetLookup = lookup;
+    }
+
+    /** Runs after a peer's resend request has made queued messages due. */
+    public void setResendRequestedHook(Runnable hook) {
+        this.resendRequestedHook = hook;
     }
 
     public void setPreKeyConsumedHook(Runnable preKeyConsumedHook) {
@@ -1030,6 +1048,9 @@ public final class SessionManager implements AutoCloseable {
                 emit(() -> listener.onPeerIdentityChanged(sender, "INBOUND"));
             }
             log.warn("failed to process inbound envelope from {}", sender, e);
+            if (!closing && sessionRepair != null && !hasSqlCause(e) && SessionRepair.isUnreadable(e)) {
+                repairUnreadableSession(sender);
+            }
             if (!closing && !hasSqlCause(e)) {
                 // F-8c: definitively malformed/corrupt/duplicate crypto or wire bytes never recover
                 // on retry, so acknowledge spooled copy terminally. Transient SQL/shutdown errors do not ACK.
@@ -1127,6 +1148,78 @@ public final class SessionManager implements AutoCloseable {
      * works — the same testable-seam approach M6b (fake network) and M6e-1 (real SQLite, fake
      * crypto) already established.
      */
+    /**
+     * The message itself cannot be recovered here (its ID is inside the ciphertext), so tell the
+     * user, start a fresh session and ask the sender to resend what we have not confirmed.
+     */
+    private void repairUnreadableSession(PeerId sender) {
+        if (sessionRepair.tryAcquire("notice", sender, SessionRepair.REPAIR_COOLDOWN)) {
+            emit(() -> listener.onMessageUnreadable(sender));
+        }
+        Function<PeerId, CompletableFuture<RepairTarget>> lookup = repairTargetLookup;
+        if (lookup == null || !sessionRepair.tryAcquire("repair", sender, SessionRepair.REPAIR_COOLDOWN)) {
+            return;
+        }
+        CompletableFuture<RepairTarget> pending;
+        try {
+            pending = lookup.apply(sender);
+        } catch (RuntimeException e) {
+            pending = CompletableFuture.failedFuture(e);
+        }
+        pending.whenCompleteAsync((target, error) -> {
+            if (closing) {
+                return;
+            }
+            if (target == null) {
+                log.warn("could not fetch a pre-key bundle to repair the session with {}", sender, error);
+                sessionRepair.release("repair", sender);
+                return;
+            }
+            sendResendRequest(sender, target);
+        }, inboundExecutor);
+    }
+
+    private void sendResendRequest(PeerId peer, RepairTarget target) {
+        SignalProtocolAddress remote = new SignalProtocolAddress(peer.value(), 1);
+        try {
+            EncryptedFrame frame;
+            synchronized (cryptoLockFor(peer.value())) {
+                // A new session is started over the old one, not after deleting it: the pinned
+                // identity is still enforced, and messages in flight under the old one stay readable.
+                sessions.establishSession(remote, target.bundle());
+                Set<String> capabilities = new java.util.HashSet<>(SUPPORTED_CAPABILITIES);
+                capabilities.add(SessionRepair.RESEND_CAPABILITY);
+                frame = sessions.encrypt(remote, HandshakeMessageCodec.encode(
+                        new HandshakeInitPayload(ownAddress, capabilities, signBindingFor(peer))));
+            }
+            String direct = preferredInboundDialAddress(peer, target.directMultiaddr(), "session repair");
+            String relay = target.relayMultiaddr() != null ? target.relayMultiaddr() : lookupRelayMultiaddr(peer);
+            sendEncryptedHandshakeFrame(peer.value(), direct, relay, frame).whenComplete((status, error) -> {
+                if (error != null || status == ConnectivityStatus.UNREACHABLE) {
+                    sessionRepair.release("repair", peer); // the next unreadable message tries again
+                }
+            });
+        } catch (Exception e) {
+            if (hasCause(e, UntrustedIdentityException.class)) {
+                emit(() -> listener.onPeerIdentityChanged(peer, "INBOUND"));
+            }
+            log.warn("could not repair the session with {}", peer, e);
+        }
+    }
+
+    /** The sending side: make everything unconfirmed for this peer due again. */
+    private void resendUnconfirmedTo(PeerId peer) {
+        if (sessionRepair == null
+                || !sessionRepair.tryAcquire("resend", peer, SessionRepair.RESEND_COOLDOWN)) {
+            return;
+        }
+        int woken = storage.wakeOutboxForResend(peer, System.currentTimeMillis());
+        Runnable hook = resendRequestedHook;
+        if (woken > 0 && hook != null) {
+            hook.run();
+        }
+    }
+
     void handleDecryptedPlaintext(PeerId sender, byte[] plaintext) {
         handleDispatchedMessage(sender, ApplicationMessageRouter.dispatch(plaintext));
     }
@@ -1193,6 +1286,10 @@ public final class SessionManager implements AutoCloseable {
                 String replyDirect = preferredInboundDialAddress(sender, init.senderAddress(), "handshake reply");
                 sendHandshakeHello(remote, sender.value(), replyDirect, lookupRelayMultiaddr(sender),
                         new HandshakeResponsePayload(ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(sender)));
+                // Reached only after this handshake decrypted under the peer's pinned identity.
+                if (init.supportedCapabilities().contains(SessionRepair.RESEND_CAPABILITY)) {
+                    resendUnconfirmedTo(sender);
+                }
             }
             case HandshakeResponsePayload response -> {
                 recordInboundFallbackRouteIfUnknown(sender, response.senderAddress());
