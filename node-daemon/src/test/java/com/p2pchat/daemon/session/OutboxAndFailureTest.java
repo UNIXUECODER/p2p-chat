@@ -7,6 +7,7 @@ import com.p2pchat.daemon.crypto.SqliteSignalProtocolStore;
 import com.p2pchat.daemon.crypto.SynchronizedSignalProtocolStore;
 import com.p2pchat.daemon.routing.PeerRoutingTable;
 import com.p2pchat.discovery.Ed25519RecordKeys;
+import com.p2pchat.messaging.HlcTimestamp;
 import com.p2pchat.messaging.HybridLogicalClock;
 import com.p2pchat.model.ConversationIds;
 import com.p2pchat.model.DeviceId;
@@ -419,11 +420,15 @@ class OutboxAndFailureTest {
         int before = alice.network.relayedFrames.size();
 
         alice.storage.blockPeer(bob.peerId, null, 1L);
-        alice.sessions.markConversationRead(bob.peerId, null, RELAY_ADDR, conv, "9000-1").get(5, TimeUnit.SECONDS);
+        alice.sessions.markConversationRead(
+                bob.peerId, null, RELAY_ADDR, conv, new HlcTimestamp(9000L, 1, bob.peerId.value()).toString())
+                .get(5, TimeUnit.SECONDS);
         assertThat(alice.network.relayedFrames).hasSize(before);
 
         alice.storage.unblockPeer(bob.peerId); // control: the same call does send once unblocked
-        alice.sessions.markConversationRead(bob.peerId, null, RELAY_ADDR, conv, "9001-1").get(5, TimeUnit.SECONDS);
+        alice.sessions.markConversationRead(
+                bob.peerId, null, RELAY_ADDR, conv, new HlcTimestamp(9001L, 1, bob.peerId.value()).toString())
+                .get(5, TimeUnit.SECONDS);
         assertThat(alice.network.relayedFrames).hasSize(before + 1);
     }
 
