@@ -131,6 +131,7 @@ public final class DiscoveryClient implements AutoCloseable {
             serial.execute(() -> {
                 closeCached();
                 DiscoveryController fresh = null;
+                Throwable failure = null;
                 try {
                     fresh = dial();
                     fresh.publish(signedRecord);
@@ -166,13 +167,21 @@ public final class DiscoveryClient implements AutoCloseable {
                                 DiscoveryPublishRejectedException.Reason.NOT_STORED,
                                 "discovery server stored record without handle @" + expectedHandle);
                     }
-                    result.complete(null);
-                } catch (Exception e) {
-                    result.completeExceptionally(e);
+                } catch (Throwable e) {
+                    failure = e;
                 } finally {
                     if (fresh != null) {
-                        fresh.close();
+                        try {
+                            fresh.close();
+                        } catch (RuntimeException ignored) {
+                            // Best-effort stream close
+                        }
                     }
+                }
+                if (failure == null) {
+                    result.complete(null);
+                } else {
+                    result.completeExceptionally(failure);
                 }
             });
         } catch (RuntimeException rejected) {

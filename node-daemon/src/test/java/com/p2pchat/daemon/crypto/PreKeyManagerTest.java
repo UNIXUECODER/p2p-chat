@@ -165,6 +165,7 @@ class PreKeyManagerTest {
     @Test
     void aRefillThatRestoresTheSameCountStillAsksForARepublish() {
         manager.ensurePoolReadyAndEncode();
+        clockMillis.addAndGet(PreKeyManager.DEFAULT_REPLENISH_COOLDOWN.toMillis());
         AtomicInteger publishRequests = new AtomicInteger();
         syncStore.loadPreKeys().stream().limit(16).toList().forEach(k -> syncStore.removePreKey(k.getId()));
 

@@ -186,6 +186,8 @@ class DefaultFileTransferHandlerTest {
         h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve("received.bin"));
 
         assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.IN_PROGRESS);
+        h.receiverHandler.close();
+        h.senderHandler.close();
     }
 
     @Test
