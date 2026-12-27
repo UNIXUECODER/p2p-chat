@@ -14,9 +14,9 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 |:--|:--|:--|
 | 1 | A message is never silently lost, and “Delivered” only means it arrived | ❌ P5 |
 | 2 | A new contact’s first message gets through | ✅ Fixed, tested (see P2); see also P5 |
-| 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ⏳ P3, P4 fixes awaiting test run |
+| 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ✅ Fixed, tested (P3, P4); two-machine check pending |
 | 4 | Nobody can pose as a contact you have already added | Not yet checked |
-| 5 | Restarting the app or relay loses nothing | ⏳ P3 fix awaiting test run |
+| 5 | Restarting the app or relay loses nothing | ✅ Fixed, tested (P3); two-machine check pending |
 | 6 | A stranger cannot cheaply knock out the relay for everyone | ❌ P6 |
 
 ### Broken, in the order to fix
@@ -33,11 +33,13 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P1 | Live forwards no longer count as stored; a message with no receipt after 7 days shows as failed (F-8c, DR-10). Still open: a dead link that outlasts all three retries needs a manual Retry; relay-side store-before-deliver would close this (with P6). | 🧪 Tested (local run by owner, 2026-12-26) |
 | P1 follow-up | Resends wait 2 min, 15 min, then 3 h (was hourly, replacing the “at least 1 hour” rule in F-8b). The expiry reason survives an app restart. | 🧪 Tested (local run by owner) |
 | P2 | Two senders could pick the same one-time key and the second was lost. A used key is now unpublished at once and deleted after 14 days (owner’s decision, 2026-12-26). Cost: for 14 days, someone holding both the recorded traffic and the device’s keys could read what that sender sent before the first reply. | 🧪 Tested (local run by owner, commit 2d653db) |
-| P3 | Unfinished file transfers were lost on restart. Both sides now reload them, and a download whose sender is away pauses instead of failing. Limits: outgoing transfers older than 24 hours are not resumed. | 🧪 Handler and storage tests run in review; daemon suite awaiting owner’s run |
-| P4 | The sender showed “completed” once chunks were sent. It now waits for the receiver’s confirmation that the hash matched. Both sides need this version. | Same as P3 |
+| P3 | Unfinished file transfers were lost on restart. Both sides now reload them, and a download whose sender is away pauses instead of failing. Limits: outgoing transfers older than 24 hours are not resumed. | 🧪 Tested (local run by owner, commit c4dc46d) |
+| P4 | The sender showed “completed” once chunks were sent. It now waits for the receiver’s confirmation that the hash matched. Both sides need this version. | 🧪 Tested (local run by owner, commit c4dc46d) |
+| P7 | Blocking a contact missed paused downloads, and retries, receipts and file chunks did not check the block list. All outgoing traffic is now checked in one place. Inbound was already dropped. | ✍️ Reviewed; awaiting test run |
 
 ### Also open
 
+- `RelayManagerTest.failsOverAfterContinuousUnreachabilityAndIgnoresBriefDrops` timed out once under load (owner’s run at c4dc46d).
 - Chat history and Signal key records in the local database are not encrypted; only the identity key files are.
 - An `@handle` can be claimed by someone else once its record expires (about 6 days).
 - The relay never removes per-peer `drainStates` entries, so memory only grows.
@@ -60,6 +62,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - This review (2026-12-26): desktop client typecheck, build and 24 tests passed; `core-model`, `core-identity`, `core-discovery`, `core-messaging`, `core-filetransfer` and `core-storage` had 206 tests pass and 1 skip.
 - After the P1 fix (2026-12-26, owner’s run): `core-storage` 64 and `node-daemon` 411 tests, 0 failures, 1 skipped each; desktop 25 passed; Windows installers rebuilt.
 - Owner’s run at `2d653db`: `core-storage` 64 and `node-daemon` 414 tests, 0 failures, 1 skipped each. Full Java run at `1e27fc9`: 735 tests, 0 failures, 5 skipped.
+- Owner’s run at `c4dc46d`: `core-storage` 65 and `node-daemon` 421 tests, 0 failures, 1 skipped each; desktop 25 passed.
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

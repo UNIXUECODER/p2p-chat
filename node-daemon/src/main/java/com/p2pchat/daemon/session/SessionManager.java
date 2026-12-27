@@ -1519,6 +1519,12 @@ public final class SessionManager implements AutoCloseable {
     private CompletableFuture<ConnectivityStatus> sendOutbound(
             PeerId targetPeerId, String directMultiaddr, String relayMultiaddr,
             byte[] wire, String purpose, long trackingId) {
+        // Every outgoing envelope passes through here, so nothing reaches a blocked peer: no retry,
+        // receipt, file chunk or chunk request.
+        if (storage != null && storage.isPeerBlocked(targetPeerId)) {
+            log.debug("not sending {} to blocked peer {}", purpose, targetPeerId);
+            return CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE);
+        }
         String allowedDirect = dialPolicy.filterRoute(targetPeerId, directMultiaddr, purpose);
         boolean useForeignPool = isRelayMismatch(relayMultiaddr)
                 || (this.foreignRelayPool != null

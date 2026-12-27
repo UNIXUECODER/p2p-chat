@@ -404,6 +404,29 @@ class OutboxAndFailureTest {
         assertThat(alice.deliveryEvents).contains(sent.messageId() + ":FAILED:EXPIRED");
     }
 
+    @Test
+    void nothingIsSentToABlockedPeer() throws Exception {
+        NodeFixture alice = createNode("alice-block");
+        NodeFixture bob = createNode("bob-block");
+        RelaySession relaySession = new RelaySession(alice.network, RELAY_ADDR);
+        relaySession.connect();
+        alice.sessions.setRelaySessionForTesting(relaySession);
+        closeables.add(relaySession);
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+        alice.sessions.sendChatMessage(
+                bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "before blocking").get(5, TimeUnit.SECONDS);
+        int before = alice.network.relayedFrames.size();
+
+        alice.storage.blockPeer(bob.peerId, null, 1L);
+        alice.sessions.markConversationRead(bob.peerId, null, RELAY_ADDR, conv, "9000-1").get(5, TimeUnit.SECONDS);
+        assertThat(alice.network.relayedFrames).hasSize(before);
+
+        alice.storage.unblockPeer(bob.peerId); // control: the same call does send once unblocked
+        alice.sessions.markConversationRead(bob.peerId, null, RELAY_ADDR, conv, "9001-1").get(5, TimeUnit.SECONDS);
+        assertThat(alice.network.relayedFrames).hasSize(before + 1);
+    }
+
     private NodeFixture createNode(String dirName) throws Exception {
         KeyPair kp = KeyPairGenerator.getInstance("Ed25519").generateKeyPair();
         byte[] rawPub = Ed25519RecordKeys.rawPublicKeyFromX509(kp.getPublic().getEncoded());

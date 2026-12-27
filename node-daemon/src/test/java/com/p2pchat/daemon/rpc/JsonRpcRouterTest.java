@@ -410,6 +410,20 @@ class JsonRpcRouterTest {
         assertThat(response).contains("\"failureReason\":\"EXPIRED\"");
     }
 
+    @Test
+    void blockingAContactAlsoCancelsAPausedDownloadAndDropsItsKey() {
+        PeerId bob = PeerId.of("12D3KooWBob");
+        storage.saveFileMetadata(new com.p2pchat.storage.model.FileTransfer(
+                "t-paused", com.p2pchat.model.ConversationIds.direct(PeerId.of(OWN_PEER_ID), bob),
+                "f.bin", 10L, "hash", 1024, 1, TransferState.PAUSED, null, 1L, "INCOMING", bob));
+        storage.saveTransferKey("t-paused", new byte[32], null);
+
+        send("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"contacts.block\",\"params\":{\"peerId\":\"12D3KooWBob\"}}");
+
+        assertThat(storage.getTransferState("t-paused")).isEqualTo(TransferState.CANCELLED);
+        assertThat(storage.resumableTransfers()).isEmpty();
+    }
+
     // ==================================================================== files.accept
 
     @Test

@@ -977,9 +977,9 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
         // Cancel any active transfers in the direct conversation with this blocked peer
         String directConversationId = ConversationIds.direct(sessionManager.localPeerId(), peerId);
         for (FileTransfer transfer : storage.listFileTransfers(directConversationId)) {
-            if (transfer.state() == TransferState.OFFERED
-                    || transfer.state() == TransferState.ACCEPTED
-                    || transfer.state() == TransferState.IN_PROGRESS) {
+            // Everything unfinished, so that no transfer can resume and no saved key remains.
+            if (transfer.state() != TransferState.COMPLETED
+                    && transfer.state() != TransferState.CANCELLED) {
                 sessionManager.cancelFileTransfer(transfer.transferId());
             }
         }
