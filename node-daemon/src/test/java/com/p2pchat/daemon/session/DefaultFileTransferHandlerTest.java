@@ -134,15 +134,118 @@ class DefaultFileTransferHandlerTest {
         h.rebuildReceiverHandlerSimulatingRestart();
         h.senderChunkFilter = chunk -> true; // now allow all chunks through
 
-        // Sender re-offers the in-progress transfer
-        h.reOffer(transferId, sourceFile);
-
-        // Receiver accepts re-offer: requests ONLY genuinely missing chunks (3, 4, 5)
-        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+        // Nothing is re-offered: the app never does that. The restored handler asks by itself.
+        h.receiverHandler.retryStalledIncomingWindows(1, 4);
 
         assertThat(chunksRequestedOnResume).hasValue(3); // only chunks 3, 4, 5 were requested
         assertThat(h.receiverStorage.missingChunks(transferId, 6)).isEmpty();
         assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+    }
+
+    @Test
+    void aTransferFinishesAfterTheSenderRestarts(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("sender-restart.bin", 6144);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        h.senderChunkFilter = chunk -> chunk.chunkIndex() < 3;
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        h.rebuildSenderHandlerSimulatingRestart();
+        h.senderChunkFilter = chunk -> true;
+        Thread.sleep(5);
+        h.receiverHandler.retryStalledIncomingWindows(1, 4);
+
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+    }
+
+    @Test
+    void anUnansweredOfferCanStillBeAcceptedAfterTheReceiverRestarts(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("later.bin", 3000);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        String transferId = h.offer(sourceFile);
+
+        h.rebuildReceiverHandlerSimulatingRestart();
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+    }
+
+    @Test
+    void theSenderIsNotCompletedWhileTheReceiverIsStillMissingAChunk(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("one-lost.bin", 4096);
+        h.senderChunkFilter = chunk -> chunk.chunkIndex() != 2;
+        String transferId = h.offer(sourceFile);
+
+        h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve("received.bin"));
+
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.IN_PROGRESS);
+    }
+
+    @Test
+    void aLostConfirmationIsRecoveredByNudgingTheReceiver(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("lost-confirmation.bin", 3000);
+        h.dropConfirmations = true;
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve("received.bin"));
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.IN_PROGRESS);
+
+        h.dropConfirmations = false;
+        h.rebuildSenderHandlerSimulatingRestart(); // the harder case: the sender has forgotten what it sent
+        Thread.sleep(5);
+        h.senderHandler.nudgeUnconfirmedOutgoing(1);
+
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(h.senderHandler.activeOutgoingTransferCount()).isZero();
+    }
+
+    @Test
+    void aSilentSenderPausesTheDownloadAndItContinuesWhenTheSenderReturns(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("paused.bin", 4096);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        h.senderChunkFilter = chunk -> false;
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+        h.receiverHandler.setPausedRetryInterval(Duration.ofMillis(1));
+
+        for (int i = 0; i < 4; i++) {
+            Thread.sleep(5);
+            h.receiverHandler.retryStalledIncomingWindows(1, 2);
+        }
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.PAUSED);
+
+        h.senderChunkFilter = chunk -> true;
+        Thread.sleep(5);
+        h.receiverHandler.retryStalledIncomingWindows(1, 2);
+
+        assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
+        assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
+    }
+
+    @Test
+    void chunksReceivedOutOfOrderSurviveBothSidesRestarting(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        Path sourceFile = h.writeRandomFile("gaps.bin", 6144);
+        Path saveFile = h.receiverDir.resolve("received.bin");
+        h.senderChunkFilter = chunk -> chunk.chunkIndex() == 0 || chunk.chunkIndex() == 4;
+        String transferId = h.offer(sourceFile);
+        h.receiverHandler.acceptFileTransfer(transferId, saveFile);
+
+        h.rebuildSenderHandlerSimulatingRestart();
+        h.rebuildReceiverHandlerSimulatingRestart();
+        h.senderChunkFilter = chunk -> true;
+        h.receiverHandler.retryStalledIncomingWindows(1, 4);
+
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
         assertThat(Files.readAllBytes(saveFile)).isEqualTo(Files.readAllBytes(sourceFile));
     }
 
@@ -473,8 +576,8 @@ class DefaultFileTransferHandlerTest {
         h.receiverHandler.acceptFileTransfer(transferId, saveFile);
 
         // The request was still sent -- the transfer is not failed -- but with NO direct address.
-        assertThat(h.receiverDirectAddresses).hasSize(1);
-        assertThat(h.receiverDirectAddresses.get(0)).as("no outbound dial: relay only").isNull();
+        assertThat(h.receiverDirectAddresses).as("no outbound dial: relay only")
+                .containsExactly((String) null, (String) null); // chunk request, then confirmation
         // ...and the transfer still completed over that fallback path.
         assertThat(h.receiverStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
     }
@@ -492,7 +595,7 @@ class DefaultFileTransferHandlerTest {
             String transferId = h.offerClaimingSenderAddress(sourceFile, hostile);
             h.receiverDirectAddresses.clear();
             h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve(UUID.randomUUID() + ".bin"));
-            assertThat(h.receiverDirectAddresses).as(hostile).containsExactly((String) null);
+            assertThat(h.receiverDirectAddresses).as(hostile).containsExactly((String) null, (String) null);
         }
     }
 
@@ -507,7 +610,7 @@ class DefaultFileTransferHandlerTest {
         h.receiverDirectAddresses.clear();
         h.receiverHandler.acceptFileTransfer(transferId, h.receiverDir.resolve("received.bin"));
 
-        assertThat(h.receiverDirectAddresses).containsExactly(lanAddress); // positive control: LAN chat keeps working
+        assertThat(h.receiverDirectAddresses).containsExactly(lanAddress, lanAddress); // positive control: LAN chat keeps working
     }
 
     // ---- F-7d (pre-m6h-hardening-plan.md): pending offers are bounded and expire. onFileOffer persists a
@@ -839,7 +942,6 @@ class DefaultFileTransferHandlerTest {
                 .containsExactly(
                         TransferState.IN_PROGRESS,
                         TransferState.IN_PROGRESS,
-                        TransferState.IN_PROGRESS,
                         TransferState.COMPLETED);
     }
 
@@ -878,6 +980,9 @@ class DefaultFileTransferHandlerTest {
 
         int[] window2 = java.util.stream.IntStream.rangeClosed(34, 39).toArray();
         sender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, window2));
+        assertThat(emittedStates).doesNotContain(TransferState.COMPLETED); // sent is not received
+
+        sender.onFileChunkRequest(h.receiverId, new FileChunkRequestPayload(transferId, new int[0]));
         assertThat(emittedStates.get(emittedStates.size() - 1)).isEqualTo(TransferState.COMPLETED);
         assertThat(emittedProgress.get(emittedProgress.size() - 1)).containsExactly(40, 40);
         assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.COMPLETED);
@@ -924,8 +1029,7 @@ class DefaultFileTransferHandlerTest {
         // Simulate clean daemon restart while staged: close() releases the .part handle so it can resume cleanly.
         h.rebuildReceiverHandlerSimulatingRestart();
         h.senderChunkFilter = chunk -> true;
-        h.reOffer(transferId, sourceFile);
-        h.receiverHandler.acceptFileTransfer(transferId, finalExe);
+        h.receiverHandler.retryStalledIncomingWindows(1, 4);
 
         assertThat(Files.exists(partFile)).isFalse();
         assertThat(Files.readAllBytes(finalExe)).isEqualTo(Files.readAllBytes(sourceFile));
@@ -1066,6 +1170,16 @@ class DefaultFileTransferHandlerTest {
             receiverHandler.setDialPolicy(DialPolicy.permitAll());
         }
 
+        /** When set, the receiver's "I have the whole file" confirmation is lost on the way. */
+        boolean dropConfirmations;
+
+        void rebuildSenderHandlerSimulatingRestart() {
+            senderHandler.close();
+            senderHandler = new DefaultFileTransferHandler(senderStorage, senderListenerDelegate);
+            senderHandler.attach(this::routeFromSender, senderId, "/ip4/10.0.0.1/tcp/9000/p2p/" + senderId.value());
+            senderHandler.setDialPolicy(DialPolicy.permitAll());
+        }
+
         void rebuildReceiverHandlerSimulatingRestart() {
             if (receiverHandler != null) {
                 receiverHandler.close();
@@ -1135,7 +1249,12 @@ class DefaultFileTransferHandlerTest {
             receiverDirectAddresses.add(direct);
             receiverTargets.add(target);
             if (message instanceof FileChunkRequestPayload req) {
-                onSenderChunkRequestObserved.accept(req);
+                if (dropConfirmations && req.missingChunkIndices().length == 0) {
+                    return CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE);
+                }
+                if (req.missingChunkIndices().length > 0) {
+                    onSenderChunkRequestObserved.accept(req);
+                }
                 senderHandler.onFileChunkRequest(receiverId, req);
             }
             return CompletableFuture.completedFuture(ConnectivityStatus.DIRECT);

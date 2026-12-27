@@ -196,12 +196,13 @@ public final class PreKeyManager {
      * A sender holding an older record can still pick a used key.
      */
     public void onPreKeyMessage(Runnable requestPublish) {
-        maybeReplenishAfterConsume(null);
+        // A refill can bring the count back to the encoded one, so it needs its own signal.
+        boolean replenished = maybeReplenishAfterConsume(null);
         boolean stale;
         synchronized (lifecycleLock) {
             stale = store.countPreKeys() != lastEncodedPreKeyCount;
         }
-        if (stale) {
+        if (replenished || stale) {
             requestPublish.run();
         }
     }

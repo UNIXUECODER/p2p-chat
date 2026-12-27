@@ -4,6 +4,7 @@ export type TransferState =
   | 'OFFERED'
   | 'ACCEPTED'
   | 'IN_PROGRESS'
+  | 'PAUSED'
   | 'COMPLETED'
   | 'FAILED'
   | 'CANCELLED';

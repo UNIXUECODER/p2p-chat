@@ -1794,7 +1794,8 @@ export default function App() {
                 if (item.kind === 'incoming-file') {
                   const offer = item.offer;
                   const pct = transferProgressPct(offer.chunksReceived, offer.totalChunks, offer.state);
-                  const active = offer.state === 'ACCEPTED' || offer.state === 'IN_PROGRESS';
+                  const active =
+                    offer.state === 'ACCEPTED' || offer.state === 'IN_PROGRESS' || offer.state === 'PAUSED';
                   const statusText =
                     offer.state === 'OFFERED'
                       ? 'Incoming file'
@@ -1804,7 +1805,9 @@ export default function App() {
                           ? 'Declined'
                           : offer.state === 'FAILED'
                             ? 'Transfer failed'
-                            : `Downloading… ${pct}%`;
+                            : offer.state === 'PAUSED'
+                              ? `Waiting for sender… ${pct}%`
+                              : `Downloading… ${pct}%`;
 
                   return (
                     <React.Fragment key={item.id}>

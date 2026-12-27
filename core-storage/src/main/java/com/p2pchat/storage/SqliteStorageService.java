@@ -276,11 +276,45 @@ public final class SqliteStorageService implements StorageService {
 
     @Override
     public void updateTransferState(String transferId, TransferState newState) {
-        String sql = "UPDATE file_transfers SET state = ? WHERE transfer_id = ?";
+        boolean finished = newState == TransferState.COMPLETED || newState == TransferState.CANCELLED;
+        String sql = "UPDATE file_transfers SET state = ?, file_key = CASE WHEN ? = 1 THEN NULL ELSE file_key END " +
+                "WHERE transfer_id = ?";
         runUpdate(sql, statement -> {
             statement.setString(1, newState.name());
-            statement.setString(2, transferId);
+            statement.setInt(2, finished ? 1 : 0);
+            statement.setString(3, transferId);
         });
+    }
+
+    @Override
+    public void saveTransferKey(String transferId, byte[] fileKey, String peerAddress) {
+        String sql = "UPDATE file_transfers SET file_key = ?, peer_address = ? " +
+                "WHERE transfer_id = ? AND state NOT IN ('COMPLETED', 'CANCELLED')";
+        runUpdate(sql, statement -> {
+            statement.setBytes(1, fileKey);
+            statement.setString(2, peerAddress);
+            statement.setString(3, transferId);
+        });
+    }
+
+    @Override
+    public List<com.p2pchat.storage.model.ResumableTransfer> resumableTransfers() {
+        String sql = "SELECT transfer_id, conversation_id, file_name, file_size, file_hash, chunk_size, " +
+                "total_chunks, state, local_path, created_at, direction, peer_id, file_key, peer_address " +
+                "FROM file_transfers WHERE file_key IS NOT NULL AND state NOT IN ('COMPLETED', 'CANCELLED') " +
+                "ORDER BY created_at ASC, transfer_id ASC";
+        List<com.p2pchat.storage.model.ResumableTransfer> results = new ArrayList<>();
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(sql);
+             ResultSet rs = statement.executeQuery()) {
+            while (rs.next()) {
+                results.add(new com.p2pchat.storage.model.ResumableTransfer(
+                        mapFileTransfer(rs), rs.getBytes("file_key"), rs.getString("peer_address")));
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to list resumable transfers", e);
+        }
+        return results;
     }
 
     @Override
@@ -440,7 +474,7 @@ public final class SqliteStorageService implements StorageService {
 
     @Override
     public int cancelStaleOfferedTransfers(long createdBeforeEpochMs) {
-        String sql = "UPDATE file_transfers SET state = ? WHERE state = ? AND created_at < ?";
+        String sql = "UPDATE file_transfers SET state = ?, file_key = NULL WHERE state = ? AND created_at < ?";
         try (SqliteDatabase.Lease lease = database.lease();
              PreparedStatement statement = lease.connection().prepareStatement(sql)) {
             statement.setString(1, TransferState.CANCELLED.name());

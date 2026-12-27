@@ -216,6 +216,15 @@ public interface StorageService {
     int cancelStaleOfferedTransfers(long createdBeforeEpochMs);
 
     /**
+     * Saves (or with a null key, removes) what is needed to resume a transfer. Ignored for a
+     * completed or cancelled transfer.
+     */
+    void saveTransferKey(String transferId, byte[] fileKey, String peerAddress);
+
+    /** Transfers that still hold a key and are neither completed nor cancelled. */
+    List<com.p2pchat.storage.model.ResumableTransfer> resumableTransfers();
+
+    /**
      * F-4: a single message by id, or {@code null} if none exists — never throws for a missing id.
      * Exists so a receipt handler can check that a message really is one this node sent, in the
      * conversation the receipt's authenticated sender belongs to, before acting on the receipt.

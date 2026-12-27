@@ -615,4 +615,25 @@ class SqliteStorageServiceTest {
         assertThat(storageService.updateDeliveryState("exp", DeliveryState.DELIVERED)).isTrue();
         assertThat(storageService.expireUnconfirmed("exp")).isFalse();
     }
+
+    @Test
+    void aTransferKeyIsKeptWhileUnfinishedAndRemovedOnceCompletedOrCancelled() {
+        for (String id : java.util.List.of("t-done", "t-cancel", "t-open")) {
+            storageService.saveFileMetadata(new com.p2pchat.storage.model.FileTransfer(
+                    id, "conv", "f.bin", 10L, "hash", 1024, 1,
+                    com.p2pchat.storage.model.TransferState.OFFERED, null, 1L, "INCOMING", new PeerId("alice")));
+            storageService.saveTransferKey(id, new byte[] {1, 2, 3}, "addr");
+        }
+
+        storageService.updateTransferState("t-done", com.p2pchat.storage.model.TransferState.COMPLETED);
+        storageService.updateTransferState("t-cancel", com.p2pchat.storage.model.TransferState.CANCELLED);
+        storageService.saveTransferKey("t-done", new byte[] {9}, null); // too late, ignored
+
+        assertThat(storageService.resumableTransfers())
+                .extracting(r -> r.transfer().transferId()).containsExactly("t-open");
+        assertThat(storageService.resumableTransfers().get(0).fileKey()).containsExactly(1, 2, 3);
+        assertThat(storageService.getFileTransfer("t-done").state())
+                .isEqualTo(com.p2pchat.storage.model.TransferState.COMPLETED);
+        assertThat(storageService.getFileTransfer("nope")).isNull();
+    }
 }

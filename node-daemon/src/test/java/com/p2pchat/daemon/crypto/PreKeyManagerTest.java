@@ -163,6 +163,18 @@ class PreKeyManagerTest {
     }
 
     @Test
+    void aRefillThatRestoresTheSameCountStillAsksForARepublish() {
+        manager.ensurePoolReadyAndEncode();
+        AtomicInteger publishRequests = new AtomicInteger();
+        syncStore.loadPreKeys().stream().limit(16).toList().forEach(k -> syncStore.removePreKey(k.getId()));
+
+        manager.onPreKeyMessage(publishRequests::incrementAndGet);
+
+        assertThat(syncStore.countPreKeys()).isEqualTo(20);
+        assertThat(publishRequests.get()).isEqualTo(1);
+    }
+
+    @Test
     void lowWaterMarkReplenishesToPoolSizeAndCooldownRateLimitsPublishRequests() {
         manager.ensurePoolReadyAndEncode();
         assertThat(syncStore.countPreKeys()).isEqualTo(20);

@@ -448,6 +448,7 @@ public final class DaemonMain {
             try {
                 defaultFileTransferHandler.expirePendingOffers();
                 defaultFileTransferHandler.retryStalledIncomingWindows(15_000L, 4);
+                defaultFileTransferHandler.nudgeUnconfirmedOutgoing(15_000L);
             } catch (Exception e) {
                 logger.debug("file-transfer housekeeping sweep error", e);
             }

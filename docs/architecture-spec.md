@@ -550,9 +550,10 @@ Group *message* encryption uses the sender-key scheme described in §8, not per-
 1. The sender computes the file’s SHA-256 and splits it into chunks (256 KB by default).
 2. The sender generates a random AES-256-GCM file key and sends a file offer, including the key, over the encrypted session.
 3. The recipient requests missing chunks, tracked in `file_chunk_state`. The sender encrypts and returns them.
-4. The recipient verifies the whole-file SHA-256 before marking the transfer `COMPLETED`.
+4. The recipient verifies the whole-file SHA-256, marks the transfer `COMPLETED` and confirms with a chunk request listing no chunks.
+5. Only that confirmation completes the sender’s side. If it does not arrive, the sender resends the last chunk, which makes a finished recipient confirm again.
 
-Intended but not yet working: resuming after either side restarts, and the sender waiting for the recipient’s verification (P3 and P4 in the hardening plan). Both people must be online; chunks are larger than the relay’s 64 KB spool limit.
+Unfinished transfers are reloaded after a restart. The file key is stored in the local database until the transfer is completed or cancelled. An outgoing transfer is resumed only if it is less than 24 hours old and the source file is unchanged in size. If the sender stops answering, the download becomes `PAUSED` and retries every 5 minutes, then fails after 24 idle hours. Both people must be online; chunks are larger than the relay’s 64 KB spool limit.
 
 ---
 
@@ -576,7 +577,7 @@ Intended but not yet working: resuming after either side restarts, and the sende
 
 Concrete failure modes to design against now, not discover later:
 
-- **Peer goes offline mid-file-transfer** → chunk-level resume (§12). Not yet working across restarts (P3).
+- **Peer goes offline mid-file-transfer** → chunk-level resume (§12).
 - **Duplicate message delivery** (e.g. via both a direct reconnect and a queued relay copy) → dedup on `message_id` at the storage layer before it ever reaches the UI.
 - **Clock skew across peers** → HLC instead of wall-clock for all ordering (§11).
 - **Relay node unavailable** → client retries other known relays/bootstrap nodes, and surfaces `UNREACHABLE` connectivity honestly rather than hanging silently.
@@ -607,7 +608,7 @@ Concrete failure modes to design against now, not discover later:
 |:--|:---|:---|
 | M0–M2 | Identity, direct connection, end-to-end encryption | Built |
 | M3 | Relay and discovery | Built |
-| M4 | File transfer and chunk tracking | Built; see P3, P4 |
+| M4 | File transfer and chunk tracking | Built |
 | M5 | 1:1 messaging and receipts | Built; see P1, P2, P5 |
 | M6 | Daemon and local API, plus hardening | Built |
 | M7 | Electron desktop client | Built |
