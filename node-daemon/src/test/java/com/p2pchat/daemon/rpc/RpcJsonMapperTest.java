@@ -57,11 +57,13 @@ class RpcJsonMapperTest {
                 new Contact(PeerId.of("12D3KooWA"), "A", false, 1L),
                 new Contact(PeerId.of("12D3KooWB"), "B", true, 2L));
 
-        JsonArray json = RpcJsonMapper.contactsJson(contacts);
+        JsonArray json = RpcJsonMapper.contactsJson(contacts, p -> p.equals(PeerId.of("12D3KooWA")));
 
         assertThat(json.elements()).hasSize(2);
         assertThat(json.get(0).asObject().get("peerId").asString()).isEqualTo("12D3KooWA");
+        assertThat(json.get(0).asObject().get("accepted").asBoolean()).isTrue();
         assertThat(json.get(1).asObject().get("peerId").asString()).isEqualTo("12D3KooWB");
+        assertThat(json.get(1).asObject().get("accepted").asBoolean()).isFalse();
     }
 
     @Test
