@@ -1266,6 +1266,18 @@ export default function App() {
     return window.p2pBridge.callRpc<SafetyNumberDto>('contacts.safetyNumber', { peerId });
   }, []);
 
+  const handleAcceptContact = useCallback(
+    async (peerId: string) => {
+      try {
+        await window.p2pBridge.callRpc<ContactDto>('contacts.accept', { peerId });
+        await refreshSidebar();
+      } catch (err) {
+        setToastError(err instanceof Error ? err.message : 'Could not accept this contact');
+      }
+    },
+    [refreshSidebar]
+  );
+
   const handleToggleVerified = useCallback(
     async (peerId: string, verified: boolean) => {
       await window.p2pBridge.callRpc<ContactDto>('contacts.verify', { peerId, verified });
@@ -1448,6 +1460,7 @@ export default function App() {
                           </span>
                         )}
                         {thread.blocked && <span className="pill-blocked">Blocked</span>}
+                        {thread.isNew && !thread.blocked && <span className="status-badge warn">New contact</span>}
                       </div>
                       <span className="thread-time">{formatSidebarTime(thread.sortKeyMs)}</span>
                     </div>
@@ -1638,6 +1651,28 @@ export default function App() {
               onClick={() => setShowSafetyModal(true)}
             >
               Review
+            </button>
+          </div>
+        )}
+
+        {activeThread?.isNew && activeThread.peerId && !activePeerBlocked && (
+          <div className="banner-bar warn">
+            <span>
+              You haven’t added {activeTitle}. A name alone doesn’t prove who this is.
+            </span>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => void handleAcceptContact(activeThread.peerId!)}
+            >
+              Accept
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              onClick={() => void handleToggleBlocked(activeThread.peerId!, true)}
+            >
+              Block
             </button>
           </div>
         )}

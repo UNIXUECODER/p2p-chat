@@ -162,6 +162,28 @@ public final class SqliteStorageService implements StorageService {
     }
 
     @Override
+    public void setContactAccepted(PeerId peerId, boolean accepted) {
+        runUpdate("UPDATE contacts SET accepted = ? WHERE peer_id = ?", statement -> {
+            statement.setInt(1, accepted ? 1 : 0);
+            statement.setString(2, peerId.value());
+        });
+    }
+
+    @Override
+    public boolean isContactAccepted(PeerId peerId) {
+        try (SqliteDatabase.Lease lease = database.lease();
+             PreparedStatement statement = lease.connection().prepareStatement(
+                     "SELECT accepted FROM contacts WHERE peer_id = ?")) {
+            statement.setString(1, peerId.value());
+            try (ResultSet rs = statement.executeQuery()) {
+                return rs.next() && rs.getInt(1) == 1;
+            }
+        } catch (SQLException e) {
+            throw new RuntimeException("Failed to read contact acceptance for " + peerId, e);
+        }
+    }
+
+    @Override
     public void updateContactDisplayName(PeerId peerId, String displayName) {
         if (displayName == null || displayName.isBlank()) {
             return;

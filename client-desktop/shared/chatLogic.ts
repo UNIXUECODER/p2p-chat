@@ -17,6 +17,8 @@ export interface ChatThreadItem {
   type: 'DIRECT' | 'GROUP' | string;
   verified: boolean;
   blocked?: boolean;
+  /** The user has not added or accepted this person. */
+  isNew?: boolean;
   hasHistory: boolean;
   sortKeyMs: number;
   lastMessagePreview?: string;
@@ -109,11 +111,15 @@ export function mergeChatThreads(
     const hasLoadedState = messagesByConv !== undefined && conv.conversationId in messagesByConv;
     const hasHistory = hasLoadedState ? Boolean(lastMsg) : true;
 
-    const title =
+    const isNew = Boolean(peerId && (!contact || contact.accepted === false));
+    const named =
       contact?.displayName ||
       (conv.name && conv.name !== peerId ? conv.name : null) ||
       peerId ||
       conv.conversationId;
+    // Two unnamed strangers must not both read "New Contact".
+    const title =
+      isNew && !contact?.handle && peerId && looksLikeRawPeerId(named) ? `ID …${peerId.slice(-6)}` : named;
 
     byId.set(conv.conversationId, {
       conversationId: conv.conversationId,
@@ -123,6 +129,7 @@ export function mergeChatThreads(
       type: conv.type,
       verified: contact?.verified ?? false,
       blocked: Boolean(peerId && blockedPeerIds?.has(peerId)),
+      isNew,
       hasHistory,
       sortKeyMs: lastMsgMs ?? conv.createdAt,
       lastMessagePreview: lastMsg?.content
@@ -145,6 +152,7 @@ export function mergeChatThreads(
         handle: contact.handle ?? null,
         type: 'DIRECT',
         verified: contact.verified,
+        isNew: contact.accepted === false,
         blocked: Boolean(blockedPeerIds?.has(contact.peerId)),
         hasHistory: Boolean(lastMsg),
         sortKeyMs: lastMsgMs ?? contact.addedAt,

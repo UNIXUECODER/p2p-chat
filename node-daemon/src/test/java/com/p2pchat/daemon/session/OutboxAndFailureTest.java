@@ -520,6 +520,29 @@ class OutboxAndFailureTest {
         assertThat(alice.receivedMessageIds).contains(sent.messageId()); // only Alice's real key can read it
     }
 
+    @Test
+    void anIncomingMessageCannotNameItsSenderAfterAnExistingContact() throws Exception {
+        NodeFixture alice = createNode("alice-name");
+        NodeFixture bob = createNode("bob-name");
+        bob.storage.saveContact(new com.p2pchat.storage.model.Contact(
+                PeerId.of("12D3KooWCarol"), "Carol", false, 1L, null));
+        alice.sessions.setLocalProfileSupplier(() -> new SessionManager.LocalProfile("Carol", "carol"));
+        RelaySession relay = new RelaySession(alice.network, RELAY_ADDR);
+        relay.connect();
+        alice.sessions.setRelaySessionForTesting(relay);
+        closeables.add(relay);
+        alice.network.failDirect.set(true);
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+
+        alice.sessions.sendChatMessage(bob.peerId, null, RELAY_ADDR, bob.firstBundle(),
+                ConversationIds.direct(alice.peerId, bob.peerId), "hi").get(5, TimeUnit.SECONDS);
+        deliver(alice, bob, new AtomicInteger());
+
+        assertThat(bob.storage.getContact(alice.peerId).displayName()).isEqualTo(alice.peerId.value());
+        assertThat(bob.storage.getContact(alice.peerId).handle()).isNull();
+        assertThat(bob.storage.isContactAccepted(alice.peerId)).isFalse();
+    }
+
     /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */
     private static void deliver(NodeFixture from, NodeFixture to, AtomicInteger cursor) throws Exception {
         from.sessions.awaitPendingInboundAndAckTasksForTesting();

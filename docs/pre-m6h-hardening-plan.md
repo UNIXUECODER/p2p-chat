@@ -15,7 +15,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | 1 | A message is never silently lost, and “Delivered” only means it arrived | ✅ Fixed, tested (P1, P5) |
 | 2 | A new contact’s first message gets through | ✅ Fixed, tested (see P2); see also P5 |
 | 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ✅ Fixed, tested (P3, P4); two-machine check pending |
-| 4 | Nobody can pose as a contact you have already added | ❌ P9 (P8 fix awaiting test run) |
+| 4 | Nobody can pose as a contact you have already added | ⏳ P9 fix awaiting test run (P8 fixed, tested) |
 | 5 | Restarting the app or relay loses nothing | ✅ Fixed, tested (P3); two-machine check pending |
 | 6 | A stranger cannot cheaply knock out the relay for everyone | ❌ P6 |
 
@@ -23,7 +23,6 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 
 | ID | What goes wrong | How we know | Fixed when a test shows |
 |:--|:--|:--|:--|
-| P9 | A stranger is saved as a contact under whatever name or `@username` they claim, so they can appear as “Alice” or “@alice”. | Read | A claimed name cannot pass for an existing contact or a verified username |
 | P6 | 50 throwaway identities fill the relay’s offline spool; honest messages are then rejected. F-7 accepted this as mitigation only. | Reproduced | Decide the limit first (below) |
 
 ### Fixed
@@ -37,7 +36,8 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P4 | The sender showed “completed” once chunks were sent. It now waits for the receiver’s confirmation that the hash matched. Both sides need this version. | 🧪 Tested (local run by owner, commit c4dc46d) |
 | P7 | Blocking a contact missed paused downloads, and retries, receipts and file chunks did not check the block list. All outgoing traffic is now checked in one place. Inbound was already dropped. | 🧪 Tested (local run by owner, commit 1d96a97) |
 | P5 | A message that failed to decrypt was dropped silently. Now: a notice, a fresh session, and the sender resends what has no receipt (at most hourly per peer). Not recovered: messages older than 7 days, and file offers. | 🧪 Tested (local run by owner, commit 6e12857) |
-| P8 | A relay could create an unverified session under a contact’s name (before the two had exchanged messages), and the app would encrypt outgoing messages to it, so the relay could read them. Unverified sessions are never used for sending now. | ✍️ Reviewed; awaiting owner’s test run |
+| P8 | A relay could create an unverified session under a contact’s name (before the two had exchanged messages), and the app would encrypt outgoing messages to it, so the relay could read them. Unverified sessions are never used for sending now. | 🧪 Tested (local run by owner, commit ca65592) |
+| P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | Contact, storage and desktop tests 🧪 Tested; daemon suite awaiting owner’s run |
 
 ### Also open
 
@@ -67,6 +67,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - Owner’s run at `c4dc46d`: `core-storage` 65 and `node-daemon` 421 tests, 0 failures, 1 skipped each; desktop 25 passed.
 - Owner’s run at `1d96a97`: `node-daemon` 423 tests, 0 failures, 1 skipped.
 - Owner’s run at `6e12857`: `core-storage` 66 and `node-daemon` 426 tests, 0 failures, 1 skipped each; desktop 26 passed.
+- Owner’s run at `ca65592`: `node-daemon` 427 tests, 0 failures, 1 skipped.
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

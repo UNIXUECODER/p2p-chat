@@ -1441,21 +1441,21 @@ public final class SessionManager implements AutoCloseable {
             return;
         }
         try {
+            // A claimed @username is ignored: only the directory lookup can confirm one.
             Contact existing = storage.getContact(sender);
-            String candidateName = (claimedDisplayName != null && !claimedDisplayName.isBlank())
-                    ? claimedDisplayName.trim()
-                    : (claimedHandle != null && !claimedHandle.isBlank() ? "@" + claimedHandle.trim() : null);
+            String name = com.p2pchat.daemon.contact.ContactNames.unclaimed(storage, sender, claimedDisplayName);
             long now = System.currentTimeMillis();
-            if (existing == null && candidateName != null) {
-                storage.saveContact(new Contact(sender, candidateName, false, now, null));
-                storage.upsertPeerRoute(new PeerRoute(sender, null, null, candidateName, null, now));
-            } else if (existing != null && claimedDisplayName != null && !claimedDisplayName.isBlank()) {
+            if (existing == null && claimedDisplayName != null && !claimedDisplayName.isBlank()) {
+                String shown = name != null ? name : sender.value();
+                storage.saveContact(new Contact(sender, shown, false, now, null));
+                storage.setContactAccepted(sender, false);
+                storage.upsertPeerRoute(new PeerRoute(sender, null, null, shown, null, now));
+            } else if (existing != null && name != null) {
                 String currentName = existing.displayName();
                 if (currentName == null || currentName.isBlank()
                         || currentName.equals(sender.value()) || currentName.startsWith("@")) {
-                    String trimmed = claimedDisplayName.trim();
-                    storage.updateContactDisplayName(sender, trimmed);
-                    storage.upsertPeerRoute(new PeerRoute(sender, null, null, trimmed, null, now));
+                    storage.updateContactDisplayName(sender, name);
+                    storage.upsertPeerRoute(new PeerRoute(sender, null, null, name, null, now));
                 }
             }
         } catch (RuntimeException e) {

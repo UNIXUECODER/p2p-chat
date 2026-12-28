@@ -33,7 +33,7 @@ class MigrationRunnerTest {
             try (Statement statement = database.connection().createStatement();
                  ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                 resultSet.next();
-                assertThat(resultSet.getInt("v")).isEqualTo(11);
+                assertThat(resultSet.getInt("v")).isEqualTo(12);
             }
         }
     }
@@ -101,7 +101,8 @@ class MigrationRunnerTest {
                 "V005__prekey_lifecycle.sql", "V006__identity_binding.sql",
                 "V007__outbox.sql", "V008__trust_replies_and_transfers.sql", "V009__contact_handles.sql",
                 "V010__consumed_prekeys.sql",
-                "V011__transfer_resume.sql")) {
+                "V011__transfer_resume.sql",
+                "V012__contact_acceptance.sql")) {
             String sql = new String(MigrationRunner.class.getResourceAsStream("/db/migration/" + script).readAllBytes(),
                     java.nio.charset.StandardCharsets.UTF_8);
             List<String> legacy = java.util.Arrays.stream(sql.split(";")).map(String::trim).filter(x -> !x.isEmpty()).toList();
@@ -112,7 +113,7 @@ class MigrationRunnerTest {
             try (Statement statement = connection.createStatement();
                  ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                 resultSet.next();
-                assertThat(resultSet.getInt("v")).isEqualTo(11);
+                assertThat(resultSet.getInt("v")).isEqualTo(12);
             }
         }
     }
@@ -130,7 +131,7 @@ class MigrationRunnerTest {
                 try (Statement statement = coreStorageDb.connection().createStatement();
                      ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {
                     resultSet.next();
-                    assertThat(resultSet.getInt("v")).isEqualTo(11);
+                    assertThat(resultSet.getInt("v")).isEqualTo(12);
                 }
                 try (Statement statement = relayConnection.createStatement();
                      ResultSet resultSet = statement.executeQuery("SELECT MAX(version) AS v FROM schema_migrations")) {

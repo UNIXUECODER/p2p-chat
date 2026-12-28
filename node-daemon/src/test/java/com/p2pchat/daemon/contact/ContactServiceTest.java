@@ -308,4 +308,75 @@ class ContactServiceTest {
         assertThat(routingTable.get(bobId).directMultiaddr())
                 .isEqualTo("/ip4/203.0.113.88/tcp/9000/p2p/" + bob.peerId());
     }
+
+    private static final String OWN_RELAY = "/ip4/1.1.1.1/tcp/4001/p2p/12D3KooWOwnRelay";
+
+    /** A directory answering with a record in which {@code who} chose their own name and handle. */
+    private static ContactService.DiscoveryLookup directory(Identity who, String handle, String name) {
+        DiscoveryRecord record = new DiscoveryRecord(
+                List.of("/ip4/203.0.113.5/tcp/9000/p2p/" + who.peerId()),
+                "bundle".getBytes(), OWN_RELAY, System.currentTimeMillis() + 60_000);
+        byte[] wire = DiscoveryRecordCodec.encodeSigned(record, who.rawPublicKey(), who.rawPrivateKeySeed(),
+                com.p2pchat.discovery.DiscoveryHandles.buildExtensions(handle, name));
+        return (address, target) -> CompletableFuture.completedFuture(new DiscoveryLookupResult(true, wire));
+    }
+
+    @Test
+    void aStrangerCannotTakeAnExistingContactsNameAndStartsUnaccepted() throws Exception {
+        storage.saveContact(new Contact(new PeerId("12D3KooWRealAlice"), "Alice", false, 1L, null));
+        Identity stranger = generateIdentity();
+        PeerId id = new PeerId(stranger.peerId());
+        ContactService service = new ContactService(
+                directory(stranger, null, "A\u200Blice"), storage, routingTable, OWN_RELAY);
+
+        service.hydrateInboundPeerProfile(id, null).get();
+
+        assertThat(storage.getContact(id).displayName()).isEqualTo(stranger.peerId());
+        assertThat(storage.isContactAccepted(id)).isFalse();
+    }
+
+    @Test
+    void aDisplayNameCannotPoseAsAUsername() throws Exception {
+        Identity stranger = generateIdentity();
+        PeerId id = new PeerId(stranger.peerId());
+        ContactService service = new ContactService(
+                directory(stranger, null, "\uFF20alice"), storage, routingTable, OWN_RELAY);
+
+        service.hydrateInboundPeerProfile(id, null).get();
+
+        assertThat(storage.getContact(id).displayName()).isEqualTo(stranger.peerId());
+    }
+
+    @Test
+    void aUsernameIsOnlyBelievedFromOurOwnDirectory() throws Exception {
+        Identity stranger = generateIdentity();
+        PeerId id = new PeerId(stranger.peerId());
+        routingTable.upsert(new PeerRoute(
+                id, null, "/ip4/6.6.6.6/tcp/4001/p2p/12D3KooWForeignRelay", null, null, 1L));
+        ContactService service = new ContactService(
+                directory(stranger, "alice", "Mallory"), storage, routingTable, OWN_RELAY);
+
+        service.hydrateInboundPeerProfile(id, null).get();
+
+        assertThat(storage.getContact(id).handle()).isNull();
+    }
+
+    @Test
+    void addingSomeoneAcceptsThemAndStripsTheNameFromUnacceptedLookalikes() throws Exception {
+        PeerId impostor = new PeerId("12D3KooWImpostor");
+        storage.saveContact(new Contact(impostor, "Bob", false, 1L, null));
+        storage.setContactAccepted(impostor, false);
+        Identity bob = generateIdentity();
+        PeerId bobId = new PeerId(bob.peerId());
+        storage.saveContact(new Contact(bobId, "Whatever he claimed", false, 1L, null));
+        storage.setContactAccepted(bobId, false);
+        ContactService service = new ContactService(
+                directory(bob, null, "Bobby"), storage, routingTable, OWN_RELAY);
+
+        service.addContact(InviteCodeCodec.encode(new InviteCode(bobId, OWN_RELAY, "Bob"))).get();
+
+        assertThat(storage.getContact(bobId).displayName()).isEqualTo("Bob");
+        assertThat(storage.isContactAccepted(bobId)).isTrue();
+        assertThat(storage.getContact(impostor).displayName()).isEqualTo(impostor.value());
+    }
 }

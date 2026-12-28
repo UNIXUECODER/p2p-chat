@@ -275,6 +275,12 @@ public interface StorageService {
     /** M6g-1: every contact, alphabetical by display name (case-insensitive), then by {@code peerId} to break ties deterministically. */
     List<Contact> listContacts();
 
+    /** Marks whether the user added or accepted this contact. New rows are accepted by default. */
+    void setContactAccepted(PeerId peerId, boolean accepted);
+
+    /** False for an unknown peer. */
+    boolean isContactAccepted(PeerId peerId);
+
     /** M6g-1: a single conversation by id, or {@code null} if none exists — never throws for a missing id. */
     Conversation getConversation(String conversationId);
 

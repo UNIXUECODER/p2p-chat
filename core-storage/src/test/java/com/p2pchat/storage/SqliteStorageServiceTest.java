@@ -656,4 +656,15 @@ class SqliteStorageServiceTest {
         assertThat(storageService.getOutboxEntry("untrusted").nextAttemptAt()).isEqualTo(999_999L);
         assertThat(storageService.getOutboxEntry("other-peer").nextAttemptAt()).isEqualTo(999_999L);
     }
+
+    @Test
+    void aContactIsAcceptedByDefaultAndCanBeMarkedOtherwise() {
+        PeerId dave = new PeerId("dave");
+        assertThat(storageService.isContactAccepted(dave)).isFalse();
+        storageService.saveContact(new com.p2pchat.storage.model.Contact(dave, "Dave", false, 1L, null));
+        assertThat(storageService.isContactAccepted(dave)).isTrue();
+        storageService.setContactAccepted(dave, false);
+        storageService.updateContactDisplayName(dave, "David");
+        assertThat(storageService.isContactAccepted(dave)).isFalse();
+    }
 }

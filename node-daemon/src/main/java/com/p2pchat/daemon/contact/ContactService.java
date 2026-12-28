@@ -227,7 +227,7 @@ public final class ContactService implements AutoCloseable {
         }
 
         Contact existing = storage.getContact(decoded.peerId());
-        if (existing != null && !refreshExisting) {
+        if (existing != null && !refreshExisting && storage.isContactAccepted(decoded.peerId())) {
             String conversationId = ensureDirectConversation(decoded.peerId(), clock.getAsLong());
             return CompletableFuture.completedFuture(new ContactAddResult.Added(existing, List.of(), conversationId));
         }
@@ -338,7 +338,7 @@ public final class ContactService implements AutoCloseable {
                     }
 
                     Contact existing = storage.getContact(peerId);
-                    if (existing != null && !refreshExisting) {
+                    if (existing != null && !refreshExisting && storage.isContactAccepted(peerId)) {
                         String conversationId = ensureDirectConversation(peerId, now);
                         return new ContactAddResult.Added(existing, List.of(), conversationId);
                     }
@@ -437,11 +437,16 @@ public final class ContactService implements AutoCloseable {
                         signed = DiscoveryRecordCodec.verifySignedForPeer(
                                 lookupResult.payload(), senderPeerId, verifiedNow);
                         enforceNoSequenceRollback(senderPeerId, signed.record());
-                        verifiedHandle = DiscoveryHandles.extractHandleOrNull(signed.extensions());
+                        // Only our own directory can say who holds a username.
+                        verifiedHandle = isOwnDirectory(discoveryAddress)
+                                ? DiscoveryHandles.extractHandleOrNull(signed.extensions())
+                                : null;
                     } catch (DiscoveryRecordException | RouteVerificationException e) {
                         return null;
                     }
-                    String verifiedName = DiscoveryHandles.extractDisplayNameOrNull(signed.extensions());
+                    // The display name is whatever the peer chose to put in their record.
+                    String verifiedName = ContactNames.unclaimed(
+                            storage, senderPeerId, DiscoveryHandles.extractDisplayNameOrNull(signed.extensions()));
 
                     Contact existing = storage.getContact(senderPeerId);
                     boolean changed = false;
@@ -450,6 +455,7 @@ public final class ContactService implements AutoCloseable {
                                 ? verifiedName
                                 : (verifiedHandle != null ? "@" + verifiedHandle : senderPeerId.value());
                         storage.saveContact(new Contact(senderPeerId, chosen, false, verifiedNow, verifiedHandle));
+                        storage.setContactAccepted(senderPeerId, false);
                         changed = true;
                     } else {
                         if (isPlaceholderName(existing.displayName(), senderPeerId)
@@ -476,6 +482,17 @@ public final class ContactService implements AutoCloseable {
                     return updated;
                 }, callbackExecutor)
                 .exceptionally(ignored -> null);
+    }
+
+    private boolean isOwnDirectory(String discoveryAddress) {
+        String own = defaultRelayMultiaddrSupplier.get();
+        if (own == null) {
+            return false;
+        }
+        String ownRelay = MultiaddrPeerIds.extractRelayPeerIdOrNull(own);
+        // Dialing authenticates the relay's peer ID, so comparing IDs is enough.
+        return discoveryAddress.equals(own) || (ownRelay != null
+                && ownRelay.equals(MultiaddrPeerIds.extractRelayPeerIdOrNull(discoveryAddress)));
     }
 
     private static boolean isPlaceholderName(String name, PeerId peerId) {
@@ -512,6 +529,8 @@ public final class ContactService implements AutoCloseable {
     private ContactAddResult persistVerifiedContactAndRoute(
             PeerId peerId, String displayName, DiscoveryRecord record, Contact existing,
             long now, String verifiedHandle) {
+        displayName = ContactNames.clean(displayName); // never one that poses as a username
+        boolean wasUnaccepted = existing != null && !storage.isContactAccepted(peerId);
         Contact contact;
         if (existing == null) {
             // verified = false always on initial add — discovery signature != out-of-band safety-number verification.
@@ -524,9 +543,14 @@ public final class ContactService implements AutoCloseable {
             if (verifiedHandle != null && !verifiedHandle.isBlank()) {
                 storage.updateContactHandle(peerId, verifiedHandle);
             }
+            if (wasUnaccepted && (displayName == null || displayName.isBlank())) {
+                storage.updateContactDisplayName(peerId, peerId.value()); // drop the name they chose
+            }
+            storage.setContactAccepted(peerId, true);
             Contact reloaded = storage.getContact(peerId);
             contact = reloaded != null ? reloaded : existing;
         }
+        ContactNames.demoteLookalikes(storage, peerId);
         String conversationId = ensureDirectConversation(peerId, now);
 
         PeerRoute route = buildObservedRoute(peerId, contact.displayName(), record, now);

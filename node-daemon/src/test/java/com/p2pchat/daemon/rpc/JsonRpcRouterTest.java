@@ -424,6 +424,19 @@ class JsonRpcRouterTest {
         assertThat(storage.resumableTransfers()).isEmpty();
     }
 
+    @Test
+    void contactsListReportsAcceptanceAndAcceptChangesIt() {
+        PeerId bob = PeerId.of("12D3KooWBob");
+        storage.saveContact(new com.p2pchat.storage.model.Contact(bob, "Bob", false, 1L, null));
+        storage.setContactAccepted(bob, false);
+        String list = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"contacts.list\"}";
+        assertThat(send(list)).contains("\"accepted\":false");
+
+        send("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"contacts.accept\",\"params\":{\"peerId\":\"12D3KooWBob\"}}");
+
+        assertThat(send(list)).contains("\"accepted\":true");
+    }
+
     // ==================================================================== files.accept
 
     @Test

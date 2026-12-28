@@ -393,6 +393,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                 case "contacts.add" -> handleContactsAdd(request);
                 case "contacts.resolveHandle" -> handleContactsResolveHandle(request);
                 case "contacts.list" -> handleContactsList(request);
+                case "contacts.accept" -> handleContactsAccept(request);
                 case "contacts.rename" -> handleContactsRename(request);
                 case "contacts.verify" -> handleContactsVerify(request);
                 case "contacts.safetyNumber" -> handleContactsSafetyNumber(request);
@@ -851,7 +852,27 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
 
     private CompletableFuture<JsonRpcResponse> handleContactsList(JsonRpcRequest request) {
         return CompletableFuture.completedFuture(
-                new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactsJson(storage.listContacts())));
+                new JsonRpcResponse.Success(request.id(),
+                        RpcJsonMapper.contactsJson(storage.listContacts(), storage::isContactAccepted)));
+    }
+
+    /** The user's decision that someone who contacted them belongs in their contacts. */
+    private CompletableFuture<JsonRpcResponse> handleContactsAccept(JsonRpcRequest request)
+            throws JsonRpcParamException {
+        PeerId peerId = parsePeerIdParam(request, "peerId");
+        if (storage.getContact(peerId) == null) {
+            boolean heardFrom = (routingTable != null && routingTable.get(peerId) != null)
+                    || (sessionManager != null && sessionManager.hasSession(peerId));
+            if (!heardFrom) {
+                return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
+                        request.id(),
+                        JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
+            }
+            storage.saveContact(new Contact(peerId, peerId.value(), false, clock.getAsLong(), null));
+        }
+        storage.setContactAccepted(peerId, true);
+        return CompletableFuture.completedFuture(
+                new JsonRpcResponse.Success(request.id(), RpcJsonMapper.contactJson(storage.getContact(peerId))));
     }
 
     private CompletableFuture<JsonRpcResponse> handleContactsRename(JsonRpcRequest request)
@@ -888,6 +909,7 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
                     request.id(),
                     JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
         }
+        storage.setContactAccepted(peerId, true); // naming someone is accepting them
         if (routingTable != null && routingTable.get(peerId) != null) {
             routingTable.upsert(new PeerRoute(peerId, null, null, displayName, null, clock.getAsLong()));
         }
@@ -960,6 +982,9 @@ public final class JsonRpcRouter implements WebSocketTextHandler, DaemonEventLis
             return CompletableFuture.completedFuture(new JsonRpcResponse.Error(
                     request.id(),
                     JsonRpcError.of(DaemonErrorCode.UNKNOWN_CONTACT, "unknown contact: " + peerId.value())));
+        }
+        if (verified) {
+            storage.setContactAccepted(peerId, true);
         }
         Contact updated = storage.getContact(peerId);
         return CompletableFuture.completedFuture(

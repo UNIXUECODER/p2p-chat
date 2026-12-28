@@ -40,6 +40,24 @@ describe('directConversationId and resolveDirectPeerId', () => {
 });
 
 describe('mergeChatThreads', () => {
+  it('flags unaccepted senders and tells unnamed ones apart by ID', () => {
+    const own = '12D3KooWMe';
+    const stranger = '12D3KooWStrangerStrangerStrangerStrangerStrangerXYZ123';
+    const contacts = [
+      { peerId: stranger, displayName: stranger, verified: false, addedAt: 1, accepted: false },
+      { peerId: '12D3KooWBob', displayName: 'Bob', verified: false, addedAt: 2, accepted: true }
+    ];
+    const conversations: ConversationDto[] = [
+      { conversationId: directConversationId(own, stranger), type: 'DIRECT', name: stranger, createdAt: 1 }
+    ];
+
+    const threads = mergeChatThreads(own, conversations, contacts);
+    const unknown = threads.find((t) => t.peerId === stranger)!;
+    expect(unknown.isNew).toBe(true);
+    expect(unknown.title).toBe('ID …XYZ123');
+    expect(threads.find((t) => t.peerId === '12D3KooWBob')!.isNew).toBe(false);
+  });
+
   it('merges lazy conversations with newly added contacts that have no messages yet', () => {
     const own = '12D3KooWMe';
     const conversations: ConversationDto[] = [

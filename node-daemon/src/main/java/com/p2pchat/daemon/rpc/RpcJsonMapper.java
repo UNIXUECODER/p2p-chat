@@ -20,6 +20,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.Base64;
 import java.util.List;
 import java.util.function.Function;
+import java.util.function.Predicate;
 
 /**
  * M6g-4: maps this project's domain records onto the JSON shapes {@code
@@ -100,10 +101,12 @@ final class RpcJsonMapper {
         return builder.build();
     }
 
-    static JsonArray contactsJson(List<Contact> contacts) {
+    static JsonArray contactsJson(List<Contact> contacts, Predicate<PeerId> accepted) {
         JsonArray.Builder builder = JsonArray.builder();
         for (Contact contact : contacts) {
-            builder.add(contactJson(contact));
+            JsonObject.Builder item = JsonObject.builder();
+            contactJson(contact).members().forEach(item::put);
+            builder.add(item.put("accepted", accepted.test(contact.peerId())).build());
         }
         return builder.build();
     }

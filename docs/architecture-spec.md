@@ -308,6 +308,7 @@ The Electron app connects to `ws://127.0.0.1:<port>/v1` on launch. Requests/resp
 | `contacts.add` | `{ inviteCode? \| handle?, discoveryAddress?, refresh? }` | `Contact` + `{ conversationId, warnings? }` | M6g-2 / M6g-4 / F-11b |
 | `contacts.resolveHandle` | `{ handle, discoveryAddress? }` | `{ found, handle, peerId?, displayName?, relayMultiaddr? }` | Post-ADR-0002 |
 | `contacts.list` | `{}` | `Contact[]` | M6g-1 / M6g-4 |
+| `contacts.accept` | `{ peerId }` | `Contact` | Hardening P9 |
 | `contacts.verify` | `{ peerId, verified? }` | `Contact` | Post-ADR-0002 |
 | `contacts.safetyNumber` | `{ peerId }` | `{ peerId, safetyNumber, groups, verified, ... }` | Post-ADR-0002 |
 | `contacts.resetSession` | `{ peerId }` | `{ peerId, sessionReset, routeRefreshed, rescheduledOutboxCount }` | Post-ADR-0002 |
@@ -586,6 +587,7 @@ Concrete failure modes to design against now, not discover later:
 - **Malicious or spam peer** → local block-list enforced client-side (no central authority to appeal to, so this must be usable and prominent in the UI from v1).
 - **Discovery record spoofing** → published records are signed and carry a sequence number; clients verify both.
 - **A message cannot be decrypted** → the recipient shows a notice, starts a fresh session from the sender’s published bundle and sends a signed handshake with the `resend-unconfirmed` capability. The sender resends what has no receipt. Limited to once an hour per peer (resends: once per 5 minutes). The pinned identity key is never reset by this.
+- **A name is only a claim** → a contact the app creates for an incoming sender is unaccepted (`accepted: false` in `contacts.list`) until the user adds or accepts it (`contacts.accept`). Claimed names that match another contact or start with `@` are not used, and a username is taken only from the user’s own relay directory.
 
 ---
 

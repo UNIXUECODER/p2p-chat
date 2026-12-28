@@ -67,6 +67,8 @@ export interface ContactDto {
   handle?: string | null;
   verified: boolean;
   addedAt: number;
+  /** False for someone who contacted the user and has not been accepted. */
+  accepted?: boolean;
 }
 
 export interface ContactAddResponseDto extends ContactDto {
