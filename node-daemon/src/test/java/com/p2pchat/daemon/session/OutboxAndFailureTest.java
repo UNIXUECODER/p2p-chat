@@ -50,6 +50,10 @@ import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
+import org.signal.libsignal.protocol.state.impl.InMemorySignalProtocolStore;
+import com.p2pchat.messaging.wire.ChatMessagePayload;
+import com.p2pchat.messaging.wire.ChatMessageCodec;
+import com.p2pchat.messaging.HlcTimestamp;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.function.Supplier;
@@ -477,6 +481,43 @@ class OutboxAndFailureTest {
         deliver(alice, bob, toBob);
 
         assertThat(bob.receivedMessageIds).contains(lost.messageId());
+    }
+
+    @Test
+    void nothingIsEncryptedToAnIdentityThatWasNotVerified() throws Exception {
+        NodeFixture alice = createNode("alice-mitm");
+        NodeFixture bob = createNode("bob-mitm");
+        for (NodeFixture node : List.of(alice, bob)) {
+            RelaySession relay = new RelaySession(node.network, RELAY_ADDR);
+            relay.connect();
+            node.sessions.setRelaySessionForTesting(relay);
+            closeables.add(relay);
+            node.network.failDirect.set(true);
+        }
+        bob.routingTable.upsert(new PeerRoute(alice.peerId, null, RELAY_ADDR, "Alice", null, 10L));
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+
+        // A hostile relay: its own Signal keys, delivering under Alice's peer ID, with no identity binding.
+        SignalProtocolAddress bobAddress = new SignalProtocolAddress(bob.peerId.value(), 1);
+        LibsignalSecureSessionService hostileRelay = new LibsignalSecureSessionService(
+                new InMemorySignalProtocolStore(IdentityKeyPair.generate(), 1),
+                new SignalProtocolAddress(alice.peerId.value(), 1));
+        hostileRelay.establishSession(bobAddress, bob.firstBundle());
+        ChatMessagePayload forged = new ChatMessagePayload(
+                java.util.UUID.randomUUID().toString(), alice.directAddr,
+                new HlcTimestamp(System.currentTimeMillis(), 0, alice.peerId.value()), conv, "text/plain",
+                "hi".getBytes(java.nio.charset.StandardCharsets.UTF_8), null, null, null, null);
+        bob.sessions.submitInboundEnvelopeForTesting(alice.peerId, EncryptedFrameCodec.encode(
+                hostileRelay.encrypt(bobAddress, ChatMessageCodec.encode(forged)))).get(5, TimeUnit.SECONDS);
+        assertThat(bob.receivedMessageIds).isEmpty();
+        assertThat(bob.sessions.hasSession(alice.peerId)).isFalse();
+
+        ChatSendResult sent = bob.sessions
+                .sendChatMessage(alice.peerId, null, RELAY_ADDR, alice.firstBundle(), conv, "secret")
+                .get(5, TimeUnit.SECONDS);
+        deliver(bob, alice, new AtomicInteger());
+
+        assertThat(alice.receivedMessageIds).contains(sent.messageId()); // only Alice's real key can read it
     }
 
     /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */

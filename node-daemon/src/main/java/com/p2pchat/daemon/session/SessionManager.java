@@ -447,7 +447,35 @@ public final class SessionManager implements AutoCloseable {
 
     public boolean hasSession(PeerId peerId) {
         requireStarted();
-        return signalStore.containsSession(new SignalProtocolAddress(peerId.value(), 1));
+        return hasVerifiedSession(new SignalProtocolAddress(peerId.value(), 1));
+    }
+
+    // An identity first seen on an inbound message stays "provisional" until its F-5 binding
+    // checks out. A relay can create one under any peer's name, so nothing may be encrypted to it.
+
+    private boolean isUnverified(SignalProtocolAddress remote) {
+        return signalStore instanceof ProvisionalIdentityStore store && store.isIdentityProvisional(remote);
+    }
+
+    private boolean hasVerifiedSession(SignalProtocolAddress remote) {
+        return signalStore.containsSession(remote) && !isUnverified(remote);
+    }
+
+    /** Starts a session from a published bundle, first discarding any unverified one. */
+    private void establishVerifiedSession(SignalProtocolAddress remote, PreKeyBundle bundle) throws Exception {
+        if (isUnverified(remote)) {
+            log.warn("discarding an unverified session for {} in favour of the published key", remote.getName());
+            ((ProvisionalIdentityStore) signalStore).deleteIdentityAndSessionIfProvisional(remote);
+            inboundExecutor.submit(() -> inboundQuarantine.remove(remote.getName()));
+        }
+        sessions.establishSession(remote, bundle);
+    }
+
+    private EncryptedFrame encryptVerified(SignalProtocolAddress remote, byte[] plaintext) throws Exception {
+        if (isUnverified(remote)) {
+            throw new IllegalStateException("refusing to encrypt to an unverified identity");
+        }
+        return sessions.encrypt(remote, plaintext);
     }
 
     /** Returns this daemon's own serialized Signal IdentityKey public bytes, or {@code null} in keyless test harnesses. */
@@ -624,7 +652,7 @@ public final class SessionManager implements AutoCloseable {
         EncryptedFrame frame;
         synchronized (cryptoLockFor(targetPeerId.value())) {
             try {
-                boolean hasSession = signalStore == null || signalStore.containsSession(remote);
+                boolean hasSession = signalStore == null || hasVerifiedSession(remote);
                 if (!hasSession) {
                     if (bundleIfNoSessionYet == null) {
                         log.warn("send failed for peer {} messageId {} reason={}",
@@ -632,12 +660,12 @@ public final class SessionManager implements AutoCloseable {
                         return CompletableFuture.completedFuture(
                                 new ChatWireSendResult(ConnectivityStatus.UNREACHABLE, SendFailureReason.NO_SESSION_NO_BUNDLE));
                     }
-                    sessions.establishSession(remote, bundleIfNoSessionYet);
+                    establishVerifiedSession(remote, bundleIfNoSessionYet);
                     emit(listener::onNetworkStatusChanged);
                     notifySessionEstablished();
                     HandshakeInitPayload initPayload = new HandshakeInitPayload(
                             ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(targetPeerId));
-                    encryptedInit = sessions.encrypt(remote, HandshakeMessageCodec.encode(initPayload));
+                    encryptedInit = encryptVerified(remote, HandshakeMessageCodec.encode(initPayload));
                 }
                 byte[] chatBindingSig = !peersWithVerifiedInboundReply.contains(targetPeerId.value())
                         ? signBindingFor(targetPeerId)
@@ -648,7 +676,7 @@ public final class SessionManager implements AutoCloseable {
                         content, replyToMessageId, chatBindingSig,
                         localProfile != null ? localProfile.displayName() : null,
                         localProfile != null ? localProfile.handle() : null);
-                frame = sessions.encrypt(remote, ChatMessageCodec.encode(payload));
+                frame = encryptVerified(remote, ChatMessageCodec.encode(payload));
             } catch (Exception e) {
                 SendFailureReason reason = hasCause(e, UntrustedIdentityException.class)
                         ? SendFailureReason.UNTRUSTED_IDENTITY
@@ -727,7 +755,7 @@ public final class SessionManager implements AutoCloseable {
         try {
             EncryptedFrame frame;
             synchronized (cryptoLockFor(targetPeerIdValue)) {
-                frame = sessions.encrypt(remote, HandshakeMessageCodec.encode(payload));
+                frame = encryptVerified(remote, HandshakeMessageCodec.encode(payload));
             }
             sendEncryptedHandshakeFrame(targetPeerIdValue, directMultiaddr, relayMultiaddr, frame);
         } catch (Exception e) {
@@ -808,7 +836,7 @@ public final class SessionManager implements AutoCloseable {
                     new FileSendResult(null, ConnectivityStatus.UNREACHABLE, "FILE_NOT_FOUND"));
         }
         SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
-        if (signalStore != null && !signalStore.containsSession(remote) && bundleIfNoSessionYet == null) {
+        if (signalStore != null && !hasVerifiedSession(remote) && bundleIfNoSessionYet == null) {
             log.warn("sendFile rejected for peer {}: reason=NO_SESSION", targetPeerId);
             return CompletableFuture.completedFuture(
                     new FileSendResult(null, ConnectivityStatus.UNREACHABLE, "NO_SESSION"));
@@ -830,18 +858,18 @@ public final class SessionManager implements AutoCloseable {
                 EncryptedFrame encryptedInit = null;
                 EncryptedFrame frame;
                 synchronized (cryptoLockFor(targetPeerId.value())) {
-                    if (signalStore != null && !signalStore.containsSession(remote)) {
+                    if (signalStore != null && !hasVerifiedSession(remote)) {
                         if (bundleIfNoSessionYet == null) {
                             return new PreparedFileOffer(null, null, null, 0, null, null, "NO_SESSION");
                         }
-                        sessions.establishSession(remote, bundleIfNoSessionYet);
+                        establishVerifiedSession(remote, bundleIfNoSessionYet);
                         emit(listener::onNetworkStatusChanged);
                         notifySessionEstablished();
                         HandshakeInitPayload initPayload = new HandshakeInitPayload(
                                 ownAddress, SUPPORTED_CAPABILITIES, signBindingFor(targetPeerId));
-                        encryptedInit = sessions.encrypt(remote, HandshakeMessageCodec.encode(initPayload));
+                        encryptedInit = encryptVerified(remote, HandshakeMessageCodec.encode(initPayload));
                     }
-                    frame = sessions.encrypt(remote, offerBytes);
+                    frame = encryptVerified(remote, offerBytes);
                 }
 
                 // Register only after encryption succeeds so crypto/session errors never leak transfer slots.
@@ -921,13 +949,13 @@ public final class SessionManager implements AutoCloseable {
             emit(() -> listener.onDeliveryStateChanged(messageId, DeliveryState.READ));
         }
         SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
-        if (signalStore == null || signalStore.containsSession(remote)) {
+        if (signalStore == null || hasVerifiedSession(remote)) {
             try {
                 byte[] receiptWire = ChatMessageCodec.encode(
                         new ReadReceiptPayload(ConversationIds.direct(ownPeerId, targetPeerId), parsedWatermark));
                 EncryptedFrame receiptFrame;
                 synchronized (cryptoLockFor(targetPeerId.value())) {
-                    receiptFrame = sessions.encrypt(remote, receiptWire);
+                    receiptFrame = encryptVerified(remote, receiptWire);
                 }
                 return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr,
                         EncryptedFrameCodec.encode(receiptFrame), "read receipt")
@@ -1186,10 +1214,10 @@ public final class SessionManager implements AutoCloseable {
             synchronized (cryptoLockFor(peer.value())) {
                 // A new session is started over the old one, not after deleting it: the pinned
                 // identity is still enforced, and messages in flight under the old one stay readable.
-                sessions.establishSession(remote, target.bundle());
+                establishVerifiedSession(remote, target.bundle());
                 Set<String> capabilities = new java.util.HashSet<>(SUPPORTED_CAPABILITIES);
                 capabilities.add(SessionRepair.RESEND_CAPABILITY);
-                frame = sessions.encrypt(remote, HandshakeMessageCodec.encode(
+                frame = encryptVerified(remote, HandshakeMessageCodec.encode(
                         new HandshakeInitPayload(ownAddress, capabilities, signBindingFor(peer))));
             }
             String direct = preferredInboundDialAddress(peer, target.directMultiaddr(), "session repair");
@@ -1380,7 +1408,7 @@ public final class SessionManager implements AutoCloseable {
             byte[] receiptWire = ChatMessageCodec.encode(new DeliveryReceiptPayload(conversationId, chat.messageId()));
             EncryptedFrame receiptFrame;
             synchronized (cryptoLockFor(sender.value())) {
-                receiptFrame = sessions.encrypt(remote, receiptWire);
+                receiptFrame = encryptVerified(remote, receiptWire);
             }
             // F-6: prefer verified discovery route over message-embedded senderAddress().
             String receiptAddress = preferredInboundDialAddress(sender, chat.senderAddress(), "delivery receipt");
@@ -1597,7 +1625,7 @@ public final class SessionManager implements AutoCloseable {
             SignalProtocolAddress remote = new SignalProtocolAddress(targetPeerId.value(), 1);
             EncryptedFrame frame;
             synchronized (cryptoLockFor(targetPeerId.value())) {
-                frame = sessions.encrypt(remote, FileTransferMessageCodec.encode(message));
+                frame = encryptVerified(remote, FileTransferMessageCodec.encode(message));
             }
             return sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr,
                     EncryptedFrameCodec.encode(frame), "file transfer");
