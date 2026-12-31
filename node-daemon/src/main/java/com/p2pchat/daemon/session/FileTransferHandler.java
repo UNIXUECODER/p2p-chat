@@ -135,5 +135,9 @@ public interface FileTransferHandler {
 
     default void onFileChunk(PeerId sender, FileChunkPayload chunk) {
     }
+
+    /** The offer for a registered transfer could not be sent: mark it failed and forget it. */
+    default void abandonOutgoingTransfer(String transferId) {
+    }
 }
 

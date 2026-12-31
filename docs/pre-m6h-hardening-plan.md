@@ -38,9 +38,12 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P5 | A message that failed to decrypt was dropped silently. Now: a notice, a fresh session, and the sender resends what has no receipt (at most hourly per peer). Not recovered: messages older than 7 days, and file offers. | 🧪 Tested (local run by owner, commit 6e12857) |
 | P8 | A relay could create an unverified session under a contact’s name (before the two had exchanged messages), and the app would encrypt outgoing messages to it, so the relay could read them. Unverified sessions are never used for sending now. | 🧪 Tested (local run by owner, commit ca65592) |
 | P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | 🧪 Tested (local run by owner, commit c4a14ae) |
+| P10 | Replying while a new contact’s first messages were still arriving discarded their session (introduced by the P8 fix). Found by the load test. | Fix ✍️ Reviewed; awaiting test run |
+| P11 | A file offer that could not be sent stayed at “Waiting for recipient”. It now shows as failed. Found by the load test. | Handler 🧪 Tested; daemon path awaiting test run |
 
 ### Also open
 
+- A file offer forwarded into a dead connection is not repeated; it shows as failed only after 24 hours.
 - `RelayManagerTest.failsOverAfterContinuousUnreachabilityAndIgnoresBriefDrops` timed out once under load (owner’s run at c4dc46d).
 - Chat history and Signal key records in the local database are not encrypted; only the identity key files are.
 - An `@handle` can be claimed by someone else once its record expires (about 6 days).
@@ -49,7 +52,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - The README overstates privacy (the relay sees who messages whom; discovery records carry an address) and does not say that file transfer needs both people online.
 - C-5, malformed-input tests: partial.
 - C-6, threat model: not written. Add it to `architecture-spec.md` §8.
-- D-5, crash, soak and two-process end-to-end tests: partial. `tools/loadtest/loadtest.mjs` runs many daemons at once with crashes and restarts (usage at the top of the file); not yet run against real daemons.
+- D-5, crash, soak and two-process end-to-end tests: partial. `tools/loadtest/loadtest.mjs` runs many daemons at once with crashes and restarts (usage at the top of the file). First real run (owner, 2026-12): 3 users passed; the crash run found P10 and P11.
 - F-13e, throughput benchmark: not done.
 
 ### Original items

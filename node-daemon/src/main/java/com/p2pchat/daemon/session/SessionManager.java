@@ -900,9 +900,15 @@ public final class SessionManager implements AutoCloseable {
             boolean mismatch = isRelayMismatch(relayMultiaddr);
             return handshakeStage.handle((s, err) -> null).thenCompose(ignored ->
                     sendOutbound(targetPeerId, directMultiaddr, relayMultiaddr, wire, "outbound file offer")
-                            .thenApply(status -> new FileSendResult(
-                                    prepared.transferId(), status,
-                                    mismatch && status == ConnectivityStatus.UNREACHABLE ? "RELAY_MISMATCH" : null)));
+                            .thenApply(status -> {
+                                if (status != ConnectivityStatus.UNREACHABLE) {
+                                    return new FileSendResult(prepared.transferId(), status, null);
+                                }
+                                // The offer never left, so nothing would ever answer it.
+                                fileTransferHandler.abandonOutgoingTransfer(prepared.transferId());
+                                return new FileSendResult(prepared.transferId(), status,
+                                        mismatch ? "RELAY_MISMATCH" : "UNREACHABLE");
+                            }));
         });
     }
 
@@ -1051,6 +1057,13 @@ public final class SessionManager implements AutoCloseable {
                     plaintext = provisionalStore.callWithProvisionalNewIdentity(
                             () -> sessions.decrypt(remote, frame));
                     provisionalAfterDecrypt = provisionalStore.isIdentityProvisional(remote);
+                    if (provisionalAfterDecrypt) {
+                        // Before the lock is released: a reply sent in between would see an unverified
+                        // session, discard it, and strand the rest of the sender's messages.
+                        IdentityKey offered = signalStore.getIdentity(remote);
+                        verifyWhileLocked(sender, remote, provisionalStore, plaintext,
+                                offered != null ? offered.serialize() : null);
+                    }
                 } else {
                     plaintext = sessions.decrypt(remote, frame);
                     provisionalAfterDecrypt = false;
@@ -1245,6 +1258,20 @@ public final class SessionManager implements AutoCloseable {
         Runnable hook = resendRequestedHook;
         if (woken > 0 && hook != null) {
             hook.run();
+        }
+    }
+
+    /** Marks the identity verified if this message proves it. Phase 2 handles every other outcome. */
+    private void verifyWhileLocked(PeerId sender, SignalProtocolAddress remote, ProvisionalIdentityStore store,
+                                   byte[] plaintext, byte[] identityKey) {
+        try {
+            byte[] signature = extractIdentityBindingSignature(ApplicationMessageRouter.dispatch(plaintext));
+            if (signature != null && identityKey != null && Ed25519RecordKeys.verifyIdentityBinding(
+                    sender.value(), ownPeerId.value(), identityKey, signature)) {
+                store.markIdentityVerified(remote);
+            }
+        } catch (Exception e) {
+            log.debug("could not verify {} while decrypting: {}", sender, e.getMessage());
         }
     }
 

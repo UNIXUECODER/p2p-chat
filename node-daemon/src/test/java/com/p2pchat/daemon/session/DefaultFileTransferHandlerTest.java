@@ -252,6 +252,18 @@ class DefaultFileTransferHandlerTest {
     }
 
     @Test
+    void anOfferThatCouldNotBeSentIsFailedAndNeverResumed(@TempDir Path tempDir) throws Exception {
+        Harness h = new Harness(tempDir, 1024);
+        String transferId = h.offer(h.writeRandomFile("unsent.bin", 3000));
+
+        h.senderHandler.abandonOutgoingTransfer(transferId);
+
+        assertThat(h.senderStorage.getTransferState(transferId)).isEqualTo(TransferState.FAILED);
+        assertThat(h.senderStorage.resumableTransfers()).isEmpty();
+        assertThat(h.senderHandler.activeOutgoingTransferCount()).isZero();
+    }
+
+    @Test
     void aWholeFileHashMismatchIsMarkedFailedNotSilentlyAccepted(@TempDir Path tempDir) throws Exception {
         Harness h = new Harness(tempDir, 1024);
         Path sourceFile = h.writeRandomFile("original.bin", 200);

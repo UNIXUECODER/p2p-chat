@@ -1171,7 +1171,8 @@ export default function App() {
           filePath,
           chunksReceived: 0,
           totalChunks: 0,
-          state: 'OFFERED',
+          // The daemon reports here when the offer could not be sent at all.
+          state: res.failureReason ? 'FAILED' : 'OFFERED',
           startedAt: Date.now(),
           failureReason: res.failureReason
         }

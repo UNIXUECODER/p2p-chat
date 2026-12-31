@@ -352,6 +352,19 @@ public final class DefaultFileTransferHandler implements FileTransferHandler, Au
         }
     }
 
+    @Override
+    public void abandonOutgoingTransfer(String transferId) {
+        OutgoingTransfer transfer = outgoingTransfers.remove(transferId);
+        if (transfer == null) {
+            return;
+        }
+        if (storage != null) {
+            storage.updateTransferState(transferId, TransferState.FAILED);
+            storage.saveTransferKey(transferId, null, null);
+        }
+        eventListener.onFileTransferProgress(transferId, 0, transfer.totalChunks, TransferState.FAILED);
+    }
+
     private void evictExpiredOutgoingTransfers() {
         long cutoff = System.currentTimeMillis() - outgoingTransferTtl.toMillis();
         for (var entry : outgoingTransfers.entrySet()) {

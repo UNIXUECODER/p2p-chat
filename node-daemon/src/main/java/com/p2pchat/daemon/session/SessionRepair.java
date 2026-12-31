@@ -23,7 +23,8 @@ final class SessionRepair {
     /** libsignal errors meaning the session or key needed is missing or no longer matches. */
     private static final Set<String> UNREADABLE = Set.of(
             "NoSessionException", "InvalidMessageException", "InvalidKeyIdException",
-            "InvalidKeyException", "LegacyMessageException", "InvalidVersionException");
+            "InvalidKeyException", "LegacyMessageException", "InvalidVersionException",
+            "ReusedBaseKeyException");
     /** Normal overlap of resends, and a changed identity, which has its own flow. */
     private static final Set<String> EXPECTED = Set.of("DuplicateMessageException", "UntrustedIdentityException");
 

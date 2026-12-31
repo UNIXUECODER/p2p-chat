@@ -543,6 +543,39 @@ class OutboxAndFailureTest {
         assertThat(bob.storage.isContactAccepted(alice.peerId)).isFalse();
     }
 
+    @Test
+    void replyingWhileTheFirstMessagesAreStillArrivingDoesNotBreakTheSession() throws Exception {
+        NodeFixture alice = createNode("alice-race");
+        NodeFixture bob = createNode("bob-race");
+        for (NodeFixture node : List.of(alice, bob)) {
+            RelaySession relay = new RelaySession(node.network, RELAY_ADDR);
+            relay.connect();
+            node.sessions.setRelaySessionForTesting(relay);
+            closeables.add(relay);
+            node.network.failDirect.set(true);
+        }
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+        bob.routingTable.upsert(new PeerRoute(alice.peerId, null, RELAY_ADDR, "Alice", null, 10L));
+        PreKeyBundle alicesBundle = alice.firstBundle();
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        ChatSendResult one = alice.sessions
+                .sendChatMessage(bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "one").get(5, TimeUnit.SECONDS);
+        ChatSendResult two = alice.sessions
+                .sendChatMessage(bob.peerId, null, RELAY_ADDR, null, conv, "two").get(5, TimeUnit.SECONDS);
+
+        // This hook runs after Alice's first frame is decrypted, which is where a quick reply can land.
+        AtomicBoolean replied = new AtomicBoolean();
+        bob.sessions.setPreKeyConsumedHook(() -> {
+            if (replied.compareAndSet(false, true)) {
+                bob.sessions.sendChatMessage(alice.peerId, null, RELAY_ADDR, alicesBundle, conv, "quick reply");
+            }
+        });
+        deliver(alice, bob, new AtomicInteger());
+
+        assertThat(replied).isTrue();
+        assertThat(bob.receivedMessageIds).contains(one.messageId(), two.messageId());
+    }
+
     /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */
     private static void deliver(NodeFixture from, NodeFixture to, AtomicInteger cursor) throws Exception {
         from.sessions.awaitPendingInboundAndAckTasksForTesting();

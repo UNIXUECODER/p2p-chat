@@ -128,6 +128,12 @@ class User {
     this.socket = await until(`${this.name} to accept connections`, () => this.connect(), 90_000);
   }
 
+  /** Waits until this user's daemon has (re)connected to the relay. */
+  online() {
+    return until(`${this.name} to reach the relay`,
+      async () => (await this.rpc('network.status')).relayConnected, 90_000);
+  }
+
   connect() {
     const token = fs.readFileSync(path.join(this.dir, 'rpc-token'), 'utf8').trim();
     return new Promise((resolve, reject) => {
@@ -217,7 +223,9 @@ async function transferFile(from, to, label, megabytes, midway) {
   const fromConversation = from.conversations.get(to.index);
   const toConversation = to.conversations.get(from.index);
   try {
-    const { transferId } = await from.rpc('files.send', { conversationId: fromConversation, filePath: source });
+    const { transferId, failureReason } =
+      await from.rpc('files.send', { conversationId: fromConversation, filePath: source });
+    if (failureReason) throw new Error(`the offer was not sent: ${failureReason}`);
     await until('the file offer', () => to.transfer(toConversation, transferId), 120_000);
     await to.rpc('files.accept', { transferId, savePath: target });
     if (midway) {
@@ -299,6 +307,7 @@ async function main() {
   for (const user of users) {
     await user.start();
     await user.rpc('identity.create', { displayName: `Load ${user.index}` });
+    await user.online();
   }
   for (const user of users) {
     user.invite = (await user.rpc('identity.inviteCode')).inviteCode;
@@ -327,6 +336,7 @@ async function main() {
     await b.stop();
     for (const other of users.filter((u) => u !== b)) await send(other, b);
     await b.start();
+    await b.online();
 
     if (!EXTERNAL_RELAY) {
       console.log('chaos: messages while the relay is down');
@@ -334,12 +344,13 @@ async function main() {
       for (const [from, to] of pairs.slice(0, 4)) await send(from, to);
       await sleep(5000);
       await startRelay();
+      for (const user of users) await user.online();
     }
 
     console.log('chaos: receiver crashes during a large file');
-    await transferFile(a, b, 'receiver-crash', BIG_MB, async () => { await b.stop(); await sleep(3000); await b.start(); });
+    await transferFile(a, b, 'receiver-crash', BIG_MB, async () => { await b.stop(); await sleep(3000); await b.start(); await b.online(); });
     console.log('chaos: sender crashes during a large file');
-    await transferFile(a, b, 'sender-crash', BIG_MB, async () => { await a.stop(); await sleep(3000); await a.start(); });
+    await transferFile(a, b, 'sender-crash', BIG_MB, async () => { await a.stop(); await sleep(3000); await a.start(); await a.online(); });
   }
 
   console.log('checking (retries can take a few minutes)');

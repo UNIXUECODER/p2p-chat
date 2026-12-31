@@ -17,12 +17,14 @@ class SessionRepairTest {
     /** Stand-ins named like the libsignal exceptions; the classification goes by name. */
     private static final class NoSessionException extends Exception { }
     private static final class DuplicateMessageException extends Exception { }
+    private static final class ReusedBaseKeyException extends Exception { }
     private static final class UntrustedIdentityException extends Exception { }
 
     @Test
     void onlyErrorsAFreshSessionCanFixCountAsUnreadable() {
         assertThat(SessionRepair.isUnreadable(new NoSessionException())).isTrue();
         assertThat(SessionRepair.isUnreadable(new RuntimeException(new NoSessionException()))).isTrue();
+        assertThat(SessionRepair.isUnreadable(new ReusedBaseKeyException())).isTrue();
         assertThat(SessionRepair.isUnreadable(new DuplicateMessageException())).isFalse();
         assertThat(SessionRepair.isUnreadable(new UntrustedIdentityException())).isFalse();
         assertThat(SessionRepair.isUnreadable(new IllegalArgumentException("bad frame"))).isFalse();
