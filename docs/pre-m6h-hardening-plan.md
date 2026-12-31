@@ -15,7 +15,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | 1 | A message is never silently lost, and “Delivered” only means it arrived | ✅ Fixed, tested (P1, P5) |
 | 2 | A new contact’s first message gets through | ✅ Fixed, tested (see P2); see also P5 |
 | 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ✅ Fixed, tested (P3, P4); two-machine check pending |
-| 4 | Nobody can pose as a contact you have already added | ⏳ P9 fix awaiting test run (P8 fixed, tested) |
+| 4 | Nobody can pose as a contact you have already added | ✅ Fixed, tested (P8, P9) |
 | 5 | Restarting the app or relay loses nothing | ✅ Fixed, tested (P3); two-machine check pending |
 | 6 | A stranger cannot cheaply knock out the relay for everyone | ❌ P6 |
 
@@ -37,7 +37,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P7 | Blocking a contact missed paused downloads, and retries, receipts and file chunks did not check the block list. All outgoing traffic is now checked in one place. Inbound was already dropped. | 🧪 Tested (local run by owner, commit 1d96a97) |
 | P5 | A message that failed to decrypt was dropped silently. Now: a notice, a fresh session, and the sender resends what has no receipt (at most hourly per peer). Not recovered: messages older than 7 days, and file offers. | 🧪 Tested (local run by owner, commit 6e12857) |
 | P8 | A relay could create an unverified session under a contact’s name (before the two had exchanged messages), and the app would encrypt outgoing messages to it, so the relay could read them. Unverified sessions are never used for sending now. | 🧪 Tested (local run by owner, commit ca65592) |
-| P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | Contact, storage and desktop tests 🧪 Tested; daemon suite awaiting owner’s run |
+| P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | 🧪 Tested (local run by owner, commit c4a14ae) |
 
 ### Also open
 
@@ -49,7 +49,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - The README overstates privacy (the relay sees who messages whom; discovery records carry an address) and does not say that file transfer needs both people online.
 - C-5, malformed-input tests: partial.
 - C-6, threat model: not written. Add it to `architecture-spec.md` §8.
-- D-5, crash, soak and two-process end-to-end tests: partial.
+- D-5, crash, soak and two-process end-to-end tests: partial. `tools/loadtest/loadtest.mjs` runs many daemons at once with crashes and restarts (usage at the top of the file); not yet run against real daemons.
 - F-13e, throughput benchmark: not done.
 
 ### Original items
@@ -68,6 +68,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - Owner’s run at `1d96a97`: `node-daemon` 423 tests, 0 failures, 1 skipped.
 - Owner’s run at `6e12857`: `core-storage` 66 and `node-daemon` 426 tests, 0 failures, 1 skipped each; desktop 26 passed.
 - Owner’s run at `ca65592`: `node-daemon` 427 tests, 0 failures, 1 skipped.
+- Owner’s run at `c4a14ae`: `core-storage` 67 and `node-daemon` 433 tests, 0 failures, 1 skipped each; desktop 27 passed.
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

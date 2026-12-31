@@ -1650,7 +1650,11 @@ public final class SessionManager implements AutoCloseable {
             log.debug("not sending {} to blocked peer {}", purpose, targetPeerId);
             return CompletableFuture.completedFuture(ConnectivityStatus.UNREACHABLE);
         }
-        String allowedDirect = dialPolicy.filterRoute(targetPeerId, directMultiaddr, purpose);
+        // -Dp2pchat.relayOnly=true skips direct connections, so that a load test on one machine
+        // exercises the relay path (tools/loadtest).
+        String allowedDirect = Boolean.getBoolean("p2pchat.relayOnly")
+                ? null
+                : dialPolicy.filterRoute(targetPeerId, directMultiaddr, purpose);
         boolean useForeignPool = isRelayMismatch(relayMultiaddr)
                 || (this.foreignRelayPool != null
                         && activeRelayMultiaddr() == null
