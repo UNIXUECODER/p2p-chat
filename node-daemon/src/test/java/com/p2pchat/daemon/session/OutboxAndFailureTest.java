@@ -620,6 +620,45 @@ class OutboxAndFailureTest {
         assertThat(alice.storage.getOutboxEntry(older.messageId()).relayStored()).isFalse(); // due again
     }
 
+    @Test
+    void aRedeliveredMessageMakesTheRecipientRepeatItsReceipt() throws Exception {
+        NodeFixture alice = createNode("alice-redeliver");
+        NodeFixture bob = createNode("bob-redeliver");
+        for (NodeFixture node : List.of(alice, bob)) {
+            RelaySession relay = new RelaySession(node.network, RELAY_ADDR);
+            relay.connect();
+            node.sessions.setRelaySessionForTesting(relay);
+            closeables.add(relay);
+            node.network.failDirect.set(true);
+        }
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+        bob.routingTable.upsert(new PeerRoute(alice.peerId, null, RELAY_ADDR, "Alice", null, 10L));
+        ChatSendResult sent = alice.sessions.sendChatMessage(bob.peerId, null, RELAY_ADDR, bob.firstBundle(),
+                ConversationIds.direct(alice.peerId, bob.peerId), "one").get(5, TimeUnit.SECONDS);
+        byte[] messageFrame = alice.network.relayedFrames.get(alice.network.relayedFrames.size() - 1).payload();
+        deliver(alice, bob, new AtomicInteger());
+        int lost = bob.network.relayedFrames.size(); // Bob's replies so far never reach Alice
+
+        // The relay restarts without having seen Bob's acknowledgement and hands the message over again.
+        RelayController relayLink = new RelayController() {
+            @Override
+            public void send(RelayFrame frame) {
+            }
+
+            @Override
+            public void close() {
+            }
+        };
+        bob.sessions.handleForeignRelayDeliveredFrame(
+                relayLink, new RelayFrame(RelayFrameType.DELIVER, alice.peerId.value(), messageFrame, 7L));
+        bob.sessions.awaitPendingInboundAndAckTasksForTesting();
+        assertThat(alice.storage.getMessage(sent.messageId()).state()).isEqualTo(DeliveryState.SENT);
+
+        deliver(bob, alice, new AtomicInteger(lost));
+
+        assertThat(alice.storage.getMessage(sent.messageId()).state()).isEqualTo(DeliveryState.DELIVERED);
+    }
+
     /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */
     private static void deliver(NodeFixture from, NodeFixture to, AtomicInteger cursor) throws Exception {
         from.sessions.awaitPendingInboundAndAckTasksForTesting();

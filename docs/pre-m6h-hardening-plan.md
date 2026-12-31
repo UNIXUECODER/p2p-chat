@@ -40,7 +40,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | 🧪 Tested (local run by owner, commit c4a14ae) |
 | P10 | Replying while a new contact’s first messages were still arriving discarded their session (introduced by the P8 fix). Found by the load test. | 🧪 Tested (local run and load test by owner, commit 0e5b7fb) |
 | P11 | A file offer that could not be sent stayed at “Waiting for recipient”. It now shows as failed. Found by the load test. | 🧪 Tested (local run by owner, commit 0e5b7fb) |
-| P12 | A lost delivery receipt left a relay-held message at “Sent”, then “failed” after 7 days, although it was read. The sender now sends it again after 1 h and 25 h, and at once when a newer message is confirmed (changes DR-10’s “no resends”). Cost: up to two extra copies on the relay. Found by the load test. | Storage 🧪 Tested; daemon path awaiting test run |
+| P12 | A lost delivery receipt left a relay-held message at “Sent”, then “failed” after 7 days, although it was read. The sender now sends it again after 1 h and 25 h, and at once when a newer message is confirmed (changes DR-10’s “no resends”). A recipient handed the same message twice by the relay also repeats its latest receipts, which heals a relay restart at once. Cost: up to two extra copies on the relay. Found by the load test. | Retries 🧪 Tested (owner, commit 2d3778d); repeated receipts awaiting test run |
 
 ### Also open
 
@@ -74,6 +74,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - Owner’s run at `ca65592`: `node-daemon` 427 tests, 0 failures, 1 skipped.
 - Owner’s run at `c4a14ae`: `core-storage` 67 and `node-daemon` 433 tests, 0 failures, 1 skipped each; desktop 27 passed.
 - Owner’s run at `0e5b7fb`: `node-daemon` 435 tests, 0 failures, 1 skipped; `loadtest.mjs --chaos` with 3 users passed (an earlier, interrupted run exposed P12).
+- Owner’s run at `2d3778d`: `node-daemon` 436 tests passed. 8-user `--chaos`: all 1,131 messages and 18 files arrived; 3 receipts lost to a relay kill were still unconfirmed after 6 minutes.
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

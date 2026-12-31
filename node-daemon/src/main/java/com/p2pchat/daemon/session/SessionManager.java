@@ -51,6 +51,7 @@ import com.p2pchat.storage.model.Message;
 import com.p2pchat.storage.model.OutboxEntry;
 import com.p2pchat.storage.model.PeerRoute;
 
+import org.signal.libsignal.protocol.DuplicateMessageException;
 import org.signal.libsignal.protocol.IdentityKey;
 import org.signal.libsignal.protocol.SignalProtocolAddress;
 import org.signal.libsignal.protocol.UntrustedIdentityException;
@@ -127,6 +128,9 @@ public final class SessionManager implements AutoCloseable {
     // DR-4: peers from whom we have verified at least one inbound message/reply; until observed,
     // every outbound ChatMessagePayload carries this node's F-5 identity-binding signature.
     private final Set<String> peersWithVerifiedInboundReply = ConcurrentHashMap.newKeySet();
+    private static final long RECEIPT_REPEAT_COOLDOWN_MILLIS = 60_000L;
+    private static final int REPEATED_RECEIPTS = 20;
+    private final ConcurrentHashMap<PeerId, Long> lastReceiptRepeat = new ConcurrentHashMap<>();
 
     // F-5 / DR-4: memory-only per-peer quarantine queue for messages received while the sender's
     // Signal identity is still provisional (accessed exclusively on single-threaded inboundExecutor).
@@ -1089,6 +1093,9 @@ public final class SessionManager implements AutoCloseable {
                 emit(() -> listener.onPeerIdentityChanged(sender, "INBOUND"));
             }
             log.warn("failed to process inbound envelope from {}", sender, e);
+            if (!closing && spoolId > 0 && storage != null && hasCause(e, DuplicateMessageException.class)) {
+                repeatRecentDeliveryReceipts(sender);
+            }
             if (!closing && sessionRepair != null && !hasSqlCause(e) && SessionRepair.isUnreadable(e)) {
                 repairUnreadableSession(sender);
             }
@@ -1454,19 +1461,46 @@ public final class SessionManager implements AutoCloseable {
         // auto-generated chat reply the way the M5c/M5d demos sent one -- that proved the round
         // trip for a one-shot demo; a real daemon has no business inventing message content on
         // a peer's behalf.
+        sendDeliveryReceipt(sender, conversationId, chat.messageId(), chat.senderAddress());
+    }
+
+    private void sendDeliveryReceipt(PeerId sender, String conversationId, String messageId,
+                                     String embeddedAddress) {
+        SignalProtocolAddress remote = new SignalProtocolAddress(sender.value(), 1);
         try {
-            byte[] receiptWire = ChatMessageCodec.encode(new DeliveryReceiptPayload(conversationId, chat.messageId()));
+            byte[] receiptWire = ChatMessageCodec.encode(new DeliveryReceiptPayload(conversationId, messageId));
             EncryptedFrame receiptFrame;
             synchronized (cryptoLockFor(sender.value())) {
                 receiptFrame = encryptVerified(remote, receiptWire);
             }
             // F-6: prefer verified discovery route over message-embedded senderAddress().
-            String receiptAddress = preferredInboundDialAddress(sender, chat.senderAddress(), "delivery receipt");
+            String receiptAddress = preferredInboundDialAddress(sender, embeddedAddress, "delivery receipt");
             sendOutbound(sender, receiptAddress, lookupRelayMultiaddr(sender),
                     EncryptedFrameCodec.encode(receiptFrame), "delivery receipt");
         } catch (Exception e) {
             log.warn("failed to send delivery receipt to {}", sender, e);
         }
+    }
+
+    /**
+     * The relay handed over a message we already have, so it went away before our acknowledgement
+     * landed, and receipts sent at that time may be lost too. The copy cannot be decrypted a second
+     * time, so which message it was is unknown: repeat the receipts for this peer's latest ones.
+     */
+    private void repeatRecentDeliveryReceipts(PeerId peer) {
+        long now = System.currentTimeMillis();
+        Long last = lastReceiptRepeat.get(peer);
+        if (last != null && now - last < RECEIPT_REPEAT_COOLDOWN_MILLIS) {
+            return; // one round already covers everything saved, and a relay cannot make us chatter
+        }
+        lastReceiptRepeat.put(peer, now);
+        String conversationId = ConversationIds.direct(ownPeerId, peer);
+        long oldest = now - OutboxWorker.DEFAULT_MAX_AGE.toMillis(); // older ones the sender gave up on
+        storage.queryMessagesBefore(conversationId, null, 100).messages().stream()
+                .filter(message -> message.senderPeerId().equals(peer) && message.createdAt() >= oldest)
+                .sorted(java.util.Comparator.comparingLong(Message::createdAt).reversed())
+                .limit(REPEATED_RECEIPTS) // receipts for an offline peer take relay spool space
+                .forEach(message -> sendDeliveryReceipt(peer, conversationId, message.messageId(), null));
     }
 
     private void handleFileTransferMessage(PeerId sender, com.p2pchat.filetransfer.wire.FileTransferMessage message) {
