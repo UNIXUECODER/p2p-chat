@@ -314,7 +314,7 @@ class OutboxAndFailureTest {
         String conv = ConversationIds.direct(alice.peerId, bob.peerId);
         alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
 
-        // 1. Send via relay with STORED echo enabled -> relayStored=true -> 0 resends over 7 days.
+        // 1. Send via relay with STORED echo enabled -> relayStored=true -> rechecked at 1 h and 25 h only.
         ChatSendResult storedSend = alice.sessions.sendChatMessage(
                 bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "stored-by-relay").get(5, TimeUnit.SECONDS);
         assertThat(storedSend.status()).isEqualTo(ConnectivityStatus.RELAYED);
@@ -332,11 +332,20 @@ class OutboxAndFailureTest {
                 3, clock::get, msg -> { });
         closeables.add(worker);
 
-        clock.addAndGet(Duration.ofHours(1).toMillis());
+        long sentAt = storedOutbox.createdAt();
+        clock.set(sentAt + Duration.ofMinutes(30).toMillis());
         assertThat(worker.processDueOnce()).isZero();
-        clock.addAndGet(Duration.ofHours(2).toMillis());
+        clock.set(sentAt + Duration.ofHours(1).toMillis());
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        alice.sessions.awaitPendingInboundAndAckTasksForTesting();
+        clock.set(sentAt + Duration.ofHours(3).toMillis());
         assertThat(worker.processDueOnce()).isZero();
-        assertThat(alice.network.relayedFrames).hasSize(initialRelayCount);
+        clock.set(sentAt + Duration.ofHours(25).toMillis());
+        assertThat(worker.processDueOnce()).isEqualTo(1);
+        alice.sessions.awaitPendingInboundAndAckTasksForTesting();
+        clock.set(sentAt + Duration.ofDays(3).toMillis());
+        assertThat(worker.processDueOnce()).isZero();
+        assertThat(alice.network.relayedFrames).hasSize(initialRelayCount + 2);
 
         // Receipt settling DELIVERED removes the outbox row immediately.
         alice.storage.updateDeliveryState(storedSend.messageId(), DeliveryState.DELIVERED);
@@ -574,6 +583,41 @@ class OutboxAndFailureTest {
 
         assertThat(replied).isTrue();
         assertThat(bob.receivedMessageIds).contains(one.messageId(), two.messageId());
+    }
+
+    @Test
+    void aReceiptForANewerMessageRechecksAnOlderRelayHeldOne() throws Exception {
+        NodeFixture alice = createNode("alice-receipt");
+        NodeFixture bob = createNode("bob-receipt");
+        for (NodeFixture node : List.of(alice, bob)) {
+            RelaySession relay = new RelaySession(node.network, RELAY_ADDR);
+            relay.connect();
+            node.sessions.setRelaySessionForTesting(relay);
+            closeables.add(relay);
+            node.network.failDirect.set(true);
+        }
+        alice.network.relayEchoStored.set(true); // the relay holds both messages
+        alice.routingTable.upsert(new PeerRoute(bob.peerId, null, RELAY_ADDR, "Bob", null, 10L));
+        bob.routingTable.upsert(new PeerRoute(alice.peerId, null, RELAY_ADDR, "Alice", null, 10L));
+        String conv = ConversationIds.direct(alice.peerId, bob.peerId);
+        ChatSendResult older = alice.sessions.sendChatMessage(
+                bob.peerId, null, RELAY_ADDR, bob.firstBundle(), conv, "older").get(5, TimeUnit.SECONDS);
+        int olderFrames = alice.network.relayedFrames.size();
+        Thread.sleep(5);
+        alice.sessions.sendChatMessage(bob.peerId, null, RELAY_ADDR, null, conv, "newer").get(5, TimeUnit.SECONDS);
+        alice.sessions.awaitPendingInboundAndAckTasksForTesting();
+        assertThat(alice.storage.getOutboxEntry(older.messageId()).relayStored()).isTrue();
+
+        // Bob gets the handshake and the newer message, but "older" and its receipt are lost.
+        for (int i = 0; i < alice.network.relayedFrames.size(); i++) {
+            if (i != olderFrames - 1) {
+                bob.sessions.submitInboundEnvelopeForTesting(
+                        alice.peerId, alice.network.relayedFrames.get(i).payload()).get(5, TimeUnit.SECONDS);
+            }
+        }
+        deliver(bob, alice, new AtomicInteger());
+
+        assertThat(alice.storage.getOutboxEntry(older.messageId()).relayStored()).isFalse(); // due again
     }
 
     /** Hands every relay frame {@code from} has sent since {@code cursor} to {@code to}. */

@@ -667,4 +667,26 @@ class SqliteStorageServiceTest {
         storageService.updateContactDisplayName(dave, "David");
         assertThat(storageService.isContactAccepted(dave)).isFalse();
     }
+
+    @Test
+    void onlyOlderRelayHeldMessagesWithResendsLeftAreRechecked() {
+        PeerId bob = new PeerId("bob");
+        record Row(String id, long createdAt, boolean held, int resends) { }
+        for (Row row : java.util.List.of(new Row("older-held", 10L, true, 0), new Row("older-spent", 10L, true, 3),
+                new Row("older-unheld", 10L, false, 0), new Row("newer-held", 30L, true, 0))) {
+            seedMessage(row.id(), "9000-" + row.id(), new PeerId("alice"), DeliveryState.SENT);
+            storageService.saveOutboxEntry(new com.p2pchat.storage.model.OutboxEntry(
+                    row.id(), bob, 1, 999_999L, null, false, row.resends(), row.createdAt()));
+            if (row.held()) {
+                storageService.markOutboxRelayStored(row.id());
+            }
+        }
+
+        assertThat(storageService.recheckRelayHeldBefore(bob, 20L, 5L)).isEqualTo(1);
+
+        assertThat(storageService.getOutboxEntry("older-held").relayStored()).isFalse();
+        assertThat(storageService.getOutboxEntry("older-held").nextAttemptAt()).isEqualTo(5L);
+        assertThat(storageService.getOutboxEntry("older-spent").relayStored()).isTrue();
+        assertThat(storageService.getOutboxEntry("newer-held").relayStored()).isTrue();
+    }
 }

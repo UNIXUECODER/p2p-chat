@@ -1261,6 +1261,26 @@ public final class SessionManager implements AutoCloseable {
         }
     }
 
+    /**
+     * A receipt for a newer message means older relay-held ones should have been confirmed too,
+     * so their receipts were probably lost: send those again now.
+     */
+    private void recheckOlderRelayHeld(PeerId peer, String confirmedMessageId) {
+        if (storage == null) {
+            return;
+        }
+        Message confirmed = storage.getMessage(confirmedMessageId);
+        if (confirmed == null || !confirmed.senderPeerId().equals(ownPeerId)
+                || !confirmed.conversationId().equals(ConversationIds.direct(ownPeerId, peer))) {
+            return; // not a message of ours to this peer
+        }
+        int woken = storage.recheckRelayHeldBefore(peer, confirmed.createdAt(), System.currentTimeMillis());
+        Runnable hook = resendRequestedHook;
+        if (woken > 0 && hook != null) {
+            hook.run();
+        }
+    }
+
     /** Marks the identity verified if this message proves it. Phase 2 handles every other outcome. */
     private void verifyWhileLocked(PeerId sender, SignalProtocolAddress remote, ProvisionalIdentityStore store,
                                    byte[] plaintext, byte[] identityKey) {
@@ -1361,7 +1381,10 @@ public final class SessionManager implements AutoCloseable {
             // against the authenticated sender and local state before anything is written, keeps
             // delivery state monotonic, and reports only real changes (including READ, which
             // previously produced no event at all).
-            case DeliveryReceiptPayload receipt -> receiptProcessor.onDeliveryReceipt(sender, receipt);
+            case DeliveryReceiptPayload receipt -> {
+                receiptProcessor.onDeliveryReceipt(sender, receipt);
+                recheckOlderRelayHeld(sender, receipt.messageId());
+            }
             case ReadReceiptPayload read -> receiptProcessor.onReadReceipt(sender, read);
         }
     }

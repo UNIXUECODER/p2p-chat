@@ -38,8 +38,9 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 | P5 | A message that failed to decrypt was dropped silently. Now: a notice, a fresh session, and the sender resends what has no receipt (at most hourly per peer). Not recovered: messages older than 7 days, and file offers. | 🧪 Tested (local run by owner, commit 6e12857) |
 | P8 | A relay could create an unverified session under a contact’s name (before the two had exchanged messages), and the app would encrypt outgoing messages to it, so the relay could read them. Unverified sessions are never used for sending now. | 🧪 Tested (local run by owner, commit ca65592) |
 | P9 | A stranger could appear under any name or `@username` they claimed. Now: usernames are believed only from your own relay’s directory, a name matching another contact is not used, and unaccepted senders are labelled “New contact”. Look-alike letters from other alphabets are not detected. | 🧪 Tested (local run by owner, commit c4a14ae) |
-| P10 | Replying while a new contact’s first messages were still arriving discarded their session (introduced by the P8 fix). Found by the load test. | Fix ✍️ Reviewed; awaiting test run |
-| P11 | A file offer that could not be sent stayed at “Waiting for recipient”. It now shows as failed. Found by the load test. | Handler 🧪 Tested; daemon path awaiting test run |
+| P10 | Replying while a new contact’s first messages were still arriving discarded their session (introduced by the P8 fix). Found by the load test. | 🧪 Tested (local run and load test by owner, commit 0e5b7fb) |
+| P11 | A file offer that could not be sent stayed at “Waiting for recipient”. It now shows as failed. Found by the load test. | 🧪 Tested (local run by owner, commit 0e5b7fb) |
+| P12 | A lost delivery receipt left a relay-held message at “Sent”, then “failed” after 7 days, although it was read. The sender now sends it again after 1 h and 25 h, and at once when a newer message is confirmed (changes DR-10’s “no resends”). Cost: up to two extra copies on the relay. Found by the load test. | Storage 🧪 Tested; daemon path awaiting test run |
 
 ### Also open
 
@@ -72,6 +73,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - Owner’s run at `6e12857`: `core-storage` 66 and `node-daemon` 426 tests, 0 failures, 1 skipped each; desktop 26 passed.
 - Owner’s run at `ca65592`: `node-daemon` 427 tests, 0 failures, 1 skipped.
 - Owner’s run at `c4a14ae`: `core-storage` 67 and `node-daemon` 433 tests, 0 failures, 1 skipped each; desktop 27 passed.
+- Owner’s run at `0e5b7fb`: `node-daemon` 435 tests, 0 failures, 1 skipped; `loadtest.mjs --chaos` with 3 users passed (an earlier, interrupted run exposed P12).
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 

@@ -76,6 +76,12 @@ public final class OutboxWorker implements AutoCloseable {
     private final Duration pollInterval;
     private final Duration maxAge;
     private final List<Duration> sentResendDelays;
+    /**
+     * Ages at which a relay-held message with no receipt is sent again. "Held by the relay" is not
+     * "received", and a receipt is sent only once, so it can be lost; a resend makes a recipient
+     * that already has the message send it again.
+     */
+    private static final List<Duration> RELAY_HELD_RECHECKS = List.of(Duration.ofHours(1), Duration.ofHours(25));
     private final int maxUnconfirmedSentResends;
     private final LongSupplier clock;
     private final Consumer<String> log;
@@ -297,9 +303,14 @@ public final class OutboxWorker implements AutoCloseable {
 
         if (message.state() == DeliveryState.SENT) {
             if (entry.relayStored()) {
-                // DR-10: relay already confirmed storage/forward — wait quietly until receipt or 7-day expiry.
-                storage.updateOutboxAttempt(entry.messageId(), entry.attempts(), expiryAt, null, entry.sentResends());
-                return false;
+                long recheckAt = entry.sentResends() < RELAY_HELD_RECHECKS.size()
+                        ? entry.createdAt() + RELAY_HELD_RECHECKS.get(entry.sentResends()).toMillis()
+                        : expiryAt;
+                if (now < recheckAt) {
+                    storage.updateOutboxAttempt(entry.messageId(), entry.attempts(),
+                            Math.min(recheckAt, expiryAt), null, entry.sentResends());
+                    return false;
+                }
             }
             if (entry.sentResends() >= maxUnconfirmedSentResends) {
                 storage.updateOutboxAttempt(entry.messageId(), entry.attempts(), expiryAt, entry.lastError(), entry.sentResends());

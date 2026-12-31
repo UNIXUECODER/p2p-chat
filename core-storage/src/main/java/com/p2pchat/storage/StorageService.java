@@ -227,6 +227,12 @@ public interface StorageService {
      */
     int wakeOutboxForResend(PeerId peerId, long dueAtMillis);
 
+    /**
+     * Makes relay-held messages to {@code peerId} queued before {@code createdBefore} due again,
+     * unless they have used up their resends.
+     */
+    int recheckRelayHeldBefore(PeerId peerId, long createdBefore, long dueAtMillis);
+
     /** Transfers that still hold a key and are neither completed nor cancelled. */
     List<com.p2pchat.storage.model.ResumableTransfer> resumableTransfers();
 
