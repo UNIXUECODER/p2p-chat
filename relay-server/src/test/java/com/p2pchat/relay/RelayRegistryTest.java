@@ -30,6 +30,31 @@ class RelayRegistryTest {
     }
 
     @Test
+    void nothingIsKeptForAPeerThatHasGone() {
+        for (int i = 0; i < 100; i++) {
+            PeerId peer = PeerId.of("12D3KooWVisitor" + i);
+            RelayController controller = new RecordingController(new AtomicReference<>());
+            registry.onConnected(peer, controller);
+            registry.onDisconnected(peer, controller);
+        }
+        assertThat(registry.drainStateCount()).isZero();
+    }
+
+    @Test
+    void aReconnectKeepsItsStateWhenTheOldConnectionCloses() {
+        PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");
+        RelayController old = new RecordingController(new AtomicReference<>());
+        RelayController fresh = new RecordingController(new AtomicReference<>());
+        registry.onConnected(bob, old);
+        registry.onConnected(bob, fresh);
+
+        registry.onDisconnected(bob, old); // arrives late
+
+        assertThat(registry.drainStateCount()).isEqualTo(1);
+        assertThat(registry.registeredPeerCount()).isEqualTo(1);
+    }
+
+    @Test
     void forwardFrameToRegisteredTarget() {
         PeerId alice = PeerId.of("12D3KooWAlice123456789012345678901234567890");
         PeerId bob = PeerId.of("12D3KooWBob12345678901234567890123456789012");

@@ -109,6 +109,10 @@ public class RelayRegistry implements RelayEventHandler {
         return registered.size();
     }
 
+    int drainStateCount() {
+        return drainStates.size();
+    }
+
     @Override
     public void onConnected(PeerId peerId, RelayController controller) {
         String key = peerId.toString();
@@ -226,6 +230,17 @@ public class RelayRegistry implements RelayEventHandler {
             log.info("disconnected: {} ({} peer(s) connected)", peerId, registered.size());
         }
         spoolQueuedForDisconnectedController(key, controller);
+        discardDrainState(key);
+    }
+
+    /** Forgets a departed peer, so memory does not grow with every identity that ever connected. */
+    private void discardDrainState(String key) {
+        // Atomic with drainStateFor: a peer that has already reconnected keeps its state.
+        drainStates.computeIfPresent(key, (ignored, state) -> {
+            synchronized (state) {
+                return !registered.containsKey(key) && state.queued.isEmpty() ? null : state;
+            }
+        });
     }
 
     @Override
@@ -258,7 +273,12 @@ public class RelayRegistry implements RelayEventHandler {
             return;
         }
 
-        DrainState state = drainStateFor(targetKey);
+        // Looked up, not created: a target that has just left must not be remembered again.
+        DrainState state = drainStates.get(targetKey);
+        if (state == null) {
+            deliverLiveFrame(sender, targetKey, target, frame.payload(), frame.spoolId(), senderController);
+            return;
+        }
         synchronized (state) {
             if (state.draining && state.controller == target) {
                 if (state.queued.size() >= MAX_QUEUED_LIVE_DURING_DRAIN) {

@@ -1,6 +1,6 @@
 # Hardening Plan and Project Status
 
-## Current status (updated 2026-12-26)
+## Current status (updated 2027-01-01)
 
 **This section is the only current status record.** Everything from "Original audit" down is kept as the reference for findings and designs. Status labels down there are historical.
 
@@ -14,10 +14,12 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 |:--|:--|:--|
 | 1 | A message is never silently lost, and “Delivered” only means it arrived | ✅ Fixed, tested (P1, P5) |
 | 2 | A new contact’s first message gets through | ✅ Fixed, tested (see P2); see also P5 |
-| 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ✅ Fixed, tested (P3, P4); two-machine check pending |
+| 3 | A file arrives intact or visibly fails, and interrupted transfers resume | ✅ Fixed, tested (P3, P4); checked on two machines |
 | 4 | Nobody can pose as a contact you have already added | ✅ Fixed, tested (P8, P9) |
-| 5 | Restarting the app or relay loses nothing | ✅ Fixed, tested (P3); two-machine check pending |
+| 5 | Restarting the app or relay loses nothing | ✅ Fixed, tested (P3); checked on two machines |
 | 6 | A stranger cannot cheaply knock out the relay for everyone | ❌ P6 |
+
+✅ **Verified (hardware), 2027-01-01,** by the owner and a friend on separate networks: chat both ways with single and double ticks; a 600 MB file in 30 to 40 seconds, resuming after the app was closed and after a network change; messages received after sleep; safety codes matched.
 
 ### Broken, in the order to fix
 
@@ -48,7 +50,8 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - `RelayManagerTest.failsOverAfterContinuousUnreachabilityAndIgnoresBriefDrops` timed out once under load (owner’s run at c4dc46d).
 - Chat history and Signal key records in the local database are not encrypted; only the identity key files are.
 - An `@handle` can be claimed by someone else once its record expires (about 6 days).
-- The relay never removes per-peer `drainStates` entries, so memory only grows.
+- The relay’s per-peer memory is now released on disconnect (🧪 36 relay registry and spool tests, in review; needs redeploying).
+- On hold at the owner’s request: who the app is for, which shapes the relay abuse limits (P6).
 - Electron 33.4.11 is flagged high severity by `npm audit`.
 - The README overstates privacy (the relay sees who messages whom; discovery records carry an address) and does not say that file transfer needs both people online.
 - C-5, malformed-input tests: partial.
@@ -75,6 +78,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - Owner’s run at `c4a14ae`: `core-storage` 67 and `node-daemon` 433 tests, 0 failures, 1 skipped each; desktop 27 passed.
 - Owner’s run at `0e5b7fb`: `node-daemon` 435 tests, 0 failures, 1 skipped; `loadtest.mjs --chaos` with 3 users passed (an earlier, interrupted run exposed P12).
 - Owner’s run at `2d3778d`: `node-daemon` 436 tests passed. 8-user `--chaos`: all 1,131 messages and 18 files arrived; 3 receipts lost to a relay kill were still unconfirmed after 6 minutes.
+- Owner’s run at `e66ead1`: `node-daemon` 437 tests passed; 8-user `--chaos` passed (1,131 messages, 18 files).
 - Not run in this review: `core-crypto`, `core-network`, `relay-server`, `node-daemon`.
 - Owner’s earlier record (2026-12-14): 640 tests, 0 failures, 4 skipped.
 
