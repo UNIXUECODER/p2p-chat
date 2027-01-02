@@ -245,9 +245,7 @@ function registerIpcHandlers(): void {
     }
   });
 
-  ipcMain.handle('p2p:copyText', (_event, text: string) => {
-    clipboard.writeText(text);
-  });
+  ipcMain.handle('p2p:copyText', (_event, text: string) => clipboard.writeText(text));
 }
 
 void app.whenReady().then(() => {

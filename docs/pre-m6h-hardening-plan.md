@@ -52,7 +52,7 @@ An MVP covering M0–M7 (1:1 chat and file transfer) that keeps the six promises
 - An `@handle` can be claimed by someone else once its record expires (about 6 days).
 - The relay’s per-peer memory is now released on disconnect (🧪 36 relay registry and spool tests, in review; needs redeploying).
 - On hold at the owner’s request: who the app is for, which shapes the relay abuse limits (P6).
-- Electron 33.4.11 is flagged high severity by `npm audit`.
+- Development-only tools (Vite, Vitest, electron-builder internals) still have `npm audit` warnings. Nothing shipped in the app does (2027-01-01: Electron 45.8.2, ws 8.23.4).
 - The README overstates privacy (the relay sees who messages whom; discovery records carry an address) and does not say that file transfer needs both people online.
 - C-5, malformed input: message, frame, discovery record, invite code and JSON decoders fuzzed in review (no crashes; two frame decoders now reject truncation like the rest). 🧪 Truncation tests added. Not covered: the pre-key bundle decoders.
 - C-6, threat model: not written. Add it to `architecture-spec.md` §8.
