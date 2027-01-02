@@ -128,6 +128,9 @@ public final class RelayFrameCodec {
      * own Javadoc for why that's a real hazard, not just hygiene).
      */
     private static byte[] getBytes(ByteBuffer buf) {
+        if (buf.remaining() < Integer.BYTES) {
+            throw new IllegalArgumentException("Frame truncated before a field length");
+        }
         int length = buf.getInt();
         if (length < 0 || length > buf.remaining()) {
             throw new IllegalArgumentException(

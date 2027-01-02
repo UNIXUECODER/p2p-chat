@@ -73,6 +73,9 @@ public final class DiscoveryFrameCodec {
 
     /** Same bounds-checked read as {@code RelayFrameCodec}'s own {@code getBytes} — see its Javadoc. */
     private static byte[] getBytes(ByteBuffer buf) {
+        if (buf.remaining() < Integer.BYTES) {
+            throw new IllegalArgumentException("Frame truncated before a field length");
+        }
         int length = buf.getInt();
         if (length < 0 || length > buf.remaining()) {
             throw new IllegalArgumentException(
